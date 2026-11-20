@@ -26,6 +26,13 @@
     [0x0, 0x1f], [0x7f, 0x9f], [0xad, 0xad], [0x61c, 0x61c], [0x180e, 0x180e],
     [0x200b, 0x200f], [0x2028, 0x202e], [0x2060, 0x2069], [0xfeff, 0xfeff],
     [0xfff9, 0xfffb], [0xe0000, 0xe007f], [0xd800, 0xdfff],
+    // Visually blank characters: combining grapheme joiner, Hangul fillers, Khmer inherent
+    // vowels, the en/em/thin... spaces 2000-200A, narrow no-break and medium mathematical
+    // spaces, braille blank, ideographic space, Hangul filler, variation selectors, halfwidth
+    // Hangul filler.
+    [0x34f, 0x34f], [0x115f, 0x1160], [0x17b4, 0x17b5], [0x2000, 0x200a], [0x202f, 0x202f],
+    [0x205f, 0x205f], [0x2800, 0x2800], [0x3000, 0x3000], [0x3164, 0x3164],
+    [0xfe00, 0xfe0f], [0xffa0, 0xffa0],
   ];
   const cls = (n) => '\\u{' + n.toString(16) + '}';
   const INVISIBLE = new RegExp(
@@ -63,22 +70,159 @@
     return { t: 'str', text, bytes, collapsed, preview };
   }
 
-  // Builds a render tree. Node kinds: lit (null, boolean, number), str, arr, obj, deep.
-  // Returns {tree, collapsed (count of collapsed values), reviewable}.
-  function analyze(value) {
+  // ---- wire-faithful JSON ---------------------------------------------------------------
+  // A raw tree keeps exactly what is on the wire: number lexemes verbatim, members in order
+  // (duplicates included). Kinds: obj {entries:[{key,value}]}, arr {items}, str {s}, num/lit {lex}.
+
+  // Strict JSON, iterative (no recursion, so depth cannot overflow the stack). Throws SyntaxError.
+  function rawParse(text) {
+    const n = text.length;
+    let i = 0;
+    const fail = (m) => {
+      throw new SyntaxError(m + ' at ' + i);
+    };
+    const ws = () => {
+      while (i < n) {
+        const c = text.charCodeAt(i);
+        if (c === 32 || c === 9 || c === 10 || c === 13) i++;
+        else break;
+      }
+    };
+    const readString = () => {
+      const start = i;
+      i++; // opening quote
+      while (i < n) {
+        const c = text.charCodeAt(i);
+        if (c === 34) {
+          i++;
+          // JSON.parse on the single token decodes escapes and rejects bad ones.
+          return JSON.parse(text.slice(start, i));
+        }
+        if (c === 92) i += 2;
+        else if (c < 32) fail('control character in string');
+        else i++;
+      }
+      return fail('unterminated string');
+    };
+    const NUM = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
+    const readScalar = () => {
+      const c = text[i];
+      if (c === '"') return { k: 'str', s: readString() };
+      if (c === '-' || (c >= '0' && c <= '9')) {
+        NUM.lastIndex = i;
+        const m = NUM.exec(text);
+        if (!m) fail('bad number');
+        i += m[0].length;
+        return { k: 'num', lex: m[0] };
+      }
+      for (const w of ['true', 'false', 'null']) {
+        if (text.startsWith(w, i)) {
+          i += w.length;
+          return { k: 'lit', lex: w };
+        }
+      }
+      return fail('unexpected character');
+    };
+    const stack = [];
+    let root = null;
+    const done = (v) => {
+      if (!stack.length) {
+        root = v;
+        return;
+      }
+      const top = stack[stack.length - 1];
+      if (top.node.k === 'obj') top.node.entries.push({ key: top.key, value: v });
+      else top.node.items.push(v);
+    };
+    const readKey = (top) => {
+      ws();
+      if (text[i] !== '"') fail('expected a key');
+      top.key = readString();
+      ws();
+      if (text[i] !== ':') fail('expected a colon');
+      i++;
+    };
+    let wantValue = true;
+    for (;;) {
+      if (wantValue) {
+        ws();
+        const c = text[i];
+        if (c === '{' || c === '[') {
+          i++;
+          ws();
+          const node = c === '{' ? { k: 'obj', entries: [] } : { k: 'arr', items: [] };
+          if (text[i] === (c === '{' ? '}' : ']')) {
+            i++;
+            done(node);
+            wantValue = false;
+          } else {
+            const top = { node, key: null };
+            stack.push(top);
+            if (c === '{') readKey(top);
+          }
+        } else {
+          done(readScalar());
+          wantValue = false;
+        }
+      } else {
+        if (!stack.length) break;
+        ws();
+        const top = stack[stack.length - 1];
+        const c = text[i];
+        if (c === ',') {
+          i++;
+          if (top.node.k === 'obj') readKey(top);
+          wantValue = true;
+        } else if (c === (top.node.k === 'obj' ? '}' : ']')) {
+          i++;
+          stack.pop();
+          done(top.node);
+        } else fail('expected , or a closing bracket');
+      }
+    }
+    ws();
+    if (i !== n) fail('trailing data');
+    return root;
+  }
+
+  // A JS value as a raw tree (iterative). Used by analyze() for already-parsed values.
+  function toRaw(value) {
+    const holder = { out: null };
+    const stack = [{ v: value, set: (r) => (holder.out = r) }];
+    while (stack.length) {
+      const { v, set } = stack.pop();
+      if (v === null || typeof v === 'boolean') set({ k: 'lit', lex: String(v) });
+      else if (typeof v === 'number') set({ k: 'num', lex: Number.isFinite(v) ? String(v) : 'null' });
+      else if (typeof v === 'string') set({ k: 'str', s: v });
+      else if (Array.isArray(v)) {
+        const node = { k: 'arr', items: new Array(v.length) };
+        set(node);
+        for (let i = v.length - 1; i >= 0; i--) stack.push({ v: v[i], set: (r) => (node.items[i] = r) });
+      } else if (typeof v === 'object') {
+        const keys = Object.keys(v);
+        const node = { k: 'obj', entries: keys.map((key) => ({ key, value: null })) };
+        set(node);
+        for (let i = keys.length - 1; i >= 0; i--) stack.push({ v: v[keys[i]], set: (r) => (node.entries[i].value = r) });
+      } else set({ k: 'lit', lex: 'null' });
+    }
+    return holder.out;
+  }
+
+  // Builds a render tree from a raw tree. Node kinds: lit (number lexemes, true/false/null),
+  // str, arr, obj, deep. Returns {tree, collapsed (count of collapsed values), reviewable}.
+  function analyzeRaw(raw) {
     const ctx = { nodes: 0, collapsed: 0, reviewable: true };
     const deep = (why) => {
       ctx.reviewable = false;
       return { t: 'deep', text: '[' + why + ']' };
     };
-    const str = (raw) => {
-      const n = strNode(raw);
+    const str = (s) => {
+      const n = strNode(s);
       if (n.collapsed) ctx.collapsed += 1;
       return n;
     };
-    // Iterative, so a hostile document cannot overflow the stack.
-    const root = { v: value, out: null };
-    const stack = [{ v: value, depth: 0, set: (n) => (root.out = n) }];
+    const root = { out: null };
+    const stack = [{ v: raw, depth: 0, set: (n) => (root.out = n) }];
     while (stack.length) {
       const { v, depth, set } = stack.pop();
       ctx.nodes += 1;
@@ -86,38 +230,58 @@
         set(deep('too many values to display'));
         continue;
       }
-      if (v === null || typeof v === 'boolean') {
-        set({ t: 'lit', text: String(v) });
-      } else if (typeof v === 'number') {
-        set({ t: 'lit', text: Number.isFinite(v) ? String(v) : 'null' });
-      } else if (typeof v === 'string') {
-        set(str(v));
-      } else if (Array.isArray(v)) {
+      if (v.k === 'lit' || v.k === 'num') {
+        set({ t: 'lit', text: v.lex });
+      } else if (v.k === 'str') {
+        set(str(v.s));
+      } else if (v.k === 'arr') {
         if (depth >= MAX_DEPTH) {
           set(deep('nested too deeply to display'));
           continue;
         }
-        const node = { t: 'arr', items: new Array(v.length) };
+        const node = { t: 'arr', items: new Array(v.items.length) };
         set(node);
-        for (let i = v.length - 1; i >= 0; i--) {
-          stack.push({ v: v[i], depth: depth + 1, set: (n) => (node.items[i] = n) });
+        for (let i = v.items.length - 1; i >= 0; i--) {
+          stack.push({ v: v.items[i], depth: depth + 1, set: (n) => (node.items[i] = n) });
         }
-      } else if (typeof v === 'object') {
+      } else if (v.k === 'obj') {
         if (depth >= MAX_DEPTH) {
           set(deep('nested too deeply to display'));
           continue;
         }
-        const keys = Object.keys(v);
-        const node = { t: 'obj', entries: keys.map((k) => ({ key: str(k), value: null })) };
+        const node = { t: 'obj', entries: v.entries.map((e) => ({ key: str(e.key), value: null })) };
         set(node);
-        for (let i = keys.length - 1; i >= 0; i--) {
-          stack.push({ v: v[keys[i]], depth: depth + 1, set: (n) => (node.entries[i].value = n) });
+        for (let i = v.entries.length - 1; i >= 0; i--) {
+          stack.push({ v: v.entries[i].value, depth: depth + 1, set: (n) => (node.entries[i].value = n) });
         }
       } else {
         set(deep('unsupported value'));
       }
     }
     return { tree: root.out, collapsed: ctx.collapsed, reviewable: ctx.reviewable };
+  }
+
+  // For an already-parsed JS value (tests, and callers that do not need wire fidelity).
+  function analyze(value) {
+    return analyzeRaw(toRaw(value));
+  }
+
+  // Parses an approval response body from its text. `meta` is the document without `arguments`
+  // (taken from JSON.parse: only for state, digest and the like, never rendered as arguments).
+  // `args` is the render tree of the "arguments" member built from the wire text, or null when
+  // there is none. A top-level duplicate "arguments" is refused as ambiguous.
+  function parseApproval(text) {
+    try {
+      const raw = rawParse(text);
+      if (raw.k !== 'obj') return { ok: false, error: 'not an object' };
+      const found = raw.entries.filter((e) => e.key === 'arguments');
+      if (found.length > 1) return { ok: false, error: 'duplicate arguments member' };
+      const meta = JSON.parse(text);
+      delete meta.arguments;
+      return { ok: true, meta, args: found.length ? analyzeRaw(found[0].value) : null };
+    } catch (e) {
+      return { ok: false, error: String(e && e.message ? e.message : e) };
+    }
   }
 
   return {
@@ -128,5 +292,8 @@
     quote,
     utf8Length,
     analyze,
+    analyzeRaw,
+    rawParse,
+    parseApproval,
   };
 });

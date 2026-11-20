@@ -43,7 +43,7 @@ test('U+2060-U+2069, U+FEFF, U+061C', () => {
 });
 
 test('range edges: neighbours outside the ranges are untouched', () => {
-  for (const cp of [0x20, 0x7e, 0xa0, 0x200a, 0x2010, 0x2029 + 6, 0x205f, 0x206a, 0xfeff - 1, 0x061b, 0x061d]) {
+  for (const cp of [0x20, 0x7e, 0xa0, 0x2010, 0x2030, 0x205e, 0x206a, 0xfeff - 1, 0x061b, 0x061d]) {
     assert.equal(esc(String.fromCharCode(cp)), String.fromCharCode(cp), cp.toString(16));
   }
 });
@@ -175,4 +175,84 @@ test('too many values are replaced by a visible marker and not reviewable', () =
 test('__proto__ as a key is an ordinary key', () => {
   const r = R.analyze(JSON.parse('{"__proto__": 1}'));
   assert.equal(r.tree.entries[0].key.text, '"__proto__"');
+});
+
+test('visually blank characters are escaped', () => {
+  const cps = [0x34f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x202f, 0x205f, 0x2800, 0x3000, 0x3164, 0xffa0];
+  for (let cp = 0x2000; cp <= 0x200a; cp++) cps.push(cp);
+  for (let cp = 0xfe00; cp <= 0xfe0f; cp++) cps.push(cp);
+  for (const cp of cps) {
+    assert.equal(esc(c(cp)), '\\u' + cp.toString(16).toUpperCase().padStart(4, '0'), cp.toString(16));
+  }
+  for (const cp of [0x34e, 0x350, 0x115e, 0x1161, 0x17b3, 0x17b6, 0x2801, 0x3001, 0x3163, 0x3165, 0xfe10, 0xff9f, 0xffa1]) {
+    assert.equal(esc(c(cp)), c(cp), cp.toString(16));
+  }
+});
+
+// ---- wire-faithful parsing ----------------------------------------------------------------
+const lex = (text) => R.analyzeRaw(R.rawParse(text)).tree;
+
+test('number lexemes are kept verbatim', () => {
+  for (const n of ['9007199254740993', '18446744073709551615', '1e999', '1.0', '-0', '1E+2', '-1.50e-3', '0']) {
+    assert.equal(lex(n).text, n);
+  }
+  const t = lex('[9007199254740993, 1.10, -0, 1E+2]');
+  assert.deepEqual(t.items.map((x) => x.text), ['9007199254740993', '1.10', '-0', '1E+2']);
+});
+
+test('members keep wire order and duplicates', () => {
+  const t = lex('{"2":"a","1":"b","2":"c"}');
+  assert.deepEqual(t.entries.map((e) => e.key.text + e.value.text), ['"2""a"', '"1""b"', '"2""c"']);
+});
+
+test('strings are decoded then escaped', () => {
+  const t = lex('{"k\\u202e":"a\\u202eb\\n\\"q\\\\"}');
+  assert.equal(t.entries[0].key.text, '"k\\u202E"');
+  assert.equal(t.entries[0].value.text, '"a\\u202Eb\\u000A\\"q\\\\"');
+  assert.equal(lex('"\\ud83d\\ude00"').text, '"' + c(0x1f600) + '"');
+  assert.equal(lex('"\\ud800"').text, '"\\uD800"');
+});
+
+test('literals, empty containers and whitespace', () => {
+  const t = lex(' \n{ "a" : [ ] , "b" : { } , "c" : [true,false,null] } ');
+  assert.equal(t.entries[0].value.t, 'arr');
+  assert.deepEqual(t.entries[2].value.items.map((x) => x.text), ['true', 'false', 'null']);
+});
+
+test('the depth and node limits and gating still apply to parsed text', () => {
+  const d = 100000;
+  const r = R.analyzeRaw(R.rawParse('['.repeat(d) + '1' + ']'.repeat(d)));
+  assert.equal(r.reviewable, false);
+  const many = R.analyzeRaw(R.rawParse('[' + new Array(R.MAX_NODES + 10).fill('1').join(',') + ']'));
+  assert.equal(many.reviewable, false);
+  const big = R.analyzeRaw(R.rawParse(JSON.stringify({ a: 'x'.repeat(5000) })));
+  assert.equal(big.collapsed, 1);
+});
+
+test('malformed JSON is refused', () => {
+  for (const bad of ['', '{', '[1,]', '{"a":1,}', '{"a" 1}', '{a:1}', '01', '1.', '.5', '+1', '"abc', '"a\\x"', 'nul', '[1] x', '{"a":1}}', '"\u0001"'.replace('\\u0001', String.fromCharCode(1)), "'a'", '[1 2]', 'NaN', '-']) {
+    assert.throws(() => R.rawParse(bad), SyntaxError, JSON.stringify(bad));
+  }
+});
+
+test('parseApproval separates metadata from wire-faithful arguments', () => {
+  const text = '{"id":"x","state":"pending","arguments_sha256":"ab","arguments":{"n":9007199254740993,"f":1.10}}';
+  const r = R.parseApproval(text);
+  assert.ok(r.ok);
+  assert.equal(r.meta.state, 'pending');
+  assert.equal(r.meta.arguments, undefined);
+  assert.deepEqual(r.args.tree.entries.map((e) => e.value.text), ['9007199254740993', '1.10']);
+});
+
+test('parseApproval: no arguments, duplicate arguments, malformed, non-object', () => {
+  assert.equal(R.parseApproval('{"state":"approved"}').args, null);
+  assert.equal(R.parseApproval('{"arguments":1,"arguments":2}').ok, false);
+  assert.equal(R.parseApproval('{"arguments":').ok, false);
+  assert.equal(R.parseApproval('[1]').ok, false);
+  assert.equal(R.parseApproval('').ok, false);
+});
+
+test('a nested "arguments" key is not mistaken for the top-level one', () => {
+  const r = R.parseApproval('{"x":{"arguments":1},"arguments":2}');
+  assert.equal(r.args.tree.text, '2');
 });

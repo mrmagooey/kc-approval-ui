@@ -176,7 +176,50 @@ test('409 not_pending shows "already <state>" and removes the card', async ({ pa
   await expect(cards(page)).toHaveCount(0);
 });
 
-test('409 arguments_mismatch re-fetches, asks for a new review and holds Approve for 2 s', async ({ page, stack }) => {
+test('409 arguments_mismatch re-fetches, re-renders the new arguments, holds Approve 2 s and re-gates a big value', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  const c = card(page, a.id);
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  const NEW_SHA = 'f'.repeat(64);
+  // From now on the detail GET answers with changed arguments, one of them over 4 KiB.
+  let gets = 0;
+  await page.route(`**/api/approvals/${a.id}`, async (route) => {
+    gets += 1;
+    const meta = await (await route.fetch()).json();
+    meta.arguments_sha256 = NEW_SHA;
+    meta.arguments = { path: '/data/CHANGED', blob: 'B'.repeat(5000) };
+    await route.fulfill({ json: meta });
+  });
+  await stack.control('/control/fail_next', {
+    path: `/v1/approvals/${a.id}/decision`,
+    status: 409,
+    body: { code: 'arguments_mismatch', message: 'digest differs', field: 'arguments_sha256' },
+  });
+  const posted = [];
+  page.on('request', (r) => {
+    if (r.method() === 'POST' && r.url().endsWith('/decision')) posted.push(r.postDataJSON());
+  });
+  const clickedAt = Date.now();
+  await c.getByTestId('approve').click();
+  await expect(c.getByTestId('card-status')).toContainText('Arguments changed, review again');
+  await expect.poll(() => gets).toBe(1);
+  await expect(c.getByTestId('args')).toContainText('/data/CHANGED');
+  await expect(c.getByTestId('args')).not.toContainText('/data/old.csv');
+  await expect(c.getByTestId('expand')).toHaveText('show all (5000 bytes)');
+  await expect(c.getByTestId('approve')).toBeDisabled();
+  await expect(c.getByTestId('deny')).toBeEnabled();
+  await c.getByTestId('expand').click();
+  // Enabled only after both the 2 s hold and the expansion.
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  expect(Date.now() - clickedAt).toBeGreaterThanOrEqual(1900);
+  await c.getByTestId('approve').click();
+  await expect.poll(() => posted.length).toBe(2);
+  expect(posted[0].arguments_sha256).toBe(a.arguments_sha256);
+  expect(posted[1]).toEqual({ decision: 'approve', arguments_sha256: NEW_SHA });
+});
+
+test('409 not_pending with state pending waits for the confirmation; a missing state does not print "undefined"', async ({ page, stack }) => {
   await signIn(page, stack);
   const a = await approval(stack);
   const c = card(page, a.id);
@@ -184,22 +227,119 @@ test('409 arguments_mismatch re-fetches, asks for a new review and holds Approve
   await stack.control('/control/fail_next', {
     path: `/v1/approvals/${a.id}/decision`,
     status: 409,
-    body: { code: 'arguments_mismatch', message: 'digest differs', field: 'arguments_sha256' },
+    body: { code: 'not_pending', message: 'in progress', state: 'pending' },
   });
-  let gets = 0;
-  page.on('request', (r) => {
-    if (r.method() === 'GET' && r.url().endsWith(`/api/approvals/${a.id}`)) gets += 1;
-  });
-  const clickedAt = Date.now();
   await c.getByTestId('approve').click();
-  await expect(c.getByTestId('card-status')).toContainText('Arguments changed, review again');
-  await expect.poll(() => gets).toBe(1);
+  await expect(c.getByTestId('card-status')).toContainText('already in progress, waiting for confirmation');
   await expect(c.getByTestId('approve')).toBeDisabled();
-  await expect(c.getByTestId('deny')).toBeEnabled();
-  await expect(c.getByTestId('approve')).toBeEnabled();
-  expect(Date.now() - clickedAt).toBeGreaterThanOrEqual(1900);
-  await c.getByTestId('approve').click();
+  await stack.control('/control/resolve', { id: a.id, state: 'approved', resolution: 'api' });
   await expect(cards(page)).toHaveCount(0);
+
+  const b = await approval(stack, { tool: 'second' });
+  await stack.control('/control/fail_next', {
+    path: `/v1/approvals/${b.id}/decision`,
+    status: 409,
+    body: { code: 'not_pending', message: 'gone' },
+  });
+  await card(page, b.id).getByTestId('approve').click();
+  await expect(T(page, 'toasts')).toContainText('Already resolved: second');
+  await expect(T(page, 'toasts')).not.toContainText('undefined');
+});
+
+test('numbers and members are shown exactly as sent', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  const c = card(page, a.id);
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await c.getByTestId('approve').scrollIntoViewIfNeeded();
+  // A second card whose detail GET carries lexemes a JS parse would change.
+  const b = await approval(stack, { tool: 'exact' });
+  await page.route(`**/api/approvals/${b.id}`, async (route) => {
+    const meta = await (await route.fetch()).json();
+    meta.arguments = '@@ARGS@@';
+    const body = JSON.stringify(meta).replace(
+      '"@@ARGS@@"',
+      '{"big":9007199254740993,"price":1.10,"z":-0,"e":1E+2,"huge":1e999,"u":18446744073709551615,"2":"a","1":"b","1":"dup"}',
+    );
+    await route.fulfill({ status: 200, contentType: 'application/json', body });
+  });
+  await page.reload();
+  const e = card(page, b.id);
+  const args = e.getByTestId('args');
+  await expect(args).toContainText('"big": 9007199254740993');
+  const text = await args.evaluate((n) => n.textContent);
+  for (const lexeme of ['9007199254740993', '1.10', '-0', '1E+2', '1e999', '18446744073709551615']) {
+    expect(text).toContain(': ' + lexeme);
+  }
+  expect(text).not.toContain('9007199254740992');
+  // Wire order, duplicates kept.
+  expect(text.indexOf('"2"')).toBeLessThan(text.indexOf('"1"'));
+  expect(text.match(/"1":/g)).toHaveLength(2);
+});
+
+test('a decision whose answer is lost says it may not have been recorded', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  const c = card(page, a.id);
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await page.route('**/decision', (route) => route.abort());
+  await c.getByTestId('approve').click();
+  await expect(c.getByTestId('card-status')).toContainText('may not have been recorded; check History');
+  await expect(c.getByTestId('card-status')).not.toContainText('was not recorded');
+  await expect(c.getByTestId('approve')).toBeEnabled();
+});
+
+test('a bare 401 on a decision or a detail load goes to the login page', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  const c = card(page, a.id);
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await page.route('**/decision', (route) => route.fulfill({ status: 401, json: { code: 'unauthorized', message: 'x' } }));
+  await c.getByTestId('approve').click();
+  await expect(page).toHaveURL(/\/login\?reason=expired$/);
+});
+
+test('a pending detail without arguments or digest is a load failure with both buttons disabled', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id).getByTestId('approve')).toBeEnabled();
+  const b = await approval(stack, { tool: 'broken' });
+  await page.route(`**/api/approvals/${b.id}`, async (route) => {
+    const meta = await (await route.fetch()).json();
+    delete meta.arguments;
+    await route.fulfill({ json: meta });
+  });
+  await page.reload();
+  const c = card(page, b.id);
+  await expect(c.getByTestId('retry')).toBeVisible();
+  await expect(c.getByTestId('approve')).toBeDisabled();
+  await expect(c.getByTestId('deny')).toBeDisabled();
+  const d = await approval(stack, { tool: 'garbled' });
+  await page.route(`**/api/approvals/${d.id}`, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{"state":"pending",' }));
+  await page.reload();
+  await expect(card(page, d.id).getByTestId('retry')).toBeVisible();
+  await expect(card(page, d.id).getByTestId('approve')).toBeDisabled();
+  await expect(card(page, d.id).getByTestId('deny')).toBeDisabled();
+});
+
+test('history keeps loaded pages and offers a refresh when something resolves', async ({ page, stack }) => {
+  await signIn(page, stack);
+  for (let i = 0; i < 27; i++) {
+    const a = await approval(stack, { tool: `bulk_${i}` });
+    await stack.control('/control/resolve', { id: a.id, state: 'denied', resolution: 'api' });
+  }
+  await T(page, 'tab-history').click();
+  await T(page, 'history-more').click();
+  await expect(T(page, 'history-item')).toHaveCount(27);
+  const n = await approval(stack, { tool: 'late' });
+  await expect(card(page, n.id)).toHaveCount(1);
+  await stack.control('/control/resolve', { id: n.id, state: 'approved', resolution: 'api' });
+  await expect(T(page, 'history-refresh')).toBeVisible();
+  await expect(T(page, 'history-item')).toHaveCount(27);
+  await T(page, 'history-refresh').click();
+  await expect(T(page, 'history-refresh')).toBeHidden();
+  await expect(T(page, 'history-item')).toHaveCount(25);
+  await expect(T(page, 'history-item').first()).toContainText('late');
 });
 
 test('the expiry countdown ticks, reaches "expired" and gates the buttons', async ({ page, stack }) => {
@@ -398,9 +538,9 @@ test('hostile_arguments_render_inert_and_gate_approve', async ({ page, stack }) 
   const key = '</script><img src=x onerror=window.__pwned=2>' + String.fromCharCode(0x202e);
   const big = 'A'.repeat(1_000_000);
   const a = await approval(stack, {
-    tool: payload,
-    conversation_ref: payload,
-    reasons: [{ kind: 'guard_ask', guard: payload, message: payload }],
+    tool: payload + bidi,
+    conversation_ref: payload + bidi,
+    reasons: [{ kind: 'guard_ask', guard: payload + bidi, message: 'ok' + bidi + payload }],
     arguments: { [key]: payload + bidi, big, nested: [{ deep: [payload, bidi] }] },
   });
   const c = card(page, a.id);
@@ -423,6 +563,11 @@ test('hostile_arguments_render_inert_and_gate_approve', async ({ page, stack }) 
   for (const ch of bidi) expect(shown.includes(ch)).toBe(false);
   await expect(c.getByTestId('tool')).toContainText('</script><img');
   await expect(c.getByTestId('reasons')).toContainText('</script><img');
+  for (const part of ['tool', 'reasons', 'meta']) {
+    const shownText = await c.getByTestId(part).evaluate((n) => n.textContent);
+    for (const ch of bidi) expect(shownText.includes(ch), `${part} holds a raw control character`).toBe(false);
+    for (const esc of ['\\u202E', '\\u200B', '\\uFEFF']) expect(shownText).toContain(esc);
+  }
 
   // The 1 MB value is collapsed and Approve is gated until it is expanded.
   await expect(c.getByTestId('expand')).toHaveText('show all (1000000 bytes)');
@@ -441,6 +586,9 @@ test('hostile_arguments_render_inert_and_gate_approve', async ({ page, stack }) 
   expect(dialogs).toEqual([]);
   await c.getByTestId('approve').click();
   await expect(cards(page)).toHaveCount(0);
+  const toastText = await T(page, 'toasts').evaluate((n) => n.textContent);
+  for (const ch of bidi) expect(toastText.includes(ch)).toBe(false);
+  expect(toastText).toContain('\\u202E');
 });
 
 test('the login page markup is inert too: hostile text in a username is not rendered as HTML', async ({ page, stack }) => {

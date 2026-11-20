@@ -20,8 +20,12 @@
     loggingOut: false,
     probing: false,
     view: 'pending',
-    history: { filter: 'all', cursor: null, loading: false, gen: 0 },
+    history: { filter: 'all', cursor: null, loading: false, gen: 0, userMore: 0 },
   };
+
+  // Every piece of server-supplied display text goes through here: invisible, control and
+  // bidi characters become visible \\uXXXX escapes.
+  const S = (v) => R.escapeInvisible(String(v));
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -47,14 +51,21 @@
     } catch (_) {
       return { status: 0, body: { code: 'network', message: 'cannot reach the server' } };
     }
+    let text = '';
+    try {
+      text = await r.text();
+    } catch (_) {
+      return { status: 0, body: { code: 'network', message: 'cannot reach the server' }, text: '' };
+    }
     let body = null;
     try {
-      body = await r.json();
+      body = JSON.parse(text);
     } catch (_) {
       /* empty or not JSON */
     }
-    if (r.status === 401 && body && body.code === 'session_expired' && !quiet) goLogin(true);
-    return { status: r.status, body: body || {}, headers: r.headers };
+    // Any 401 means there is no session any more.
+    if (r.status === 401 && !quiet) goLogin(true);
+    return { status: r.status, body: body && typeof body === 'object' ? body : {}, text, headers: r.headers };
   }
 
   function toast(text) {
@@ -104,15 +115,15 @@
 
   function sourceText(src) {
     if (src && typeof src === 'object') {
-      if (src.kind === 'capability') return 'capability ' + String(src.capability);
+      if (src.kind === 'capability') return 'capability ' + S(src.capability);
       if (src.kind === 'registry') return 'registry tool';
-      if (src.kind) return String(src.kind);
+      if (src.kind) return S(src.kind);
     }
     return 'unknown';
   }
 
   function reasonText(r) {
-    if (!r || typeof r !== 'object') return String(r);
+    if (!r || typeof r !== 'object') return S(r);
     switch (r.kind) {
       case 'requires_approval':
         return 'The tool is flagged as requiring approval.';
@@ -121,9 +132,9 @@
       case 'approval_tools':
         return 'The capability lists this tool as needing approval.';
       case 'guard_ask':
-        return 'Guard ' + String(r.guard) + ' asked: ' + String(r.message);
+        return 'Guard ' + S(r.guard) + ' asked: ' + S(r.message);
       default:
-        return String(r.kind);
+        return S(r.kind);
     }
   }
 
@@ -133,17 +144,17 @@
 
   function renderMeta(card) {
     const v = card.view;
-    card.title.textContent = String(v.tool);
+    card.title.textContent = S(v.tool);
     card.meta.replaceChildren();
     row(card.meta, 'Source', sourceText(v.source));
-    row(card.meta, 'Conversation', String(v.conversation_ref));
-    row(card.meta, 'Channel', String(v.channel_instance));
-    row(card.meta, 'Requested', fmtTime(v.created_at));
-    row(card.meta, 'Digest', 'sha256:' + String(v.arguments_sha256 || '').slice(0, 12));
+    row(card.meta, 'Conversation', S(v.conversation_ref));
+    row(card.meta, 'Channel', S(v.channel_instance));
+    row(card.meta, 'Requested', S(fmtTime(v.created_at)));
+    row(card.meta, 'Digest', 'sha256:' + S(String(v.arguments_sha256 || '').slice(0, 12)));
     card.reasons.replaceChildren();
     const reasons = Array.isArray(v.reasons) ? v.reasons : [];
     for (const r of reasons) card.reasons.append(el('li', null, reasonText(r)));
-    if (v.rewritten_by) card.reasons.append(el('li', null, 'Arguments rewritten by guard ' + String(v.rewritten_by)));
+    if (v.rewritten_by) card.reasons.append(el('li', null, 'Arguments rewritten by guard ' + S(v.rewritten_by)));
     card.reasons.hidden = card.reasons.children.length === 0;
     tickCard(card);
   }
@@ -223,7 +234,7 @@
 
   function renderArgs(card) {
     card.args.replaceChildren();
-    const a = R.analyze(card.detail.arguments === undefined ? null : card.detail.arguments);
+    const a = card.analysis;
     card.pendingExpand = a.collapsed;
     card.reviewable = a.reviewable;
     renderValue(a.tree, card.args, card);
@@ -340,6 +351,17 @@
     if (message) toast(message);
   }
 
+  function detailFailed(card, msg) {
+    card.loaded = false;
+    card.args.replaceChildren(S(msg) + ' ');
+    const retry = el('button', null, 'Retry');
+    retry.type = 'button';
+    retry.setAttribute('data-testid', 'retry');
+    retry.addEventListener('click', () => loadDetail(card));
+    card.args.append(retry);
+    updateButtons(card);
+  }
+
   async function loadDetail(card) {
     if (card.loading) return;
     card.loading = true;
@@ -348,25 +370,29 @@
     const r = await api('/api/approvals/' + encodeURIComponent(card.id));
     card.loading = false;
     if (app.leaving || app.cards.get(card.id) !== card) return;
-    if (r.status === 200 && r.body && r.body.state === 'pending') {
-      card.detail = r.body;
-      card.view = { ...card.view, ...r.body };
-      delete card.view.arguments;
-      card.loaded = true;
-      renderMeta(card);
-      renderArgs(card);
-      updateButtons(card);
-    } else if (r.status === 200 && r.body && r.body.state) {
-      removeCard(card.id, 'Already ' + r.body.state + ': ' + String(card.view.tool));
-    } else if (r.status === 404) {
-      removeCard(card.id, 'No longer available: ' + String(card.view.tool));
-    } else if (r.status !== 401) {
-      card.args.textContent = 'Could not load the arguments (' + (r.body.message || r.status) + ').';
-      const retry = el('button', null, 'Retry');
-      retry.type = 'button';
-      retry.setAttribute('data-testid', 'retry');
-      retry.addEventListener('click', () => loadDetail(card));
-      card.args.append(' ', retry);
+    if (r.status === 404) {
+      removeCard(card.id, 'No longer available: ' + S(card.view.tool));
+    } else if (r.status !== 200) {
+      detailFailed(card, 'Could not load the arguments (' + (r.body.message || r.status) + ').');
+    } else {
+      // The arguments are rendered from the response text, not from a parsed copy, so numbers and
+      // member order are shown exactly as sent.
+      const p = R.parseApproval(r.text);
+      if (!p.ok || typeof p.meta.state !== 'string') {
+        detailFailed(card, 'Could not read the arguments (invalid response).');
+      } else if (p.meta.state !== 'pending') {
+        removeCard(card.id, 'Already ' + S(p.meta.state) + ': ' + S(card.view.tool));
+      } else if (!p.args || !/^[0-9a-f]{64}$/.test(String(p.meta.arguments_sha256))) {
+        detailFailed(card, 'The response has no usable arguments or digest.');
+      } else {
+        card.detail = p.meta;
+        card.analysis = p.args;
+        card.view = { ...card.view, ...p.meta };
+        card.loaded = true;
+        renderMeta(card);
+        renderArgs(card);
+        updateButtons(card);
+      }
     }
   }
 
@@ -385,13 +411,14 @@
     if (app.leaving || app.cards.get(card.id) !== card) return;
     card.inflight = false;
     const code = r.body && r.body.code;
+    const tool = S(card.view.tool);
     if (r.status === 200) {
-      removeCard(card.id, cap(r.body.state || decision) + ': ' + String(card.view.tool));
+      removeCard(card.id, cap(S(r.body.state || decision)) + ': ' + tool);
     } else if (r.status === 202) {
       waitForResolve(card, 'Recorded, waiting for confirmation...');
     } else if (r.status === 409 && code === 'not_pending') {
       if (r.body.state === 'pending') waitForResolve(card, 'A decision is already in progress, waiting for confirmation...');
-      else removeCard(card.id, 'Already ' + String(r.body.state) + ': ' + String(card.view.tool));
+      else removeCard(card.id, 'Already ' + (typeof r.body.state === 'string' ? S(r.body.state) : 'resolved') + ': ' + tool);
     } else if (r.status === 409 && code === 'arguments_mismatch') {
       card.lockUntil = Date.now() + MISMATCH_LOCK_MS;
       clearTimeout(card.lockTimer);
@@ -400,9 +427,13 @@
       await loadDetail(card);
       updateButtons(card);
     } else if (r.status === 404) {
-      removeCard(card.id, 'No longer available: ' + String(card.view.tool));
-    } else if (r.status !== 401) {
-      setStatus(card, 'The decision was not recorded: ' + String(r.body.message || 'error ' + r.status), true);
+      removeCard(card.id, 'No longer available: ' + tool);
+    } else if (r.status === 0 || r.status === 502 || r.status === 504 || r.status === 408) {
+      // The request may have reached kubeclaw even though no answer came back.
+      setStatus(card, 'The decision may not have been recorded; check History.', true);
+      updateButtons(card);
+    } else {
+      setStatus(card, 'The decision was not recorded: ' + S(r.body.message || 'error ' + r.status), true);
       updateButtons(card);
     }
   }
@@ -444,9 +475,13 @@
   function onResolved(view) {
     if (view && app.cards.has(view.id)) {
       const tool = app.cards.get(view.id).view.tool;
-      removeCard(view.id, cap(view.state) + ': ' + String(tool));
+      removeCard(view.id, cap(S(view.state)) + ': ' + S(tool));
     }
-    if (app.view === 'history') loadHistory(true);
+    if (app.view === 'history') {
+      // Do not throw away pages the user loaded: offer a refresh instead.
+      if (app.history.userMore === 0) loadHistory(true);
+      else $('history-refresh').hidden = false;
+    }
   }
 
   function parse(e) {
@@ -563,8 +598,10 @@
     if (left <= 0) return goLogin(true);
     const w = $('session-warning');
     if (left <= WARN_BEFORE_S) {
-      w.textContent =
+      // Only touch the text when it changes (about once a minute): it is an alert region.
+      const text =
         'Your session ends at ' + fmtClock(app.expiresAt) + ' (in ' + Math.ceil(left / 60) + ' min). Sign in again afterwards. Approvals you don\'t decide time out in kubeclaw.';
+      if (w.textContent !== text) w.textContent = text;
       w.hidden = false;
     } else {
       w.hidden = true;
@@ -577,6 +614,8 @@
     const h = app.history;
     if (reset) {
       h.cursor = null;
+      h.userMore = 0;
+      $('history-refresh').hidden = true;
       h.gen += 1;
       h.loading = false;
       $('history-list').replaceChildren();
@@ -595,7 +634,7 @@
       const r = await api('/api/approvals?' + q);
       if (gen !== h.gen || app.leaving) return;
       if (r.status !== 200 || !r.body || !Array.isArray(r.body.items)) {
-        $('history-error').textContent = 'Could not load history: ' + String((r.body && r.body.message) || r.status);
+        $('history-error').textContent = 'Could not load history: ' + S((r.body && r.body.message) || r.status);
         $('history-error').hidden = false;
         break;
       }
@@ -609,23 +648,23 @@
     }
     h.loading = false;
     $('history-more').hidden = !h.cursor;
-    $('history-empty').hidden = shown > 0;
+    $('history-empty').hidden = shown > 0 || !!h.cursor;
   }
 
   function historyRow(v) {
     const li = el('li');
     li.setAttribute('data-testid', 'history-item');
-    li.dataset.state = v.state;
-    const left = el('span', null, String(v.tool));
-    const badge = el('span', 'badge', String(v.state));
-    badge.dataset.state = v.state;
+    li.dataset.state = String(v.state).replace(/[^a-z_]/g, '');
+    const left = el('span', null, S(v.tool));
+    const badge = el('span', 'badge', S(v.state));
+    badge.dataset.state = String(v.state).replace(/[^a-z_]/g, '');
     badge.setAttribute('data-testid', 'history-state');
     const sub = el('span', 'sub');
     const bits = [];
-    if (v.resolution) bits.push('by ' + v.resolution);
+    if (v.resolution) bits.push('by ' + S(v.resolution));
     if (v.decided_at) bits.push('decided ' + fmtTime(v.decided_at));
     bits.push('requested ' + fmtTime(v.created_at));
-    bits.push(String(v.channel_instance) + ' / ' + String(v.conversation_ref));
+    bits.push(S(v.channel_instance) + ' / ' + S(v.conversation_ref));
     sub.textContent = bits.join(' - ');
     li.append(left, badge, sub);
     return li;
@@ -661,7 +700,7 @@
     }
     app.me = r.body.username;
     app.expiresAt = r.body.session_expires_at;
-    $('me').textContent = String(app.me);
+    $('me').textContent = S(app.me);
     $('session-end').textContent = 'session ends ' + fmtClock(app.expiresAt);
     $('logout').addEventListener('click', logout);
     $('tab-pending').addEventListener('click', () => showView('pending'));
@@ -679,7 +718,11 @@
       app.history.filter = e.target.value;
       loadHistory(true);
     });
-    $('history-more').addEventListener('click', () => loadHistory(false));
+    $('history-more').addEventListener('click', () => {
+      app.history.userMore += 1;
+      loadHistory(false);
+    });
+    $('history-refresh').addEventListener('click', () => loadHistory(true));
     title();
     setInterval(tick, 1000);
     tick();
