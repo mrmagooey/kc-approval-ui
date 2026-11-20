@@ -30,6 +30,24 @@ function sseEvents(body) {
     });
 }
 
+// The first JSON object in `text` (core's first_json_object: fake-llm prefixes a tool result with "tool result received: ").
+function firstJsonObject(text) {
+  const start = text.indexOf('{');
+  if (start < 0) throw new Error(`no JSON object in ${JSON.stringify(text)}`);
+  let depth = 0;
+  let inStr = false;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (c === '\\') i++;
+      else if (c === '"') inStr = false;
+    } else if (c === '"') inStr = true;
+    else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return JSON.parse(text.slice(start, i + 1));
+  }
+  throw new Error(`unterminated JSON object in ${JSON.stringify(text)}`);
+}
+
 test('a real tool call is approved in the UI and the turn completes', async ({ page }) => {
   const user = need('KCA_REAL_USER');
   const password = need('KCA_REAL_PASSWORD');
@@ -43,7 +61,14 @@ test('a real tool call is approved in the UI and the turn completes', async ({ p
   await T(page, 'login-submit').click();
   await expect(T(page, 'me')).toHaveText(user);
   await expect(T(page, 'conn')).toHaveText('live');
-  await expect(T(page, 'card')).toHaveCount(0);
+  // Pending cards left by an earlier failed run would be mistaken for this run's: refuse to start with any.
+  await expect(T(page, 'card').or(T(page, 'empty')).first()).toBeVisible();
+  const stale = await T(page, 'card').count();
+  if (stale > 0) {
+    throw new Error(
+      `${stale} stale pending approval(s) from an earlier run are showing for ${user}: wait about 2 minutes for them to expire (KUBECLAW_APPROVAL_TIMEOUT_SECONDS, default 120 s), then run again`,
+    );
+  }
 
   // 2. Start the turn without awaiting it: it blocks on the approval until the click below.
   const stamp = Date.now();
@@ -75,12 +100,15 @@ test('a real tool call is approved in the UI and the turn completes', async ({ p
   await expect(card).toHaveCount(0);
   await expect(T(page, 'toasts')).toContainText('Approved: http_get');
 
-  // 5. The turn's reply: the approved tool ran (httpbin's /get echoes `url`, as in structured_approvals.rs).
+  // 5. The turn's reply: the approved tool ran (fake-llm's "tool result received: {json}" with httpbin's /get `url`, as core's first_json_object).
   const { status, body } = await turn;
   expect(status, `POST /message: ${body}`).toBe(200);
   const events = sseEvents(body);
   const done = events.find((e) => e.done === true) || events[events.length - 1];
-  expect(String(done && done.text), `final SSE event: ${JSON.stringify(done)}`).toContain('url');
+  const reply = String((done && done.text) || '');
+  expect(reply, `final SSE event: ${JSON.stringify(done)}`).toContain('tool result received');
+  const result = firstJsonObject(reply.slice(reply.indexOf('tool result received')));
+  expect(result, `tool result in: ${reply}`).toHaveProperty('url');
 
   // The decision shows in the history (newest first; earlier smoke runs of the same user may be listed below it).
   await T(page, 'tab-history').click();

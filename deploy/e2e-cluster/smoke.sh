@@ -243,7 +243,7 @@ tag="$(psql_scalar "UPDATE tool_manifest SET requires_approval = true WHERE name
 # Random, never printed: it travels on stdin and in the environment of the two commands that need it.
 USER_PW="$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')"
 ADMIN_TOKEN="$(printf '%s\n' "$ADMIN_PW" | "$ADMINCLI" --url "$ADMIN_ADDR" login --username "$ADMIN" --password-stdin 2>"$WORK/admin-login.err")" \
-  || die "kubeclaw-admin login as $ADMIN failed: $(cat "$WORK/admin-login.err") (an existing $ADMIN with another password? the core e2e uses $ADMIN_PW)"
+  || die "kubeclaw-admin login as $ADMIN failed: $(cat "$WORK/admin-login.err") (an existing $ADMIN with another password? it must have the core e2e's fixed admin password)"
 [ -n "$ADMIN_TOKEN" ] || die "kubeclaw-admin login printed no token"
 # The core test passes `--token <t>` (structured_approvals.rs:227); the same value goes through KUBECLAW_ADMIN_TOKEN here so it
 # is not in argv (kubeclaw-admin.rs:1328-1332).
@@ -315,15 +315,8 @@ via="$(psql_scalar "SELECT via FROM authz_audit WHERE id > ${HW} AND resource = 
 log "PASS audit: one approval:http_get approved/allow row, via api"
 
 # ---- 12. logout revoked the UI's session upstream ------------------------------------------------------------------------
-# Control first: a fresh direct login (POST /authenticate, support/mod.rs-style as structured_approvals.rs:236-248) must be
-# accepted by /v1/approvals, so a 401 for the UI's token below means revocation, not a broken endpoint or user.
-KCA_U="$FIXTURE_USER" KCA_P="$USER_PW" node -e 'process.stdout.write(JSON.stringify({type:"local",username:process.env.KCA_U,password:process.env.KCA_P}))' >"$WORK/auth.json"
-ctl_token="$(curl -s --max-time 20 -X POST -H 'content-type: application/json' --data-binary @"$WORK/auth.json" "$ADMIN_ADDR/authenticate" \
-  | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).token||"")}catch(e){}})')" || true
-[ -n "$ctl_token" ] || die "control login as $FIXTURE_USER via POST /authenticate returned no token"
-printf 'Authorization: Bearer %s\n' "$ctl_token" >"$WORK/ctl.hdr"
-[ "$(http_code -H @"$WORK/ctl.hdr" "$ADMIN_ADDR/v1/approvals")" = 200 ] || die "control: a fresh token is not accepted by GET /v1/approvals"
-curl -s -o /dev/null --max-time 10 -X POST -H @"$WORK/ctl.hdr" "$ADMIN_ADDR/admin/logout"
+# First the check itself: the token the UI held must now get 401. Then a control: a fresh direct login (POST /authenticate,
+# structured_approvals.rs:236-248) must be accepted by /v1/approvals, so the 401 means revocation, not a broken endpoint or user.
 if [ "${KCA_SMOKE_NO_TAP:-}" = 1 ]; then
   log "SKIP logout-revocation check (KCA_SMOKE_NO_TAP=1: the UI's token was not captured)"
 else
@@ -333,5 +326,12 @@ else
   [ "$code" = 401 ] || die "after the UI's logout the old session token got HTTP $code from GET /v1/approvals, want 401"
   log "PASS logout: the UI's old session token is refused upstream (401)"
 fi
+KCA_U="$FIXTURE_USER" KCA_P="$USER_PW" node -e 'process.stdout.write(JSON.stringify({type:"local",username:process.env.KCA_U,password:process.env.KCA_P}))' >"$WORK/auth.json"
+ctl_token="$(curl -s --max-time 20 -X POST -H 'content-type: application/json' --data-binary @"$WORK/auth.json" "$ADMIN_ADDR/authenticate" \
+  | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).token||"")}catch(e){}})')" || true
+[ -n "$ctl_token" ] || die "control login as $FIXTURE_USER via POST /authenticate returned no token"
+printf 'Authorization: Bearer %s\n' "$ctl_token" >"$WORK/ctl.hdr"
+[ "$(http_code -H @"$WORK/ctl.hdr" "$ADMIN_ADDR/v1/approvals")" = 200 ] || die "control: a fresh token is not accepted by GET /v1/approvals"
+curl -s -o /dev/null --max-time 10 -X POST -H @"$WORK/ctl.hdr" "$ADMIN_ADDR/admin/logout"
 
 log "PASS real-cluster smoke"
