@@ -1,0 +1,31 @@
+[package]
+name = "kca-fake"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Contract-faithful fake of the kubeclaw coordinator admin API and an OIDC IdP, for tests"
+
+[lib]
+name = "kca_fake"
+
+[[bin]]
+name = "kca-fake"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+base64.workspace = true
+url.workspace = true
+async-stream = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jsonwebtoken = "9"
+
+[dev-dependencies]
+reqwest.workspace = true
+futures = "0.3"
+bytes = "1"
