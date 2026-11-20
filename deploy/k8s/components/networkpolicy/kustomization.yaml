@@ -1,0 +1,8 @@
+# OPTIONAL component: a NetworkPolicy for kc-approval-ui (egress to the coordinator :9002 and DNS only; ingress :8080).
+# Opt in from an overlay:
+#   resources: [../../base]
+#   components: [../../components/networkpolicy]
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - networkpolicy.yaml

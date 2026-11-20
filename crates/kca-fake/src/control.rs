@@ -13,6 +13,7 @@
 //! | `POST /control/set_stream_delay` | `{ms}`: event stream requests answer after this delay (default 0) | `{}` |
 //! | `GET /control/stream_requests` | | `{count}` event stream requests received, answered or not |
 //! | `POST /control/fail_next` | `{path, status, code?, message?, body?, retry_after?, bare?}`: queues one failure (FIFO per path) for the next request to that exact path. `status` is 400..=599. `bare` gives an empty body; `body` replaces the JSON body; else `{code (default injected_failure), message}`; `retry_after` (secs) sets `Retry-After` | `{}` |
+//! | `GET /control/injected_count` | | `{count}` failures delivered from the `fail_next` queues |
 //! | `POST /control/set_oidc_disabled` | `{disabled: bool}`: `type: oidc` then answers 501 `admin_oidc_disabled` | `{}` |
 //! | `POST /control/set_login_throttle` | `{after_failures, retry_after_secs}`: after that many consecutive failed logins for a username, `/authenticate` answers 429 `login_throttled` + `Retry-After` until the window passes; a success clears the count; `after_failures: 0` turns it off | `{}` |
 //! | `POST /control/emit_reset` | `{}`: every open stream sends `reset` and closes | `{}` |
@@ -48,6 +49,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/control/set_keepalive", post(set_keepalive))
         .route("/control/set_stream_delay", post(set_stream_delay))
         .route("/control/stream_requests", get(stream_requests))
+        .route("/control/injected_count", get(injected_count))
         .route("/control/fail_next", post(fail_next))
         .route("/control/set_oidc_disabled", post(set_oidc_disabled))
         .route("/control/set_login_throttle", post(set_login_throttle))
@@ -214,6 +216,10 @@ async fn set_stream_delay(State(s): S, Json(b): Json<Ms>) -> Response {
 
 async fn stream_requests(State(s): S) -> Response {
     Json(json!({"count": s.lock().stream_requests})).into_response()
+}
+
+async fn injected_count(State(s): S) -> Response {
+    Json(json!({"count": s.lock().injected_count})).into_response()
 }
 
 async fn set_stream_cap(State(s): S, Json(b): Json<Cap>) -> Response {

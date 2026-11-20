@@ -179,21 +179,32 @@ impl Hubs {
 
     fn handle_for(&self, principal: Uuid) -> mpsc::UnboundedSender<Cmd> {
         let inner = &self.inner;
-        let mut map = inner.map.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(h) = map.get(&principal).filter(|h| !h.tx.is_closed()) {
-            return h.tx.clone();
+        let gen;
+        let tx;
+        let rx;
+        // Only the map entry is created under the lock (so two callers cannot both create one).
+        // The Hub owns a `MapGuard`, which locks the map in `Drop`, so it is built after the lock
+        // is released: no Hub can be dropped while the map is locked.
+        {
+            let mut map = inner.map.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(h) = map.get(&principal).filter(|h| !h.tx.is_closed()) {
+                return h.tx.clone();
+            }
+            gen = inner
+                .next_gen
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (t, r) = mpsc::unbounded_channel();
+            tx = t;
+            rx = r;
+            // Replacing a stale entry drops only a HubHandle (a sender), never a Hub.
+            map.insert(
+                principal,
+                HubHandle {
+                    gen,
+                    tx: tx.clone(),
+                },
+            );
         }
-        let gen = inner
-            .next_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, rx) = mpsc::unbounded_channel();
-        map.insert(
-            principal,
-            HubHandle {
-                gen,
-                tx: tx.clone(),
-            },
-        );
         let hub = Hub {
             principal,
             owner: inner.clone(),
@@ -594,6 +605,17 @@ impl Hub {
                                 }
                             }
                             polling = true;
+                        }
+                        Step::Connected(_) if polling => {
+                            // A periodic stream retry failed for some other reason than the
+                            // cap: keep polling (and the list and the mode) and try the stream
+                            // again later, rather than going stale in a backoff.
+                            let now = Instant::now();
+                            conn = Conn::Poll {
+                                next_poll: now,
+                                retry_at: now + jitter(cfg.stream_retry),
+                                inflight: None,
+                            };
                         }
                         Step::Connected(_) => {
                             failures += 1;

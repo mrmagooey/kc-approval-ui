@@ -1,0 +1,50 @@
+# OPTIONAL: shipped as the component deploy/k8s/components/networkpolicy, not part of the base. Add it to an overlay with
+# `components: [../../components/networkpolicy]`. Without it, the kubeclaw install leaves this pod's egress
+# unrestricted (an admin-client pod carries none of the labels its egress policies select).
+#
+# With it, the pod may reach: the coordinator on 9002, and DNS. Nothing else.
+#   * OIDC sign-in needs egress to the IdP's token endpoint: add the rule below, or sign-in fails.
+#   * With no `from`, any source that can reach the pod may connect to 8080; narrow it with the commented `from`
+#     below to your ingress controller's namespace.
+#   * NodeLocal DNSCache: pods then query the node-local address, not the kube-dns pods, so the DNS rule below does
+#     not match. Add the commented ipBlock rule for that address (169.254.20.25 by default, or your cluster's DNS IP).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kc-approval-ui
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kc-approval-ui
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 8080}
+      # from:
+      #   - namespaceSelector:
+      #       matchLabels: {kubernetes.io/metadata.name: ingress-nginx}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: coordinator}
+      ports:
+        - {protocol: TCP, port: 9002}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # NodeLocal DNSCache (see the note at the top):
+    # - to:
+    #     - ipBlock: {cidr: 169.254.20.25/32}
+    #   ports:
+    #     - {protocol: UDP, port: 53}
+    #     - {protocol: TCP, port: 53}
+    # OIDC: the IdP token endpoint (replace the CIDR with your IdP's addresses).
+    # - to:
+    #     - ipBlock: {cidr: 203.0.113.0/24}
+    #   ports:
+    #     - {protocol: TCP, port: 443}

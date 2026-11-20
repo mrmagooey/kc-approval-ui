@@ -188,6 +188,8 @@ pub struct Inner {
     /// Delay before an event stream answers (its headers), and how many were requested.
     pub stream_delay: Duration,
     pub stream_requests: usize,
+    /// Failures delivered from the `fail_next` queues.
+    pub injected_count: usize,
     pub fail_next: HashMap<String, Vec<Injected>>,
     pub logout_count: usize,
 }
@@ -225,6 +227,7 @@ impl Shared {
                 keepalive: Duration::from_secs(15),
                 stream_delay: Duration::ZERO,
                 stream_requests: 0,
+                injected_count: 0,
                 fail_next: HashMap::new(),
                 logout_count: 0,
             }),

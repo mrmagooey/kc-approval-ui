@@ -522,3 +522,45 @@ async fn switching_between_live_and_polling_resets_and_re_snapshots_with_the_mod
     assert_eq!(tab.expect("snapshot").await["mode"], "live");
     assert_eq!(late.until("snapshot").await["mode"], "live");
 }
+
+#[tokio::test]
+async fn a_failed_stream_retry_while_polling_keeps_polling() {
+    // A long backoff makes the old behaviour (stop polling, sit in backoff) outlast every wait.
+    let hub = HubConfig {
+        poll_interval: Duration::from_millis(80),
+        stream_retry: Duration::from_millis(300),
+        backoff_min: Duration::from_secs(60),
+        backoff_max: Duration::from_secs(60),
+        ..fast_hub()
+    };
+    let e = env(Opts {
+        hub,
+        ..Opts::default()
+    })
+    .await;
+    let (c, _) = user(&e, "alice").await;
+    e.ctl("set_stream_cap", json!({"cap": 0})).await;
+    let mut tab = e.tab(&c).await;
+    let snap = tab.expect("snapshot").await;
+    assert_eq!(snap["mode"], "polling");
+
+    // The next stream retry fails with a 500 (not the cap).
+    e.ctl(
+        "fail_next",
+        json!({"path": "/v1/approvals/events", "status": 500, "code": "boom", "message": "boom"}),
+    )
+    .await;
+    // The retry (about 300 ms) must actually hit the injected failure, so the new arm is exercised.
+    e.wait_count("injected_count", 1).await;
+    // Give the hub a moment to act on it (it is now either polling on or in a 60 s backoff).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (p1, _) = e.approval("alice", "t1", json!({})).await;
+    let got = tab.until("approval.created").await;
+    assert_eq!(
+        got["id"],
+        p1.as_str(),
+        "polling carried on after the failed retry"
+    );
+    assert_eq!(e.count("stream_count").await, 0, "still no stream");
+}
