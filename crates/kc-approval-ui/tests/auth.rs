@@ -7,6 +7,7 @@ use std::time::Duration;
 use kc_approval_ui::config::Config;
 use kc_approval_ui::http::{router, AppState};
 use kc_approval_ui::session::SessionId;
+use kc_approval_ui::upstream::UpstreamError;
 use kca_fake::{Fake, FakeHandle};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde_json::{json, Value};
@@ -366,9 +367,16 @@ async fn a_sixth_login_evicts_the_oldest_and_logs_it_out_upstream() {
     for _ in 0..5 {
         ids.push(e.login_ok("alice", "pw").await.1);
     }
+    let oldest = e.state.sessions.get(&ids[0]).unwrap().token;
+    let second = e.state.sessions.get(&ids[1]).unwrap().token;
     assert_eq!(e.logout_count().await, 0);
     let (_, sixth) = e.login_ok("alice", "pw").await;
     e.wait_logouts(1).await;
+    assert_eq!(
+        e.state.upstream.whoami(&oldest).await.unwrap_err(),
+        UpstreamError::Unauthorized
+    );
+    assert!(e.state.upstream.whoami(&second).await.is_ok());
     assert!(e.state.sessions.get(&ids[0]).is_none());
     for id in ids[1..].iter().chain([&sixth]) {
         assert!(e.state.sessions.get(id).is_some());
@@ -382,6 +390,7 @@ async fn logout_revokes_upstream_and_clears_the_cookie() {
     e.add_user("alice", "pw").await;
     let (cookie, id) = e.login_ok("alice", "pw").await;
     let end = e.state.sessions.subscribe_end(&id);
+    let token = e.state.sessions.get(&id).unwrap().token;
     let r = e
         .post("/auth/logout")
         .header("cookie", &cookie)
@@ -392,6 +401,10 @@ async fn logout_revokes_upstream_and_clears_the_cookie() {
     let c = cookie_named(&r, "kca_session").unwrap();
     assert_eq!(max_age(&c), 0);
     assert_eq!(e.logout_count().await, 1);
+    assert_eq!(
+        e.state.upstream.whoami(&token).await.unwrap_err(),
+        UpstreamError::Unauthorized
+    );
     assert!(e.state.sessions.get(&id).is_none());
     assert!(*end.borrow());
     // Without a session it is still a clean 204 and calls nothing upstream.
@@ -403,7 +416,7 @@ async fn logout_revokes_upstream_and_clears_the_cookie() {
 #[tokio::test]
 async fn a_session_past_its_ttl_is_rejected() {
     let e = env(Opts {
-        ttl: Duration::from_millis(400),
+        ttl: Duration::from_secs(1),
         ..Opts::default()
     })
     .await;
@@ -414,7 +427,7 @@ async fn a_session_past_its_ttl_is_rejected() {
     let id = SessionId::parse(c.split(';').next().unwrap().split_once('=').unwrap().1).unwrap();
     let end = e.state.sessions.subscribe_end(&id);
     assert!(e.state.sessions.get(&id).is_some());
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
     assert!(e.state.sessions.get(&id).is_none());
     assert!(*end.borrow());
 }
@@ -660,4 +673,86 @@ async fn oidc_routes_without_oidc_configured_are_a_501_page() {
         let r = e.http.get(e.url(p)).send().await.unwrap();
         assert_eq!(r.status(), StatusCode::NOT_IMPLEMENTED, "{p}");
     }
+}
+
+#[tokio::test]
+async fn logging_in_again_from_the_same_jar_replaces_the_session() {
+    let e = env(Opts::default()).await;
+    let uid = e.add_user("alice", "pw").await;
+    let (cookie, first) = e.login_ok("alice", "pw").await;
+    let old = e.state.sessions.get(&first).unwrap().token;
+    let r = e
+        .post("/auth/login")
+        .header("cookie", &cookie)
+        .json(&json!({"username": "alice", "password": "pw"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let c = cookie_named(&r, "kca_session").unwrap();
+    let second = SessionId::parse(c.split(';').next().unwrap().split_once('=').unwrap().1).unwrap();
+    assert_ne!(first, second);
+    e.wait_logouts(1).await;
+    assert!(e.state.sessions.get(&first).is_none());
+    assert_eq!(
+        e.state.upstream.whoami(&old).await.unwrap_err(),
+        UpstreamError::Unauthorized
+    );
+    assert_eq!(e.state.sessions.newest_for(uid).unwrap().0, second);
+    // Only one slot is used: four more logins evict nothing.
+    for _ in 0..4 {
+        e.login_ok("alice", "pw").await;
+    }
+    assert!(e.state.sessions.get(&second).is_some());
+    assert_eq!(e.logout_count().await, 1);
+}
+
+#[tokio::test]
+async fn a_failed_login_keeps_the_existing_session() {
+    let e = env(Opts::default()).await;
+    e.add_user("alice", "pw").await;
+    let (cookie, id) = e.login_ok("alice", "pw").await;
+    let r = e
+        .post("/auth/login")
+        .header("cookie", &cookie)
+        .json(&json!({"username": "alice", "password": "bad"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert!(e.state.sessions.get(&id).is_some());
+    assert_eq!(e.logout_count().await, 0);
+}
+
+#[tokio::test]
+async fn an_oidc_callback_with_a_session_cookie_replaces_that_session() {
+    let (e, uid) = oidc_env().await;
+    let (pq, pair) = oidc_to_callback(&e).await;
+    let r = callback(&e, &pq, Some(&pair)).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let c = cookie_named(&r, "kca_session").unwrap();
+    let session_pair = c.split(';').next().unwrap().to_string();
+    let first = e.state.sessions.newest_for(uid).unwrap().0;
+    let (pq, pair) = oidc_to_callback(&e).await;
+    let r = callback(&e, &pq, Some(&format!("{pair}; {session_pair}"))).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    e.wait_logouts(1).await;
+    assert!(e.state.sessions.get(&first).is_none());
+    assert_ne!(e.state.sessions.newest_for(uid).unwrap().0, first);
+}
+
+#[tokio::test]
+async fn https_origins_use_the_host_prefixed_login_cookie() {
+    let e = env(Opts {
+        https: true,
+        oidc: true,
+        ..Opts::default()
+    })
+    .await;
+    let r = e.http.get(e.url("/auth/oidc/start")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let c = cookie_named(&r, "__Host-kca_login").expect("host-prefixed login cookie");
+    assert!(c.contains("; Secure") && c.contains("; Path=/") && c.contains("; HttpOnly"));
+    assert!(!c.contains("Domain"));
+    assert!(cookie_named(&r, "kca_login").is_none());
 }

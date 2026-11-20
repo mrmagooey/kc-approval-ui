@@ -84,10 +84,15 @@ impl Upstream {
         if let Some(path) = &config.coordinator_ca {
             let pem = std::fs::read(path)
                 .map_err(|e| format!("KCA_COORDINATOR_CA_FILE cannot be read: {}", e.kind()))?;
-            let cert = reqwest::Certificate::from_pem(&pem).map_err(|_| {
+            let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|_| {
                 "KCA_COORDINATOR_CA_FILE is not a valid PEM certificate".to_string()
             })?;
-            b = b.add_root_certificate(cert);
+            if certs.is_empty() {
+                return Err("KCA_COORDINATOR_CA_FILE contains no certificate".into());
+            }
+            for c in certs {
+                b = b.add_root_certificate(c);
+            }
         }
         let http = b
             .build()
@@ -102,8 +107,14 @@ impl Upstream {
         })
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base, path)
+    /// The full URL for a path. A path that does not start with `/` could change the host of the
+    /// URL (`@evil`, `.evil`), so it is refused and the bearer token can never leave the coordinator.
+    fn url(&self, path: &str) -> Result<String, UpstreamError> {
+        if !path.starts_with('/') {
+            tracing::warn!("refused an upstream path that does not start with /");
+            return Err(UpstreamError::Unavailable);
+        }
+        Ok(format!("{}{}", self.base, path))
     }
 
     fn req(
@@ -111,11 +122,12 @@ impl Upstream {
         method: reqwest::Method,
         path: &str,
         token: &SecretString,
-    ) -> reqwest::RequestBuilder {
-        self.http
-            .request(method, self.url(path))
+    ) -> Result<reqwest::RequestBuilder, UpstreamError> {
+        Ok(self
+            .http
+            .request(method, self.url(path)?)
             .bearer_auth(token.expose())
-            .timeout(TOTAL_TIMEOUT)
+            .timeout(TOTAL_TIMEOUT))
     }
 
     async fn authenticate(
@@ -125,7 +137,7 @@ impl Upstream {
     ) -> Result<SecretString, UpstreamError> {
         let resp = self
             .http
-            .post(self.url("/authenticate"))
+            .post(self.url("/authenticate")?)
             .timeout(TOTAL_TIMEOUT)
             .json(&body)
             .send()
@@ -190,11 +202,10 @@ impl Upstream {
 
     /// Revokes the token upstream. Best effort: failures are logged and otherwise ignored.
     pub async fn logout(&self, token: &SecretString) {
-        match self
-            .req(reqwest::Method::POST, "/admin/logout", token)
-            .send()
-            .await
-        {
+        let Ok(req) = self.req(reqwest::Method::POST, "/admin/logout", token) else {
+            return;
+        };
+        match req.send().await {
             Ok(r) if r.status().is_success() || r.status() == StatusCode::UNAUTHORIZED => {}
             Ok(r) => tracing::warn!(status = %r.status(), "upstream logout refused"),
             Err(e) => {
@@ -211,7 +222,7 @@ impl Upstream {
         path_and_query: &str,
     ) -> Result<(StatusCode, Bytes), UpstreamError> {
         let resp = self
-            .req(reqwest::Method::GET, path_and_query, token)
+            .req(reqwest::Method::GET, path_and_query, token)?
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
@@ -228,7 +239,7 @@ impl Upstream {
         body: &serde_json::Value,
     ) -> Result<(StatusCode, Bytes), UpstreamError> {
         let resp = self
-            .req(reqwest::Method::POST, path, token)
+            .req(reqwest::Method::POST, path, token)?
             .header(reqwest::header::ACCEPT, "application/json")
             .json(body)
             .send()
@@ -247,7 +258,7 @@ impl Upstream {
     ) -> Result<BoxStream<'static, SseEvent>, UpstreamError> {
         let resp = self
             .http
-            .get(self.url("/v1/approvals/events"))
+            .get(self.url("/v1/approvals/events")?)
             .bearer_auth(token.expose())
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .send()
@@ -275,13 +286,20 @@ impl Upstream {
                     match bytes.next().await {
                         Some(Ok(chunk)) => match parser.push(&chunk) {
                             Some(events) => queue.extend(events),
-                            None => return None,
+                            None => {
+                                tracing::debug!("upstream event stream ended (oversized input)");
+                                return None;
+                            }
                         },
                         Some(Err(e)) => {
                             log_err("events", e);
+                            tracing::debug!("upstream event stream ended (error)");
                             return None;
                         }
-                        None => return None,
+                        None => {
+                            tracing::debug!("upstream event stream ended");
+                            return None;
+                        }
                     }
                 }
             },
@@ -334,6 +352,8 @@ pub struct SseParser {
     event: Option<String>,
     data: Vec<String>,
     id: Option<String>,
+    data_len: usize,
+    started: bool,
 }
 
 impl SseParser {
@@ -341,6 +361,16 @@ impl SseParser {
     /// beyond recovery (an oversized line) and the stream should end.
     pub fn push(&mut self, chunk: &[u8]) -> Option<Vec<SseEvent>> {
         self.buf.extend_from_slice(chunk);
+        if !self.started {
+            // A leading BOM is not part of the first field name.
+            if self.buf.len() < 3 && b"\xEF\xBB\xBF".starts_with(&self.buf) {
+                return Some(Vec::new());
+            }
+            self.started = true;
+            if self.buf.starts_with(b"\xEF\xBB\xBF") {
+                self.buf.drain(..3);
+            }
+        }
         let mut out = Vec::new();
         while let Some(pos) = self.buf.iter().position(|b| *b == b'\n' || *b == b'\r') {
             // A trailing CR may be the first half of CRLF: wait for the next byte.
@@ -353,7 +383,10 @@ impl SseParser {
                 1
             };
             let line: Vec<u8> = self.buf.drain(..pos + skip).take(pos).collect();
-            self.line(&String::from_utf8_lossy(&line), &mut out);
+            if !self.line(&String::from_utf8_lossy(&line), &mut out) {
+                tracing::warn!("upstream event data over the cap; ending the stream");
+                return None;
+            }
         }
         if self.buf.len() > MAX_SSE_BUFFER {
             return None;
@@ -361,21 +394,25 @@ impl SseParser {
         Some(out)
     }
 
-    fn line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
+    /// Handles one line. False when the event's data has outgrown the cap.
+    fn line(&mut self, line: &str, out: &mut Vec<SseEvent>) -> bool {
         if line.is_empty() {
-            if !self.data.is_empty() || self.event.is_some() {
+            // Only an event with data is dispatched.
+            if !self.data.is_empty() {
+                let event = self.event.take().filter(|e| !e.is_empty());
                 out.push(SseEvent {
-                    event: self.event.take().unwrap_or_else(|| "message".into()),
+                    event: event.unwrap_or_else(|| "message".into()),
                     data: std::mem::take(&mut self.data).join("\n"),
                     id: self.id.clone(),
                 });
             }
             self.event = None;
             self.data.clear();
-            return;
+            self.data_len = 0;
+            return true;
         }
         if line.starts_with(':') {
-            return;
+            return true;
         }
         let (field, value) = match line.split_once(':') {
             Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
@@ -383,10 +420,17 @@ impl SseParser {
         };
         match field {
             "event" => self.event = Some(value.to_string()),
-            "data" => self.data.push(value.to_string()),
+            "data" => {
+                self.data_len += value.len() + 1;
+                if self.data_len > MAX_SSE_BUFFER {
+                    return false;
+                }
+                self.data.push(value.to_string());
+            }
             "id" => self.id = Some(value.to_string()),
             _ => {}
         }
+        true
     }
 }
 
@@ -437,5 +481,57 @@ mod tests {
     fn oversized_input_ends_the_stream() {
         let mut p = SseParser::default();
         assert!(p.push(&vec![b'a'; MAX_SSE_BUFFER + 1]).is_none());
+    }
+
+    #[test]
+    fn only_events_with_data_are_dispatched() {
+        let mut p = SseParser::default();
+        assert!(p.push(b"event: lonely\n\n: c\n\n").unwrap().is_empty());
+        // The lonely event name does not leak into the next event.
+        assert_eq!(p.push(b"data: x\n\n").unwrap(), vec![ev("message", "x")]);
+    }
+
+    #[test]
+    fn empty_event_name_is_message() {
+        let mut p = SseParser::default();
+        assert_eq!(
+            p.push(b"event:\ndata: x\n\n").unwrap(),
+            vec![ev("message", "x")]
+        );
+    }
+
+    #[test]
+    fn data_over_the_cap_ends_the_stream() {
+        let mut p = SseParser::default();
+        let line = format!("data: {}\n", "a".repeat(100_000));
+        let mut ended = false;
+        for _ in 0..12 {
+            if p.push(line.as_bytes()).is_none() {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "1 MiB of data in one event must end the stream");
+        let mut p = SseParser::default();
+        for _ in 0..12 {
+            // Dispatching resets the budget.
+            assert!(p.push(format!("{line}\n").as_bytes()).is_some());
+        }
+    }
+
+    #[test]
+    fn a_leading_bom_is_stripped_even_when_split() {
+        let mut p = SseParser::default();
+        assert_eq!(
+            p.push(b"\xEF\xBB\xBFevent: a\ndata: 1\n\n").unwrap(),
+            vec![ev("a", "1")]
+        );
+        let mut p = SseParser::default();
+        let mut all = p.push(b"\xEF\xBB").unwrap();
+        all.extend(p.push(b"\xBFdata: 2\n\n").unwrap());
+        assert_eq!(all, vec![ev("message", "2")]);
+        // A BOM later in the stream is not special.
+        let mut p = SseParser::default();
+        assert!(p.push(b"data: 3\n\n").unwrap().len() == 1);
     }
 }

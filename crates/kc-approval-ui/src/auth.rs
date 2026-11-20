@@ -31,7 +31,14 @@ use crate::secret::SecretString;
 use crate::session::{random_token, Session, SessionId};
 use crate::upstream::{self, UpstreamError};
 
-pub const LOGIN_COOKIE: &str = "kca_login";
+/// Login-state cookie name: `__Host-` on https origins (no sibling-subdomain cookie tossing).
+pub fn login_cookie_name(config: &Config) -> &'static str {
+    if config.secure {
+        "__Host-kca_login"
+    } else {
+        "kca_login"
+    }
+}
 pub const LOGIN_COOKIE_MAX_AGE: u64 = 600;
 pub const PENDING_TTL: Duration = Duration::from_secs(600);
 pub const MAX_PENDING: usize = 1_000;
@@ -39,6 +46,8 @@ const IDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IDP_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// The best-effort upstream logout of a user's own session must not hold the response long.
 const LOGOUT_WAIT: Duration = Duration::from_secs(5);
+/// Bound on the upstream logout of a token whose whoami failed.
+const DROP_TOKEN_WAIT: Duration = Duration::from_secs(3);
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -84,7 +93,7 @@ pub fn clear_session_cookie(config: &Config) -> HeaderValue {
 }
 
 fn clear_login_cookie(config: &Config) -> HeaderValue {
-    cookie(config, LOGIN_COOKIE, "", 0)
+    cookie(config, login_cookie_name(config), "", 0)
 }
 
 /// The value of the first cookie called `name`.
@@ -129,7 +138,13 @@ impl FromRequestParts<AppState> for AuthedSession {
 }
 
 fn request_ip(headers: &HeaderMap, peer: Option<ConnectInfo<SocketAddr>>, hops: usize) -> IpAddr {
-    let peer = peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
+    let peer = peer.map_or_else(
+        || {
+            tracing::warn!("no peer address on the request; rate limits share one key");
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        },
+        |c| c.0.ip(),
+    );
     client_ip(headers, peer, hops)
 }
 
@@ -148,15 +163,24 @@ fn throttled(w: Duration) -> Response {
 
 /// Turns a fresh upstream token into a session. If whoami fails the token is dropped (logged out
 /// upstream, best effort) and no session exists.
-async fn establish(state: &AppState, token: SecretString) -> Result<(SessionId, Duration), ()> {
+///
+/// A session the request already carried (`previous`) is replaced: it is removed just before the
+/// new one is created (so it does not cost a slot) and logged out upstream in a spawned task.
+async fn establish(
+    state: &AppState,
+    token: SecretString,
+    previous: Option<SessionId>,
+) -> Result<(SessionId, Duration), ()> {
     let who = match state.upstream.whoami(&token).await {
         Ok(w) => w,
         Err(_) => {
-            state.upstream.logout(&token).await;
+            let _ = tokio::time::timeout(DROP_TOKEN_WAIT, state.upstream.logout(&token)).await;
             return Err(());
         }
     };
-    let (id, evicted) = state.sessions.create(who.user_id, &who.username, token);
+    let replaced = previous.and_then(|p| state.sessions.remove(&p));
+    let (id, mut evicted) = state.sessions.create(who.user_id, &who.username, token);
+    evicted.extend(replaced.map(|s| s.token));
     for t in evicted {
         let up = state.upstream.clone();
         tokio::spawn(async move { up.logout(&t).await });
@@ -251,7 +275,7 @@ async fn login(
     {
         Ok(token) => {
             reservation.success();
-            match establish(&st, token).await {
+            match establish(&st, token, session_id_from(&headers, &st.config)).await {
                 Ok((id, remaining)) => (
                     StatusCode::NO_CONTENT,
                     [(
@@ -528,7 +552,12 @@ async fn oidc_start(
         .into_response();
     r.headers_mut().append(
         header::SET_COOKIE,
-        cookie(&st.config, LOGIN_COOKIE, &state, LOGIN_COOKIE_MAX_AGE),
+        cookie(
+            &st.config,
+            login_cookie_name(&st.config),
+            &state,
+            LOGIN_COOKIE_MAX_AGE,
+        ),
     );
     r
 }
@@ -551,7 +580,10 @@ async fn oidc_callback(
         q.entry(k.into_owned()).or_insert_with(|| v.into_owned());
     }
     // The state must be the one this browser was given, and is single use.
-    let (Some(state), Some(bound)) = (q.get("state"), cookie_value(&headers, LOGIN_COOKIE)) else {
+    let (Some(state), Some(bound)) = (
+        q.get("state"),
+        cookie_value(&headers, login_cookie_name(&st.config)),
+    ) else {
         return generic();
     };
     if !ct_eq(state, bound) {
@@ -584,7 +616,8 @@ async fn oidc_callback(
         Err(UpstreamError::OidcDisabled) => return failure_page(&st.config, Failure::Disabled),
         Err(_) => return generic(),
     };
-    let Ok((id, remaining)) = establish(&st, token).await else {
+    let Ok((id, remaining)) = establish(&st, token, session_id_from(&headers, &st.config)).await
+    else {
         return generic();
     };
     let mut r = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();

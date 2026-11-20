@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rand::RngCore;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -50,7 +49,7 @@ impl std::fmt::Debug for SessionId {
 /// 32 random bytes from the thread CSPRNG, base64url without padding.
 pub fn random_token() -> String {
     let mut b = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut b);
+    getrandom::fill(&mut b).expect("the OS random source is available");
     URL_SAFE_NO_PAD.encode(b)
 }
 
@@ -159,12 +158,13 @@ impl Sessions {
         let mut g = self.shared.lock();
         g.sweep(now);
         let mut evicted = Vec::new();
-        while g
+        // The queue entry goes first, unconditionally, so the loop always makes progress.
+        while let Some(oldest) = g
             .by_principal
-            .get(&principal)
-            .is_some_and(|q| q.len() >= MAX_SESSIONS_PER_USER)
+            .get_mut(&principal)
+            .filter(|q| q.len() >= MAX_SESSIONS_PER_USER)
+            .and_then(|q| q.pop_front())
         {
-            let oldest = g.by_principal[&principal][0].clone();
             if let Some(s) = g.take(&oldest) {
                 evicted.push(s.token);
             }

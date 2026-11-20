@@ -229,3 +229,78 @@ async fn events_stream_snapshot_then_live_events_and_typed_refusals() {
     .await;
     assert!(end.is_ok());
 }
+
+#[tokio::test]
+async fn paths_that_could_change_the_host_are_refused() {
+    let (f, up) = setup().await;
+    ctl(
+        &f,
+        "add_user",
+        json!({"username": "alice", "password": "pw"}),
+    )
+    .await;
+    let t = up.authenticate_local("alice", &pw("pw")).await.unwrap();
+    for bad in [
+        "@evil.example",
+        ".evil.example/x",
+        "v1/approvals",
+        "",
+        "http://evil.example/",
+    ] {
+        assert_eq!(
+            up.get_json(&t, bad).await.unwrap_err(),
+            UpstreamError::Unavailable,
+            "{bad:?}"
+        );
+        assert_eq!(
+            up.post_json(&t, bad, &json!({})).await.unwrap_err(),
+            UpstreamError::Unavailable,
+            "{bad:?}"
+        );
+    }
+    assert!(up.get_json(&t, "/v1/approvals").await.is_ok());
+}
+
+fn cfg_with_ca(path: &std::path::Path) -> Config {
+    let p = path.to_str().unwrap().to_string();
+    Config::from_vars(|k| match k {
+        "KCA_PUBLIC_ORIGIN" => Some("http://127.0.0.1:1".into()),
+        "KCA_COORDINATOR_ADMIN_URL" => Some("https://coordinator.example:9002".into()),
+        "KCA_COORDINATOR_CA_FILE" => Some(p.clone()),
+        _ => None,
+    })
+    .unwrap()
+}
+
+// A public root CA certificate (Amazon Root CA 3); it is only parsed, never used for traffic.
+const CA_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBtjCCAVugAwIBAgITBmyf1XSXNmY/Owua2eiedgPySjAKBggqhkjOPQQDAjA5
+MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6b24g
+Um9vdCBDQSAzMB4XDTE1MDUyNjAwMDAwMFoXDTQwMDUyNjAwMDAwMFowOTELMAkG
+A1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJvb3Qg
+Q0EgMzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABCmXp8ZBf8ANm+gBG1bG8lKl
+ui2yEujSLtf6ycXYqm0fc4E7O5hrOXwzpcVOho6AF2hiRVd9RFgdszflZwjrZt6j
+QjBAMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgGGMB0GA1UdDgQWBBSr
+ttvXBp43rDCGB5Fwx5zEGbF4wDAKBggqhkjOPQQDAgNJADBGAiEA4IWSoxe3jfkr
+BqWTrBqYaGFy+uGh0PsceGCmQ5nFuMQCIQCcAu/xlJyzlvnrxir4tiz+OpAUFteM
+YyRIHN8wfdVoOw==
+-----END CERTIFICATE-----
+";
+
+#[test]
+fn the_coordinator_ca_file_is_loaded_and_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("ca.pem");
+    // A bundle of two certificates loads.
+    std::fs::write(&good, format!("{CA_PEM}{CA_PEM}")).unwrap();
+    assert!(Upstream::new(&cfg_with_ca(&good)).is_ok());
+
+    let junk = dir.path().join("junk.pem");
+    std::fs::write(&junk, "not a certificate").unwrap();
+    let e = Upstream::new(&cfg_with_ca(&junk)).err().unwrap();
+    assert!(e.contains("KCA_COORDINATOR_CA_FILE"), "{e}");
+
+    let missing = dir.path().join("missing.pem");
+    let e = Upstream::new(&cfg_with_ca(&missing)).err().unwrap();
+    assert!(e.contains("cannot be read"), "{e}");
+}
