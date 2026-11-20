@@ -1,0 +1,25 @@
+[package]
+name = "kc-approval-ui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "kc_approval_ui"
+
+[[bin]]
+name = "kc-approval-ui"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
