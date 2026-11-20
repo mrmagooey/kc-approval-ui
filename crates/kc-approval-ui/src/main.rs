@@ -31,9 +31,10 @@ async fn main() {
         }
     };
     tracing::info!(bind = %config.bind, origin = %config.public_origin_str, "listening");
+    let shutdown = state.shutdown.clone();
     let app = router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
     if let Err(e) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown))
         .await
     {
         eprintln!("kc-approval-ui: server error: {e}");
@@ -41,8 +42,8 @@ async fn main() {
     }
 }
 
-/// Resolves on SIGTERM or SIGINT so in-flight requests can finish.
-async fn shutdown_signal() {
+/// Resolves on SIGTERM or SIGINT so in-flight requests can finish; open event streams are closed.
+async fn shutdown_signal(shutdown: tokio_util::sync::CancellationToken) {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
     let mut int = signal(SignalKind::interrupt()).expect("install SIGINT handler");
@@ -51,4 +52,6 @@ async fn shutdown_signal() {
         _ = int.recv() => {}
     }
     tracing::info!("shutting down");
+    // Event streams never end on their own, so close them or graceful shutdown would wait forever.
+    shutdown.cancel();
 }

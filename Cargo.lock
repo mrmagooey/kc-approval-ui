@@ -696,6 +696,7 @@ dependencies = [
 name = "kc-approval-ui"
 version = "0.1.0"
 dependencies = [
+ "async-stream",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -709,6 +710,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tower",
  "tower-http",
  "tracing",

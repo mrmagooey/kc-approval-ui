@@ -9,12 +9,15 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
 
+use crate::api;
 use crate::auth::{self, Oidc};
 use crate::checks::require_same_origin_post;
 use crate::config::Config;
 use crate::errors::ApiError;
+use crate::hub::{HubConfig, Hubs};
 use crate::limiter::{LoginLimiter, OidcStartLimiter};
 use crate::session::{Sessions, SESSION_TTL, SWEEP_INTERVAL};
 use crate::upstream::Upstream;
@@ -35,6 +38,9 @@ pub struct AppState {
     pub oidc_start_limiter: OidcStartLimiter,
     /// Present when OIDC is configured.
     pub oidc: Option<Arc<Oidc>>,
+    pub hubs: Hubs,
+    /// Cancelled on process shutdown: ends every hub and closes every event stream.
+    pub shutdown: CancellationToken,
 }
 
 impl AppState {
@@ -45,10 +51,22 @@ impl AppState {
     }
 
     pub fn with_session_ttl(config: Arc<Config>, ttl: Duration) -> Result<AppState, String> {
+        Self::with_options(config, ttl, HubConfig::default())
+    }
+
+    pub fn with_options(
+        config: Arc<Config>,
+        ttl: Duration,
+        hub: HubConfig,
+    ) -> Result<AppState, String> {
         let sessions = Sessions::new(ttl);
         sessions.spawn_sweeper(SWEEP_INTERVAL);
+        let upstream = Upstream::new(&config)?;
+        let shutdown = CancellationToken::new();
         Ok(AppState {
-            upstream: Upstream::new(&config)?,
+            hubs: Hubs::new(sessions.clone(), upstream.clone(), hub, shutdown.clone()),
+            shutdown,
+            upstream,
             oidc: config
                 .oidc
                 .as_ref()
@@ -120,7 +138,7 @@ fn html(text: &'static str) -> impl IntoResponse {
 }
 
 pub fn router(state: AppState) -> Router {
-    build(state, auth::routes(), REQUEST_TIMEOUT)
+    build(state, auth::routes().merge(api::routes()), REQUEST_TIMEOUT)
 }
 
 /// The router with extra routes merged in and an explicit timeout. The 16 KiB body limit wraps the

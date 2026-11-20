@@ -65,6 +65,14 @@ pub struct SseEvent {
     pub id: Option<String>,
 }
 
+/// What the raw event stream yields: every received chunk counts as `Activity` (keepalive
+/// comments included), so a caller can run an idle watchdog; completed events follow it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamItem {
+    Activity,
+    Event(SseEvent),
+}
+
 #[derive(Clone)]
 pub struct Upstream {
     base: String,
@@ -256,6 +264,22 @@ impl Upstream {
         &self,
         token: &SecretString,
     ) -> Result<BoxStream<'static, SseEvent>, UpstreamError> {
+        let raw = self.events_raw(token).await?;
+        Ok(raw
+            .filter_map(|i| async move {
+                match i {
+                    StreamItem::Event(e) => Some(e),
+                    StreamItem::Activity => None,
+                }
+            })
+            .boxed())
+    }
+
+    /// `events`, plus an `Activity` item for every chunk of bytes received.
+    pub async fn events_raw(
+        &self,
+        token: &SecretString,
+    ) -> Result<BoxStream<'static, StreamItem>, UpstreamError> {
         let resp = self
             .http
             .get(self.url("/v1/approvals/events")?)
@@ -276,7 +300,7 @@ impl Upstream {
             (
                 resp.bytes_stream().boxed(),
                 SseParser::default(),
-                std::collections::VecDeque::<SseEvent>::new(),
+                std::collections::VecDeque::<StreamItem>::new(),
             ),
             |(mut bytes, mut parser, mut queue)| async move {
                 loop {
@@ -285,7 +309,10 @@ impl Upstream {
                     }
                     match bytes.next().await {
                         Some(Ok(chunk)) => match parser.push(&chunk) {
-                            Some(events) => queue.extend(events),
+                            Some(events) => {
+                                queue.push_back(StreamItem::Activity);
+                                queue.extend(events.into_iter().map(StreamItem::Event));
+                            }
                             None => {
                                 tracing::debug!("upstream event stream ended (oversized input)");
                                 return None;
