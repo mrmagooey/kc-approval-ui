@@ -3,8 +3,10 @@
 //!
 //! Payloads (approval views, snapshots) are never logged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -70,7 +72,9 @@ impl Default for HubConfig {
 /// `d` scaled by a random factor in 0.8..=1.2.
 pub fn jitter(d: Duration) -> Duration {
     let mut b = [0u8; 4];
-    getrandom::fill(&mut b).expect("the OS random source is available");
+    if getrandom::fill(&mut b).is_err() {
+        return d;
+    }
     let unit = f64::from(u32::from_le_bytes(b)) / f64::from(u32::MAX);
     d.mul_f64(0.8 + 0.4 * unit)
 }
@@ -192,7 +196,6 @@ impl Hubs {
         );
         let hub = Hub {
             principal,
-            gen,
             owner: inner.clone(),
             rx,
             tabs: HashMap::new(),
@@ -200,6 +203,12 @@ impl Hubs {
             list: None,
             grace_at: Some(Instant::now() + inner.cfg.grace),
             had_conn: false,
+            mode: Mode::Live,
+            guard: Some(MapGuard {
+                owner: inner.clone(),
+                principal,
+                gen,
+            }),
         };
         tokio::spawn(hub.run());
         tx
@@ -298,7 +307,6 @@ impl TabStream {
 
 struct Hub {
     principal: Uuid,
-    gen: u64,
     owner: Arc<HubsInner>,
     rx: mpsc::UnboundedReceiver<Cmd>,
     tabs: HashMap<u64, mpsc::Sender<TabMsg>>,
@@ -309,6 +317,9 @@ struct Hub {
     grace_at: Option<Instant>,
     /// True once a connection (stream or polling) has been up: later ones announce `reset`.
     had_conn: bool,
+    mode: Mode,
+    /// Removes the map entry when the hub ends, by whatever route.
+    guard: Option<MapGuard>,
 }
 
 /// The session whose token the hub uses.
@@ -318,9 +329,24 @@ struct Cur {
     end: watch::Receiver<bool>,
 }
 
+type ConnectFut = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    Result<BoxStream<'static, StreamItem>, UpstreamError>,
+                    tokio::time::error::Elapsed,
+                >,
+            > + Send,
+    >,
+>;
+type PollFut = Pin<Box<dyn Future<Output = Result<PollOutcome, PollErr>> + Send>>;
+
+/// The upstream connection. In-flight work (a connect, a poll) lives in the state, so hub
+/// commands never cancel it, and every deadline is absolute and set once.
 enum Conn {
-    /// Open the stream now.
+    /// A connection is wanted; the loop turns this into `Connecting`.
     Connect,
+    Connecting(ConnectFut),
     Stream {
         s: BoxStream<'static, StreamItem>,
         last: Instant,
@@ -331,6 +357,7 @@ enum Conn {
     Poll {
         next_poll: Instant,
         retry_at: Instant,
+        inflight: Option<PollFut>,
     },
 }
 
@@ -341,14 +368,62 @@ enum Step {
     Item(Option<StreamItem>),
     Idle,
     BackoffDone,
-    Polled(Result<PollOutcome, UpstreamError>),
+    Polled(Result<PollOutcome, PollErr>),
     RetryStream,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Live,
+    Polling,
+}
+
+impl Mode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Mode::Live => "live",
+            Mode::Polling => "polling",
+        }
+    }
 }
 
 struct PollOutcome {
     current: Vec<Value>,
     /// Approvals that left the pending list, with their real final state.
     resolved: Vec<Value>,
+}
+
+/// Why a poll failed.
+enum PollErr {
+    Upstream(UpstreamError),
+    /// A safety bound was hit (the reason is a fixed string, never upstream data).
+    Bound(&'static str),
+}
+
+impl From<UpstreamError> for PollErr {
+    fn from(e: UpstreamError) -> Self {
+        PollErr::Upstream(e)
+    }
+}
+
+/// Removes the hub's map entry (by generation) when the task ends, however it ends.
+struct MapGuard {
+    owner: Arc<HubsInner>,
+    principal: Uuid,
+    gen: u64,
+}
+
+impl Drop for MapGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .owner
+            .map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.get(&self.principal).is_some_and(|h| h.gen == self.gen) {
+            map.remove(&self.principal);
+        }
+    }
 }
 
 fn id_of(v: &Value) -> Option<Uuid> {
@@ -361,6 +436,22 @@ fn is_too_many_streams(status: StatusCode, body: &[u8]) -> bool {
             .ok()
             .and_then(|v| v.get("code")?.as_str().map(|c| c == "too_many_streams"))
             .unwrap_or(false)
+}
+
+/// Validates the cursor a page returned: a repeat, or one past the page bound, fails the poll.
+fn next_cursor(
+    seen: &mut HashSet<String>,
+    cursor: Option<String>,
+    page: usize,
+) -> Result<Option<String>, &'static str> {
+    let Some(c) = cursor else { return Ok(None) };
+    if !seen.insert(c.clone()) {
+        return Err("repeated cursor");
+    }
+    if page + 1 >= MAX_POLL_PAGES {
+        return Err("too many pages");
+    }
+    Ok(Some(c))
 }
 
 impl Hub {
@@ -381,7 +472,7 @@ impl Hub {
             if cur.is_none() {
                 let Some((sid, token)) = sessions.newest_for(self.principal) else {
                     tracing::debug!(principal = %self.principal, "hub has no live session");
-                    self.close_all(true);
+                    self.close_expired();
                     break;
                 };
                 let end = sessions.subscribe_end(&sid);
@@ -391,24 +482,27 @@ impl Hub {
                     None => Conn::Connect,
                 };
             }
+            if matches!(conn, Conn::Connect) {
+                let up = upstream.clone();
+                let token = cur.as_ref().expect("set above").token.clone();
+                let deadline = Instant::now() + cfg.header_timeout;
+                conn = Conn::Connecting(Box::pin(async move {
+                    tokio::time::timeout_at(deadline, up.events_raw(&token)).await
+                }));
+            }
             let Cur { sid, token, end } = cur.as_mut().expect("set above");
 
-            let known = match conn {
-                Conn::Poll { .. } => self.list.clone().unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            let had_list = self.list.is_some();
             let grace_at = self.grace_at;
             let step = {
                 let up = &upstream;
                 let cfg = &cfg;
                 let token = &*token;
                 let conn = &mut conn;
+                let list = &self.list;
                 async move {
                     match conn {
-                        Conn::Connect => Step::Connected(
-                            tokio::time::timeout(cfg.header_timeout, up.events_raw(token)).await,
-                        ),
+                        Conn::Connect => std::future::pending().await,
+                        Conn::Connecting(f) => Step::Connected(f.as_mut().await),
                         Conn::Stream { s, last } => {
                             tokio::select! {
                                 it = s.next() => Step::Item(it),
@@ -422,12 +516,21 @@ impl Hub {
                         Conn::Poll {
                             next_poll,
                             retry_at,
+                            inflight,
                         } => {
                             tokio::select! {
                                 _ = sleep_until(*retry_at) => Step::RetryStream,
                                 r = async {
-                                    sleep_until(*next_poll).await;
-                                    poll_pending(up, token, &known, had_list).await
+                                    if inflight.is_none() {
+                                        sleep_until(*next_poll).await;
+                                        let known = list.clone();
+                                        *inflight = Some(Box::pin(poll_pending(
+                                            up.clone(),
+                                            token.clone(),
+                                            known,
+                                        )));
+                                    }
+                                    inflight.as_mut().expect("set above").as_mut().await
                                 } => Step::Polled(r),
                             }
                         }
@@ -462,6 +565,7 @@ impl Hub {
                             conn = Conn::Stream { s, last: Instant::now() };
                             polling = false;
                             self.after_connect();
+                            self.mode = Mode::Live;
                         }
                         Step::Connected(Ok(Err(UpstreamError::Unauthorized))) => {
                             // Its own token was refused: that session is over.
@@ -478,9 +582,16 @@ impl Hub {
                             conn = Conn::Poll {
                                 next_poll: now,
                                 retry_at: now + jitter(cfg.stream_retry),
+                                inflight: None,
                             };
+                            failures = 0;
                             if !polling {
                                 self.after_connect();
+                                self.mode = Mode::Polling;
+                                // Tabs re-list, then get the list again with the new mode.
+                                if self.list.is_some() {
+                                    self.broadcast_snapshot();
+                                }
                             }
                             polling = true;
                         }
@@ -511,20 +622,22 @@ impl Hub {
                         Step::BackoffDone | Step::RetryStream => conn = Conn::Connect,
                         Step::Polled(Ok(out)) => {
                             self.apply_poll(out);
-                            if let Conn::Poll { next_poll, .. } = &mut conn {
-                                *next_poll = Instant::now() + jitter(cfg.poll_interval);
-                            }
+                            failures = 0;
+                            reschedule_poll(&mut conn, jitter(cfg.poll_interval));
                         }
-                        Step::Polled(Err(UpstreamError::Unauthorized)) => {
+                        Step::Polled(Err(PollErr::Upstream(UpstreamError::Unauthorized))) => {
                             sessions.remove(&sid);
                             conn = Conn::Connect;
                             cur = None;
                             polling = false;
                         }
-                        Step::Polled(Err(_)) => {
-                            if let Conn::Poll { next_poll, .. } = &mut conn {
-                                *next_poll = Instant::now() + jitter(cfg.poll_interval);
+                        Step::Polled(Err(e)) => {
+                            if let PollErr::Bound(reason) = e {
+                                tracing::warn!(principal = %self.principal, reason, "poll failed");
                             }
+                            failures += 1;
+                            let delay = jitter(cfg.poll_interval).max(backoff(&cfg, failures));
+                            reschedule_poll(&mut conn, delay);
                         }
                     }
                 }
@@ -545,6 +658,7 @@ impl Hub {
     fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Join(reply) => {
+                self.tabs.retain(|_, tx| !tx.is_closed());
                 if self.tabs.len() >= self.owner.cfg.max_tabs {
                     let _ = reply.send(Err(ApiError::too_many_tabs()));
                     return;
@@ -555,7 +669,7 @@ impl Hub {
                 if let Some(list) = &self.list {
                     let _ = tx.try_send(TabMsg::Event {
                         name: "snapshot",
-                        data: json!({ "items": list }).to_string(),
+                        data: self.snapshot_data(list),
                     });
                 }
                 if reply.send(Ok(Joined { id, rx })).is_ok() {
@@ -570,7 +684,19 @@ impl Hub {
         }
     }
 
+    fn snapshot_data(&self, items: &[Value]) -> String {
+        json!({ "mode": self.mode.as_str(), "items": items }).to_string()
+    }
+
+    fn broadcast_snapshot(&mut self) {
+        if let Some(list) = &self.list {
+            let data = self.snapshot_data(list);
+            self.broadcast("snapshot", data);
+        }
+    }
+
     fn note_tabs(&mut self) {
+        self.tabs.retain(|_, tx| !tx.is_closed());
         if self.tabs.is_empty() && self.grace_at.is_none() {
             self.grace_at = Some(Instant::now() + self.owner.cfg.grace);
         }
@@ -602,8 +728,8 @@ impl Hub {
                 else {
                     return;
                 };
-                self.broadcast("snapshot", json!({ "items": items }).to_string());
                 self.list = Some(items);
+                self.broadcast_snapshot();
             }
             "approval.created" => {
                 let Ok(v) = serde_json::from_str::<Value>(&ev.data) else {
@@ -634,7 +760,11 @@ impl Hub {
     fn apply_poll(&mut self, out: PollOutcome) {
         let PollOutcome { current, resolved } = out;
         match self.list.take() {
-            None => self.broadcast("snapshot", json!({ "items": current }).to_string()),
+            None => {
+                self.list = Some(current);
+                self.broadcast_snapshot();
+                return;
+            }
             Some(old) => {
                 for v in &current {
                     if !old.iter().any(|o| id_of(o) == id_of(v)) {
@@ -649,12 +779,10 @@ impl Hub {
         self.list = Some(current);
     }
 
-    /// Ends every tab. `expired` tells them the session is gone.
-    fn close_all(&mut self, expired: bool) {
-        if expired {
-            for tx in self.tabs.values() {
-                let _ = tx.try_send(TabMsg::SessionExpired);
-            }
+    /// Ends every tab, telling them their session is gone.
+    fn close_expired(&mut self) {
+        for tx in self.tabs.values() {
+            let _ = tx.try_send(TabMsg::SessionExpired);
         }
         self.tabs.clear();
     }
@@ -662,33 +790,37 @@ impl Hub {
     fn finish(mut self) {
         // Leave the map first, then fail any join that raced in: its reply is dropped, so the
         // subscriber starts a fresh hub.
-        {
-            let mut map = self
-                .owner
-                .map
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if map.get(&self.principal).is_some_and(|h| h.gen == self.gen) {
-                map.remove(&self.principal);
-            }
-        }
+        drop(self.guard.take());
         self.rx.close();
         while self.rx.try_recv().is_ok() {}
         tracing::debug!(principal = %self.principal, "hub closed");
     }
 }
 
+fn reschedule_poll(conn: &mut Conn, delay: Duration) {
+    if let Conn::Poll {
+        next_poll,
+        inflight,
+        ..
+    } = conn
+    {
+        *inflight = None;
+        *next_poll = Instant::now() + delay;
+    }
+}
+
 /// Lists every pending approval (following `next_cursor`) and fetches the ones that left the
-/// previous list, so the real final state is reported. A 404 means `cancelled`.
+/// previous list (`known`), so the real final state is reported. A 404 means `cancelled`.
 async fn poll_pending(
-    up: &Upstream,
-    token: &SecretString,
-    known: &[Value],
-    had_list: bool,
-) -> Result<PollOutcome, UpstreamError> {
+    up: Upstream,
+    token: SecretString,
+    known: Option<Vec<Value>>,
+) -> Result<PollOutcome, PollErr> {
     let mut current: Vec<Value> = Vec::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..MAX_POLL_PAGES {
+    let mut seen = HashSet::new();
+    let mut page = 0;
+    loop {
         let path = {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             q.append_pair("state", "pending");
@@ -697,34 +829,39 @@ async fn poll_pending(
             }
             format!("/v1/approvals?{}", q.finish())
         };
-        let (status, body) = up.get_json(token, &path).await?;
+        let (status, body) = up.get_json(&token, &path).await?;
         match status {
             StatusCode::OK => {}
-            StatusCode::UNAUTHORIZED => return Err(UpstreamError::Unauthorized),
-            s => return Err(UpstreamError::Status(s, body)),
+            StatusCode::UNAUTHORIZED => return Err(UpstreamError::Unauthorized.into()),
+            s => return Err(UpstreamError::Status(s, body).into()),
         }
-        let page: Value = serde_json::from_slice(&body).map_err(|_| UpstreamError::Unavailable)?;
-        if let Some(items) = page.get("items").and_then(Value::as_array) {
+        let page_json: Value =
+            serde_json::from_slice(&body).map_err(|_| UpstreamError::Unavailable)?;
+        if let Some(items) = page_json.get("items").and_then(Value::as_array) {
             current.extend(items.iter().cloned());
         }
-        cursor = page
+        let next = page_json
             .get("next_cursor")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        cursor = next_cursor(&mut seen, next, page).map_err(PollErr::Bound)?;
         if cursor.is_none() {
             break;
         }
+        page += 1;
     }
     let mut resolved = Vec::new();
-    if had_list {
+    if let Some(known) = &known {
         let gone: Vec<&Value> = known
             .iter()
             .filter(|k| id_of(k).is_some_and(|id| !current.iter().any(|c| id_of(c) == Some(id))))
-            .take(MAX_RESOLVE_LOOKUPS)
             .collect();
+        if gone.len() > MAX_RESOLVE_LOOKUPS {
+            return Err(PollErr::Bound("too many disappeared approvals"));
+        }
         for k in gone {
             let id = id_of(k).expect("filtered above");
-            let (status, body) = up.get_json(token, &format!("/v1/approvals/{id}")).await?;
+            let (status, body) = up.get_json(&token, &format!("/v1/approvals/{id}")).await?;
             match status {
                 StatusCode::OK => {
                     let v: Value =
@@ -741,8 +878,8 @@ async fn poll_pending(
                     v["state"] = json!("cancelled");
                     resolved.push(v);
                 }
-                StatusCode::UNAUTHORIZED => return Err(UpstreamError::Unauthorized),
-                s => return Err(UpstreamError::Status(s, body)),
+                StatusCode::UNAUTHORIZED => return Err(UpstreamError::Unauthorized.into()),
+                s => return Err(UpstreamError::Status(s, body).into()),
             }
         }
     }
@@ -777,6 +914,28 @@ mod tests {
         assert!(in_range(backoff(&cfg, 4), 8.0));
         assert!(in_range(backoff(&cfg, 6), 30.0));
         assert!(in_range(backoff(&cfg, 500), 30.0));
+    }
+
+    #[test]
+    fn cursor_repeats_and_page_bound_fail_the_poll() {
+        let mut seen = HashSet::new();
+        assert_eq!(next_cursor(&mut seen, None, 0), Ok(None));
+        assert_eq!(
+            next_cursor(&mut seen, Some("a".into()), 0),
+            Ok(Some("a".into()))
+        );
+        assert_eq!(
+            next_cursor(&mut seen, Some("b".into()), 1),
+            Ok(Some("b".into()))
+        );
+        assert_eq!(
+            next_cursor(&mut seen, Some("a".into()), 2),
+            Err("repeated cursor")
+        );
+        assert_eq!(
+            next_cursor(&mut seen, Some("z".into()), MAX_POLL_PAGES - 1),
+            Err("too many pages")
+        );
     }
 
     #[test]

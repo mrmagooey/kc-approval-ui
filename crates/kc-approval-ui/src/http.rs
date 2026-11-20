@@ -118,6 +118,23 @@ pub async fn security_headers(State(secure): State<bool>, req: Request, next: Ne
     r
 }
 
+/// One INFO line per request: method, path (never the query), status and latency. Headers,
+/// cookies and bodies are not logged. For `/api/events` it is logged when the response starts.
+async fn access_log(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let start = std::time::Instant::now();
+    let r = next.run(req).await;
+    tracing::info!(
+        method = %method,
+        path = %path,
+        status = r.status().as_u16(),
+        ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "request"
+    );
+    r
+}
+
 /// A per-request timeout, except the long-lived event stream. `/api` paths answer with the JSON
 /// error body.
 async fn timeout(State(limit): State<Duration>, req: Request, next: Next) -> Response {
@@ -158,6 +175,7 @@ pub(crate) fn build(state: AppState, extra: Router<AppState>, limit: Duration) -
             require_same_origin_post,
         ))
         .layer(middleware::from_fn_with_state(secure, security_headers))
+        .layer(middleware::from_fn(access_log))
         .with_state(state)
 }
 

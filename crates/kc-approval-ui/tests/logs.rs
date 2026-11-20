@@ -65,11 +65,14 @@ async fn secrets_and_arguments_never_reach_the_logs() {
         .await;
 
     assert_eq!(
-        e.get("/api/approvals?state=pending&limit=77", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        e.get(
+            "/api/approvals?state=pending&limit=77&token=CANARY-QUERY-8a1d",
+            &cookie
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
         200
     );
     let r = e
@@ -124,10 +127,17 @@ async fn secrets_and_arguments_never_reach_the_logs() {
     e.ctl("emit_reset", json!({})).await;
     tab.until("reset").await;
     tab.until("snapshot").await;
-    drop(tab);
+    // Polling really runs: the hub reports its mode in the snapshot.
     e.ctl("set_stream_cap", json!({"cap": 0})).await;
     e.ctl("emit_reset", json!({})).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut mode = String::new();
+    while mode != "polling" {
+        mode = tab.until("snapshot").await["mode"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    }
+    drop(tab);
 
     assert_eq!(
         e.post("/auth/logout", &cookie)
@@ -138,7 +148,6 @@ async fn secrets_and_arguments_never_reach_the_logs() {
         204
     );
     e.wait_count("logout_count", 1).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     let logs = String::from_utf8_lossy(&cap.0.lock().unwrap()).to_string();
     assert!(logs.len() > 500, "the capture works ({} bytes)", logs.len());
@@ -153,4 +162,26 @@ async fn secrets_and_arguments_never_reach_the_logs() {
         assert!(!logs.contains(secret), "the {what} appears in the logs");
     }
     assert!(!logs.contains("limit=77"), "query strings are not logged");
+    assert!(
+        !logs.contains("CANARY-QUERY-8a1d"),
+        "query strings are not logged"
+    );
+    // The access log: method, path, status and latency, one INFO line per request.
+    for line in [
+        "method=GET path=/api/approvals status=200",
+        "method=POST path=/auth/login status=204",
+        "method=GET path=/api/events status=200",
+        "method=POST path=/auth/logout status=204",
+    ] {
+        assert!(logs.contains(line), "missing access line: {line}");
+    }
+    let access = logs
+        .lines()
+        .find(|l| l.contains("path=/api/approvals status=200"))
+        .unwrap();
+    assert!(
+        access.contains(" INFO ") && access.contains("ms="),
+        "{access}"
+    );
+    assert!(!access.to_ascii_lowercase().contains("cookie"));
 }

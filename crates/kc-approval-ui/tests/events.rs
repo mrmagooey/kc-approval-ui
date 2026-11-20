@@ -24,6 +24,7 @@ async fn snapshot_then_created_and_resolved() {
     let (first, _) = e.approval("alice", "t1", json!({"a": 1})).await;
     let mut tab = e.tab(&c).await;
     let snap = tab.expect("snapshot").await;
+    assert_eq!(snap["mode"], "live");
     assert_eq!(ids(&snap), vec![first.clone()]);
 
     let (second, _) = e.approval("alice", "t2", json!({"b": 2})).await;
@@ -129,13 +130,13 @@ async fn events_checks_accept_and_fetch_site_and_sets_headers() {
 #[tokio::test]
 async fn one_sessions_expiry_ends_only_its_tabs() {
     let e = env(Opts {
-        ttl: Duration::from_secs(2),
+        ttl: Duration::from_secs(5),
         ..Opts::default()
     })
     .await;
     e.add_user("alice", "pw").await;
     let (ca, _) = e.login("alice", "pw").await;
-    tokio::time::sleep(Duration::from_millis(1000)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     let (cb, _) = e.login("alice", "pw").await;
     let mut tab_a = e.tab(&ca).await;
     let mut tab_a2 = e.tab(&ca).await;
@@ -144,13 +145,13 @@ async fn one_sessions_expiry_ends_only_its_tabs() {
     tab_a2.expect("snapshot").await;
     tab_b.expect("snapshot").await;
 
-    // A's session ends at about t=2 s; its tabs say so and close.
+    // A's session ends at about t=5 s (2.5 s after the tabs opened); its tabs say so and close.
     let seen = tab_a.ends().await;
     assert_eq!(seen.last().unwrap().event, "session_expired");
     let seen = tab_a2.ends().await;
     assert_eq!(seen.last().unwrap().event, "session_expired");
 
-    // B (valid until about t=3 s) is untouched and still live.
+    // B (valid until about t=7.5 s, 2.5 s more) is untouched and still live.
     let (id, _) = e.approval("alice", "t", json!({})).await;
     assert_eq!(tab_b.until("approval.created").await["id"], id.as_str());
     assert_eq!(e.count("stream_count").await, 1);
@@ -260,31 +261,43 @@ async fn the_seventeenth_tab_is_refused() {
 
 #[tokio::test]
 async fn the_hub_closes_after_its_grace_period() {
+    // The grace period is 1 s in this test.
     let e = env(Opts::default()).await;
     let (c, _) = user(&e, "alice").await;
     let mut tab = e.tab(&c).await;
     tab.expect("snapshot").await;
     assert_eq!(e.state.hubs.hub_count(), 1);
     drop(tab);
-    // Still there inside the grace period (300 ms in this test).
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(e.state.hubs.hub_count(), 1);
-    assert_eq!(e.count("stream_count").await, 1);
-    e.wait_hubs(0).await;
-    e.wait_count("stream_count", 0).await;
-
-    // Coming back inside the grace period keeps the same upstream stream.
-    let mut tab = e.tab(&c).await;
-    tab.expect("snapshot").await;
-    drop(tab);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut tab = e.tab(&c).await;
-    tab.expect("snapshot").await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         e.state.hubs.hub_count(),
         1,
-        "a returning tab cancels the close"
+        "still open inside the grace period"
+    );
+    assert_eq!(e.count("stream_count").await, 1);
+    e.wait_hubs(0).await;
+    e.wait_count("stream_count", 0).await;
+}
+
+#[tokio::test]
+async fn a_returning_tab_cancels_the_close() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice").await;
+    let mut tab = e.tab(&c).await;
+    tab.expect("snapshot").await;
+    drop(tab);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut tab = e.tab(&c).await;
+    tab.expect("snapshot").await;
+    // Well past the first tab's grace deadline (1 s after it left).
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(e.state.hubs.hub_count(), 1);
+    let (id, _) = e.approval("alice", "t", json!({})).await;
+    assert_eq!(tab.until("approval.created").await["id"], id.as_str());
+    assert_eq!(
+        e.count("stream_requests").await,
+        1,
+        "one upstream stream throughout"
     );
 }
 
@@ -307,10 +320,10 @@ async fn shutdown_closes_every_tab_and_hub() {
 #[tokio::test]
 async fn idle_watchdog_reconnects_only_when_the_upstream_is_silent() {
     let hub = HubConfig {
-        idle_timeout: Duration::from_millis(500),
+        idle_timeout: Duration::from_secs(2),
         ..fast_hub()
     };
-    // Keepalives every 100 ms count as activity: no reset within several idle periods.
+    // Keepalives every 100 ms count as activity: no reset within two idle periods.
     let e = env(Opts {
         hub: hub.clone(),
         ..Opts::default()
@@ -320,7 +333,7 @@ async fn idle_watchdog_reconnects_only_when_the_upstream_is_silent() {
     e.ctl("set_keepalive", json!({"ms": 100})).await;
     let mut tab = e.tab(&c).await;
     tab.expect("snapshot").await;
-    tab.quiet_for(Duration::from_millis(1500)).await;
+    tab.quiet_for(Duration::from_millis(4500)).await;
 
     // A silent upstream (keepalive far apart) is declared dead and replaced.
     let e = env(Opts {
@@ -354,7 +367,9 @@ async fn polling_fallback_reports_real_final_states() {
     let (p2, _) = e.approval("alice", "t2", json!({})).await;
     let (p3, _) = e.approval("alice", "t3", json!({})).await;
     let mut tab = e.tab(&c).await;
-    let mut got = ids(&tab.expect("snapshot").await);
+    let first = tab.expect("snapshot").await;
+    assert_eq!(first["mode"], "polling");
+    let mut got = ids(&first);
     got.sort();
     let mut want = vec![p1.clone(), p2.clone(), p3.clone()];
     want.sort();
@@ -408,6 +423,7 @@ async fn polling_fallback_reports_real_final_states() {
     e.ctl("set_stream_cap", json!({"cap": 4})).await;
     tab.until("reset").await;
     let snap = tab.until("snapshot").await;
+    assert_eq!(snap["mode"], "live");
     assert_eq!(ids(&snap), vec![p4]);
     let (p5, _) = e.approval("alice", "t5", json!({})).await;
     assert_eq!(tab.until("approval.created").await["id"], p5.as_str());
@@ -438,4 +454,71 @@ async fn polling_follows_next_cursor() {
     want.sort();
     assert_eq!(got, want);
     tab.quiet_for(SHORT).await;
+}
+
+#[tokio::test]
+async fn a_second_tab_joining_during_a_pending_connect_does_not_restart_it() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice").await;
+    e.ctl("set_stream_delay", json!({"ms": 1000})).await;
+    let first = tokio::spawn({
+        let r = e.events_request(&c).send();
+        async move { Sse::new(r.await.unwrap()) }
+    });
+    // The first tab's connect is in flight; more tabs join and one leaves meanwhile.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = e.tab(&c).await;
+    let third = e.tab(&c).await;
+    drop(second);
+    let mut first = first.await.unwrap();
+    let mut third = third;
+    assert_eq!(first.expect("snapshot").await["mode"], "live");
+    assert_eq!(third.expect("snapshot").await["mode"], "live");
+    assert_eq!(
+        e.count("stream_requests").await,
+        1,
+        "the connect was not cancelled and redone"
+    );
+    assert_eq!(e.count("stream_count").await, 1);
+}
+
+#[tokio::test]
+async fn switching_between_live_and_polling_resets_and_re_snapshots_with_the_mode() {
+    let hub = HubConfig {
+        poll_interval: Duration::from_millis(80),
+        stream_retry: Duration::from_millis(600),
+        ..fast_hub()
+    };
+    let e = env(Opts {
+        hub,
+        ..Opts::default()
+    })
+    .await;
+    let (c, _) = user(&e, "alice").await;
+    let (p1, _) = e.approval("alice", "t1", json!({})).await;
+    let mut tab = e.tab(&c).await;
+    let snap = tab.expect("snapshot").await;
+    assert_eq!(
+        (snap["mode"].as_str(), ids(&snap)),
+        (Some("live"), vec![p1.clone()])
+    );
+
+    // No capacity: the upstream reset sends the hub to polling.
+    e.ctl("set_stream_cap", json!({"cap": 0})).await;
+    e.ctl("emit_reset", json!({})).await;
+    tab.until("reset").await;
+    let snap = tab.until("snapshot").await;
+    assert_eq!(
+        (snap["mode"].as_str(), ids(&snap)),
+        (Some("polling"), vec![p1.clone()])
+    );
+    // A tab joining now gets the current mode.
+    let mut late = e.tab(&c).await;
+    assert_eq!(late.expect("snapshot").await["mode"], "polling");
+
+    // Capacity returns: reset, then a live snapshot.
+    e.ctl("set_stream_cap", json!({"cap": 4})).await;
+    tab.until("reset").await;
+    assert_eq!(tab.expect("snapshot").await["mode"], "live");
+    assert_eq!(late.until("snapshot").await["mode"], "live");
 }

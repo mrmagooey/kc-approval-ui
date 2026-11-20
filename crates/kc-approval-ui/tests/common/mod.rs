@@ -31,7 +31,7 @@ pub fn fast_hub() -> HubConfig {
         backoff_max: Duration::from_millis(200),
         poll_interval: Duration::from_secs(30),
         stream_retry: Duration::from_secs(30),
-        grace: Duration::from_millis(300),
+        grace: Duration::from_millis(1000),
         keepalive: Duration::from_millis(100),
         max_tabs: 16,
     }
@@ -84,6 +84,7 @@ pub async fn env(o: Opts) -> Env {
         addr,
         origin,
         http: Client::builder()
+            .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
@@ -196,7 +197,9 @@ impl Env {
     }
 
     pub fn events_request(&self, cookie: &str) -> RequestBuilder {
+        // Streams outlive the client's default request timeout.
         self.get("/api/events", cookie)
+            .timeout(Duration::from_secs(60))
             .header("accept", "text/event-stream")
     }
 
