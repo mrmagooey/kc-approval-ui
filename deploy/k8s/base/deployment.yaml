@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kc-approval-ui
+spec:
+  # One replica only: sessions live in memory, so a second replica would break logins and the per-user hubs.
+  replicas: 1
+  # Never two pods at once (a surge pod would hold a second, disjoint session store).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kc-approval-ui
+  template:
+    metadata:
+      labels:
+        # Admits this pod to the coordinator's admin API (port 9002) under kubeclaw's NetworkPolicy. The label gives
+        # the pod network reach to the WHOLE admin API; the UI holds only user sessions, never an admin credential.
+        kubeclaw.io/admin-client: "true"
+    spec:
+      # The UI never calls the Kubernetes API.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Lets the non-root user read group-owned volume files, e.g. an optional 0440 Secret mount (see the README).
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kc-approval-ui
+          image: kc-approval-ui
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: kc-approval-ui-config
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          # GET /healthz answers 200 "ok" without a session and without touching the coordinator.
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            # Optional CA and OIDC-secret mounts are added by an overlay patch (see the README).
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

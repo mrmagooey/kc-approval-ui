@@ -1,3 +1,248 @@
 # kc-approval-ui
 
-A web interface for approving KubeClaw tool-call requests. Work in progress.
+A small web interface through which signed-in KubeClaw users approve or deny their own pending tool calls.
+
+It is a Rust (axum 0.7) backend-for-frontend with an embedded vanilla-JS UI. The backend holds each user's KubeClaw
+session token server-side (page JavaScript never sees it) and proxies the coordinator's `/v1/approvals*` API on the admin
+listener (port 9002). People see their pending approvals live, with the full arguments, can approve or deny with one
+click, and can browse a history of resolved approvals. Design: `docs/superpowers/specs/2026-11-20-approval-ui-design.md`.
+Targets kubeclaw-core `main` 41f3d5ba or later (`docs/ADMIN-API.md`, "User approvals").
+
+## Who can sign in ("approved users")
+
+An approved user is any account that KubeClaw's `POST /authenticate` admits. Pending and disabled accounts, including
+accounts waiting under KubeClaw's registration approval mode, are refused upstream with one generic error, and the login
+page only says "sign-in failed". There is no extra allowlist in the UI.
+
+- **Local sign-in:** username and password, forwarded to `/authenticate` as `{"type":"local",...}`.
+- **OIDC sign-in** (when `KCA_OIDC_ISSUER_URL` is set): authorization code with PKCE S256. Add `KCA_OIDC_CLIENT_SECRET_FILE`
+  to make it a confidential client.
+
+A user only ever sees approvals for turns run by that same principal. Anonymous-principal approvals are invisible here.
+
+## Configuration
+
+All settings are environment variables, validated once at start; an invalid configuration exits with status 2 and a
+clear message.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `KCA_BIND` | `0.0.0.0:8080` | Listen address (`ip:port`). |
+| `KCA_PUBLIC_ORIGIN` | required | The exact external origin: `scheme://host[:port]`, no path, query, fragment or credentials. Every POST must carry this `Origin`; the OIDC `redirect_uri` is this plus `/auth/oidc/callback`. |
+| `KCA_ALLOW_INSECURE_HTTP` | `false` | `true` allows an `http://` `KCA_PUBLIC_ORIGIN` on a non-loopback host (see the security notes). `true` or `false` only. |
+| `KCA_TRUSTED_PROXY_HOPS` | `0` | Number of trusted proxies in front. With N > 0 the client IP (for the login limiter) is the N-th `X-Forwarded-For` entry from the right. |
+| `KCA_COORDINATOR_ADMIN_URL` | required | The coordinator admin listener, `http` or `https`, e.g. `https://coordinator.kubeclaw.svc:9002`. |
+| `KCA_COORDINATOR_CA_FILE` | unset | PEM CA file used to verify the coordinator listener's TLS certificate. |
+| `KCA_LOCAL_LOGIN` | `true` | Show the username/password form. `true` or `false`; at least one login method must be enabled. |
+| `KCA_OIDC_ISSUER_URL` | unset | OIDC issuer. Setting it enables OIDC; setting any other `KCA_OIDC_*` variable without it is an error. |
+| `KCA_OIDC_AUTHORIZE_URL` | required with OIDC | Authorization endpoint. |
+| `KCA_OIDC_TOKEN_URL` | required with OIDC | Token endpoint. |
+| `KCA_OIDC_CLIENT_ID` | required with OIDC | The client id; it must equal KubeClaw's `KUBECLAW_ADMIN_OIDC_AUDIENCE`. |
+| `KCA_OIDC_SCOPES` | `openid` | Requested scopes (space separated). |
+| `KCA_OIDC_CLIENT_SECRET_FILE` | unset | File holding the client secret (trailing newline trimmed); makes it a confidential client. Must be readable and non-empty. |
+
+An `http://` origin is accepted without `KCA_ALLOW_INSECURE_HTTP` only on a loopback host (`localhost`, `127.0.0.0/8`,
+`::1`). Logging verbosity follows `RUST_LOG` (default `info`).
+
+## KubeClaw prerequisites
+
+- **Admin OIDC client and audience (OIDC only).** Create a dedicated IdP client for this UI, separate from the channel
+  audience. Its client id must equal the coordinator's `KUBECLAW_ADMIN_OIDC_AUDIENCE`; KubeClaw verifies the ID token's
+  signature, issuer, audience and expiry. Register `KCA_PUBLIC_ORIGIN` + `/auth/oidc/callback` as the redirect URI.
+  If KubeClaw's admin OIDC is not enabled, the login page shows "OIDC sign-in is not enabled on this kubeclaw".
+- **NetworkPolicy label.** The coordinator's admin port (9002) accepts only pods in its own namespace labelled
+  `kubeclaw.io/admin-client: "true"`. The UI must run in the coordinator's namespace with that label; the kustomize base
+  does this.
+- **Listener TLS.** If the admin listener serves TLS with a private CA, set `KCA_COORDINATOR_ADMIN_URL` to an `https://`
+  URL, mount the CA, and set `KCA_COORDINATOR_CA_FILE`. If the listener is plain http inside the cluster, an `http://` URL
+  is accepted, but then session tokens and passwords cross the pod network unencrypted between the UI and the coordinator.
+
+## Deployment
+
+### Image
+
+```sh
+docker build -f deploy/Dockerfile -t kc-approval-ui:0.1.0 .
+```
+
+A multi-stage build with base images pinned by digest: a static musl binary on `distroless/static`, running as the
+numeric non-root user 65532, exposing 8080. Only the `kc-approval-ui` binary is built. Push it to a registry your cluster
+can pull from.
+
+### Kubernetes
+
+`deploy/k8s/base` is a kustomize base meant to be installed in the **coordinator's namespace**. It has no namespace of its
+own; set it in an overlay. It contains a one-replica Deployment (label `kubeclaw.io/admin-client: "true"`, no service
+account token, non-root, read-only root filesystem, all capabilities dropped, seccomp `RuntimeDefault`, an emptyDir on
+`/tmp`, probes on `GET /healthz`, resource requests and limits), a Service on 8080 and a generated ConfigMap with the
+`KCA_*` settings (`deploy/k8s/base/config.env`).
+
+An overlay in your own repository:
+
+```yaml
+resources: [../../path/to/kc-approval-ui/deploy/k8s/base]
+namespace: kubeclaw
+components: [../../path/to/kc-approval-ui/deploy/k8s/components/networkpolicy]   # optional
+images:
+  - {name: kc-approval-ui, newName: registry.example.com/kc-approval-ui, newTag: "0.1.0"}
+configMapGenerator:
+  - name: kc-approval-ui-config
+    behavior: merge
+    literals:
+      - KCA_PUBLIC_ORIGIN=https://approvals.example.com
+      - KCA_COORDINATOR_ADMIN_URL=https://coordinator.kubeclaw.svc:9002
+```
+
+`KCA_PUBLIC_ORIGIN` and `KCA_COORDINATOR_ADMIN_URL` in the base are placeholders and must be replaced. Render with
+`kubectl kustomize <overlay>` before applying.
+
+- **Optional NetworkPolicy** (`deploy/k8s/components/networkpolicy`): limits egress to the coordinator on 9002 and DNS, and
+  ingress to 8080. If you use OIDC, add an egress rule for the IdP's token endpoint (a commented example is in the file),
+  otherwise sign-in fails.
+- **Example Ingress** (`deploy/k8s/examples/ingress.yaml`, not applied by default). Terminate TLS there;
+  `KCA_PUBLIC_ORIGIN` must be exactly the external origin; and enable HTTP/2, because every open tab holds one long-lived
+  event stream and HTTP/1.1 browsers allow only 6 connections per origin. Set `KCA_TRUSTED_PROXY_HOPS` to the number of
+  proxies in front.
+- **NodeLocal DNS.** If the cluster runs NodeLocal DNSCache, pods query the node-local address instead of the kube-dns
+  pods, so the policy's DNS rule does not match; add the commented `ipBlock` rule in the component for that address.
+- **Optional CA and OIDC-secret mounts.** Add them from your overlay; do not edit the base. This patch mounts a CA
+  ConfigMap and an OIDC client Secret and points the settings at them (create the ConfigMap `coordinator-ca` with a
+  `ca.crt` key and the Secret `kc-approval-ui-oidc` with a `client-secret` key yourself):
+
+  ```yaml
+  configMapGenerator:
+    - name: kc-approval-ui-config
+      behavior: merge
+      literals:
+        - KCA_COORDINATOR_CA_FILE=/etc/kca/ca/ca.crt
+        - KCA_OIDC_CLIENT_SECRET_FILE=/etc/kca/oidc/client-secret
+        # plus KCA_OIDC_ISSUER_URL, KCA_OIDC_AUTHORIZE_URL, KCA_OIDC_TOKEN_URL, KCA_OIDC_CLIENT_ID
+  patches:
+    - target: {kind: Deployment, name: kc-approval-ui}
+      patch: |-
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata: {name: kc-approval-ui}
+        spec:
+          template:
+            spec:
+              containers:
+                - name: kc-approval-ui
+                  volumeMounts:
+                    - {name: coordinator-ca, mountPath: /etc/kca/ca, readOnly: true}
+                    - {name: oidc-client-secret, mountPath: /etc/kca/oidc, readOnly: true}
+              volumes:
+                - name: coordinator-ca
+                  configMap: {name: coordinator-ca}
+                - name: oidc-client-secret
+                  secret: {secretName: kc-approval-ui-oidc, defaultMode: 0440}
+  ```
+
+  The pod runs as UID 65532 with `fsGroup: 65532`, so the group-readable (0440) Secret file is readable by the process.
+
+### Local (kubeclaw-local)
+
+`deploy/local/` has two opt-in scripts for the kubeclaw-local minikube install. They are not run by anything else.
+
+- `deploy/local/approval-ui.sh` builds and runs the UI on `http://127.0.0.1:8090` with a `kubectl port-forward` to the
+  coordinator's 9002. kubeclaw-local creates its users without passwords, so browser sign-in there needs OIDC (export the
+  `KCA_OIDC_*` variables first).
+- `deploy/local/real-check.sh` checks a real approval against kubeclaw-local. It refuses to run unless the core is at or
+  after 41f3d5ba, backs up Postgres, the Secrets and the rag data first, runs `verify.sh` before and after, gates the rag
+  `remember` tool temporarily (restored in a trap), and approves and denies a real tool call through `/v1/approvals` using
+  alice's `approvals: true` API key, not a password. The key must be minted by alice herself from her own session (see the
+  script header); on a stock kubeclaw-local, which has no password or OIDC for alice, you must supply one from elsewhere.
+  **Backups:** each run writes a directory under `~/.kubeclaw-local/backups/` (mode 0700) holding a full Postgres dump,
+  the Secrets of `kubeclaw` and `kc-rag` in **plaintext** and Qdrant snapshots. Nothing prunes them, so they accumulate:
+  keep them private and delete old ones. The Qdrant snapshots the script created on the cluster are deleted after a fully
+  passing run and remain on the Qdrant pod after a failed one. The script restores the rag manifest it gated, from a copy of
+  the live manifest saved in the backup directory, and prints manual instructions if it cannot.
+
+## Real-cluster smoke
+
+`deploy/e2e-cluster/smoke.sh` (with the Playwright project `real`, `e2e/tests/real.spec.js`) runs the UI against a real
+coordinator, a real `channel-http` adapter and a real tool Job on the disposable **kubeclaw-e2e** minikube profile: it signs
+in through the UI, sees a gated `http_get` call arrive as a live card with its arguments, approves it, checks the turn's reply
+shows the tool ran, checks `authz_audit` has one new `approval:http_get` row (`approved`, `allow`, via `api`), and checks that
+after the UI's logout the session token it held is refused upstream (401). It is opt-in; nothing else runs it.
+
+```sh
+deploy/e2e-cluster/smoke.sh     # from this repository; needs the profile up and `cd e2e && npm ci` done
+```
+
+Prerequisites, each checked with a clear failure: the kubeclaw-e2e profile is up (`cd e2e && ./cluster-up.sh` in
+kubeclaw-core) with images built from core main 41f3d5ba or later; a kubeclaw-core checkout at or after 41f3d5ba
+(`KCA_CORE_DIR`, default `~/work/kubeclaw-core`); cargo; `kubectl`, `minikube`, `node`, `curl`, `flock`; Playwright
+and its Chromium installed; and no concurrent core e2e run (the script refuses if `/tmp/kubeclaw-test.lock` is held, a
+`gate.sh` runs or a recorded port-forward of the profile is alive, and it holds that lock while it runs). The core binaries are
+built into `target/e2e-cluster-core` (`KCA_CORE_TARGET_DIR`), leaving the core checkout's `target/` alone.
+
+**Warning: it mutates the kubeclaw-e2e profile's database.** It seeds a bootstrap admin (`approval-admin`, the same fixed
+password as the core e2e), a fixture channel `kca-smoke`, principal `kca-smoke-user` and a grant of `http_get`, sets that
+user's password (random, never printed), flips `tool_manifest.requires_approval` for `http_get` and creates conversations and
+audit rows. On exit it resets the flag and deletes the fixture's conversations; the seeded rows and audit rows stay. Every
+`kubectl` call is pinned with `--context kubeclaw-e2e` (the script never changes your current context), and it refuses to run
+against `kubeclaw-local`, or any profile other than kubeclaw-e2e unless `KCA_SMOKE_PROFILE` is set.
+
+The UI reaches the coordinator's 9002 forward through `deploy/e2e-cluster/token-tap.js`, a pass-through proxy that records only
+the session token of the UI's `POST /authenticate`, so the logout check can use the UI's own token. `KCA_SMOKE_NO_TAP=1`
+connects directly and skips that check.
+
+## Security notes
+
+- **Network reach.** The `kubeclaw.io/admin-client: "true"` label gives the pod network reach to the *whole* admin API
+  (port 9002), not just `/v1/approvals`. The UI itself holds only users' own session tokens and never an admin
+  credential, and it exposes only the `/api` routes below, but anything that compromises the pod has that reach.
+  Keep the image minimal, use the NetworkPolicy component, and do not give the pod a service account token (the base sets
+  `automountServiceAccountToken: false`).
+- **Tokens stay server-side.** Sessions are held in memory, keyed by a 256-bit random id, in a `HttpOnly`,
+  `SameSite=Lax` cookie (`__Host-kca_session`, `Secure`, on https origins; `kca_session` on http). The OIDC login-state
+  cookie is `__Host-kca_login` on https, `kca_login` on http.
+- **Request checks.** Every POST needs `Origin` equal to `KCA_PUBLIC_ORIGIN` (missing or `null` is 403) and, when present,
+  `Sec-Fetch-Site: same-origin`. Responses carry a strict CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy:
+  no-referrer`, `Cache-Control: no-store` on HTML and `/api/*`, and HSTS on https origins. There are no CORS headers.
+- **Untrusted text.** Tool arguments and reasons are rendered with `textContent`, control, bidi and zero-width characters
+  are shown as `\uXXXX`, and Approve stays disabled until any collapsed large value has been expanded.
+- **Insecure-HTTP mode.** With `KCA_ALLOW_INSECURE_HTTP=true` and an `http://` origin on a non-loopback host, passwords and
+  cookies travel in clear text: no `__Host-` prefix, no `Secure` flag, no HSTS. Use it only on a trusted network or behind
+  a TLS-terminating proxy you control, and prefer an `https://` origin.
+- **Login limiter, residual risks.** Failed logins are limited per client IP and per username (3 free failures, then
+  exponential backoff capped at 15 minutes; at most 10 000 keys tracked). Two risks remain: a victim can be locked out by
+  someone repeatedly failing as that username, and a distributed attack can still trip KubeClaw's own limiter, which keys
+  on the *peer* IP, and that peer is the UI for every user. Upstream 429s are passed through to the browser. Set
+  `KCA_TRUSTED_PROXY_HOPS` correctly behind a proxy, or every user shares one IP key.
+- **Logging.** Access logs record method, path (never the query), status and latency in ms; for `/api/events` the line is
+  written when the response starts. Bodies, passwords, tokens and arguments are never logged.
+
+## Limits
+
+- **Streams.** KubeClaw allows 64 event streams per coordinator process (4 per principal). The UI opens one per signed-in
+  user; when KubeClaw answers `429 too_many_streams`, that user's tabs fall back to polling every 5 s and the stream is
+  retried every 60 s. The header shows "polling".
+- **Tabs.** At most 16 open tabs per user; the 17th gets `429 too_many_tabs`.
+- **Sessions.** A session lasts a fixed 1 hour from login, with no renewal (it matches KubeClaw's), and a user has at most
+  5 sessions (a 6th signs the oldest out).
+- **One replica.** Sessions and hubs are in memory, so run exactly one replica; a restart signs everyone out.
+- Approvals you do not decide time out in KubeClaw (`KUBECLAW_APPROVAL_TIMEOUT_SECONDS`, default 120 s).
+
+## Auditing
+
+Decisions made through this UI are decisions made through KubeClaw's user API, so KubeClaw's `authz_audit` records them
+(resource `approval:<tool>`) with `via: api`. The UI keeps no audit log of its own.
+
+## Browser API
+
+All routes need a session. `GET /api/me`, `GET /api/approvals`, `GET /api/approvals/:id`,
+`POST /api/approvals/:id/decision` and `GET /api/events` (Server-Sent Events). Upstream statuses (200, 202, 404, 409, 400,
+429) pass through; error bodies are reduced to `{code, message, state?, field?}`; an unreachable coordinator is a 502
+`upstream_unavailable`. `GET /healthz` is unauthenticated and used by the probes.
+
+## Tests
+
+```sh
+cargo test --workspace                       # unit and integration tests, against the in-process kca-fake
+cd e2e && npm ci && npx playwright test --project=fake   # browser end-to-end against the real binary and kca-fake
+```
+
+`crates/kca-fake` is a contract-faithful fake of the coordinator admin API plus a fake OIDC IdP, with control endpoints
+for tests. The Playwright `baseURL` must equal `KCA_PUBLIC_ORIGIN` exactly.

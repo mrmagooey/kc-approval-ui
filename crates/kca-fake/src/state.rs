@@ -1,0 +1,325 @@
+//! Shared in-memory state of the fake: users, tokens, approvals, the event bus and the test knobs.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub const CLIENT_ID: &str = "kca-fake-client";
+pub const IDP_SECRET: &str = "kca-fake-idp-secret-0123456789abcdef";
+/// The coordinator's broadcast buffer holds 256 events; a slower reader gets `reset`.
+const EVENT_CAPACITY: usize = 256;
+
+/// Compact JSON with object keys sorted at every level; a port of upstream `canonical_args`
+/// (kubeclaw-core `turn/approval.rs`). Bidi controls and invisible format characters become lowercase `\uXXXX`
+/// in keys and strings.
+pub fn canonical_args(args: &Value) -> String {
+    fn string_lit(s: &str, out: &mut String) {
+        for c in serde_json::to_string(s).unwrap_or_default().chars() {
+            if matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}'
+                | '\u{061c}' | '\u{2060}' | '\u{feff}')
+            {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    fn write(v: &Value, out: &mut String) {
+        match v {
+            Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(x, out);
+                }
+                out.push(']');
+            }
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    string_lit(k, out);
+                    out.push(':');
+                    write(&m[k], out);
+                }
+                out.push('}');
+            }
+            Value::String(st) => string_lit(st, out),
+            scalar => out.push_str(&serde_json::to_string(scalar).unwrap_or_default()),
+        }
+    }
+    let mut out = String::new();
+    write(args, &mut out);
+    out
+}
+
+/// Lowercase hex SHA-256 of [`canonical_args`].
+pub fn canonical_digest(v: &Value) -> String {
+    Sha256::digest(canonical_args(v).as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+pub enum Ev {
+    Created { owner: Uuid, view: Value },
+    Resolved { owner: Uuid, view: Value },
+    Reset,
+}
+
+pub struct User {
+    pub id: Uuid,
+    pub username: String,
+    pub password: Option<String>,
+    /// The OIDC `sub` that maps to this user.
+    pub sub: Option<String>,
+}
+
+pub struct Approval {
+    pub id: Uuid,
+    pub owner: Uuid,
+    pub state: String,
+    pub resolution: Option<String>,
+    pub tool: String,
+    pub source: Value,
+    pub reasons: Value,
+    pub rewritten_by: Option<String>,
+    pub arguments: Value,
+    /// Verbatim JSON text of the arguments, served as the `arguments` member of the single GET
+    /// when set (number lexemes, member order and duplicate keys survive).
+    pub arguments_raw: Option<String>,
+    pub digest: String,
+    pub turn_id: String,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub decided_at: Option<DateTime<Utc>>,
+    /// A delayed decision is in flight: still `pending`, but no other decision may start.
+    pub deciding: bool,
+}
+
+impl Approval {
+    pub fn key(&self) -> (i64, Uuid) {
+        (self.created_at.timestamp_micros(), self.id)
+    }
+
+    /// The approval object; `arguments` only when asked (single GET while pending).
+    pub fn view(&self, with_arguments: bool) -> Value {
+        let mut v = json!({
+            "id": self.id, "state": self.state, "resolution": self.resolution, "tool": self.tool,
+            "source": self.source, "reasons": self.reasons, "rewritten_by": self.rewritten_by,
+            "arguments_sha256": self.digest, "turn_id": self.turn_id,
+            "channel_instance": self.channel_instance, "conversation_ref": self.conversation_ref,
+            "created_at": self.created_at, "expires_at": self.expires_at, "decided_at": self.decided_at,
+        });
+        if with_arguments && self.state == "pending" {
+            v["arguments"] = self.arguments.clone();
+        }
+        v
+    }
+
+    /// The single-GET body as text. With `arguments_raw` the raw text is spliced in as the last
+    /// member, byte for byte.
+    pub fn view_text(&self) -> String {
+        match (&self.arguments_raw, self.state == "pending") {
+            (Some(raw), true) => {
+                let mut t = self.view(false).to_string();
+                t.pop(); // the closing brace
+                format!("{t},\"arguments\":{raw}}}")
+            }
+            _ => self.view(true).to_string(),
+        }
+    }
+}
+
+pub struct TokenInfo {
+    pub user: Uuid,
+    pub expires: Instant,
+}
+
+pub struct CodeInfo {
+    pub sub: String,
+    pub nonce: Option<String>,
+    pub challenge: String,
+    pub redirect_uri: String,
+}
+
+#[derive(Default)]
+pub struct IdpKnobs {
+    /// `"authorize"`: the next /authorize redirects back with `error=access_denied`. `"token"`: the next /token
+    /// answers `400 invalid_grant`. Both are one-shot.
+    pub next_error: Option<String>,
+    /// One-shot: the next id_token carries a wrong nonce.
+    pub wrong_nonce: bool,
+    /// The `sub` /authorize signs in when there is no `login_hint`.
+    pub default_sub: String,
+    /// Seconds from now the next id_tokens expire at (sticky; negative gives an already expired token).
+    pub exp_in_secs: i64,
+}
+
+/// One failure queued by `/control/fail_next`.
+pub struct Injected {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub body: Option<Value>,
+    pub retry_after: Option<u64>,
+    pub bare: bool,
+}
+
+pub struct Inner {
+    pub users: Vec<User>,
+    pub tokens: HashMap<String, TokenInfo>,
+    pub approvals: Vec<Approval>,
+    pub codes: HashMap<String, CodeInfo>,
+    pub idp: IdpKnobs,
+    pub token_ttl: Duration,
+    /// Last `created_at` handed out, in micros, so approvals are strictly ordered.
+    pub last_created_micros: i64,
+    pub oidc_disabled: bool,
+    /// `(after_failures, retry_after)`: this many consecutive failures per username throttle `/authenticate`.
+    pub login_throttle: Option<(u32, Duration)>,
+    /// Consecutive failed logins per username (`""` for OIDC) and the time of the latest.
+    pub login_failures: HashMap<String, (u32, Instant)>,
+    pub stream_cap: usize,
+    pub streams_by_user: HashMap<Uuid, usize>,
+    pub stream_total: usize,
+    pub decision_delay: Duration,
+    pub keepalive: Duration,
+    /// Delay before an event stream answers (its headers), and how many were requested.
+    pub stream_delay: Duration,
+    pub stream_requests: usize,
+    /// Failures delivered from the `fail_next` queues.
+    pub injected_count: usize,
+    pub fail_next: HashMap<String, Vec<Injected>>,
+    pub logout_count: usize,
+}
+
+pub struct Shared {
+    inner: Mutex<Inner>,
+    pub events: broadcast::Sender<Ev>,
+    pub idp_url: String,
+    /// Cancelled when the `FakeHandle` drops: listeners, streams and delayed decisions all stop.
+    pub shutdown: CancellationToken,
+}
+
+impl Shared {
+    pub fn new(idp_url: String) -> Self {
+        Shared {
+            inner: Mutex::new(Inner {
+                users: vec![],
+                tokens: HashMap::new(),
+                approvals: vec![],
+                codes: HashMap::new(),
+                idp: IdpKnobs {
+                    default_sub: "default-user".into(),
+                    exp_in_secs: 300,
+                    ..Default::default()
+                },
+                token_ttl: Duration::from_secs(3600),
+                last_created_micros: 0,
+                oidc_disabled: false,
+                login_throttle: None,
+                login_failures: HashMap::new(),
+                stream_cap: 4,
+                streams_by_user: HashMap::new(),
+                stream_total: 0,
+                decision_delay: Duration::ZERO,
+                keepalive: Duration::from_secs(15),
+                stream_delay: Duration::ZERO,
+                stream_requests: 0,
+                injected_count: 0,
+                fail_next: HashMap::new(),
+                logout_count: 0,
+            }),
+            events: broadcast::channel(EVENT_CAPACITY).0,
+            idp_url,
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    /// Locks the state after expiring approvals past their deadline, so every reader sees current states.
+    pub fn lock(&self) -> MutexGuard<'_, Inner> {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_locked(&mut g);
+        g
+    }
+
+    pub fn sweep(&self) {
+        drop(self.lock());
+    }
+
+    fn sweep_locked(&self, g: &mut Inner) {
+        let now = Utc::now();
+        for a in g.approvals.iter_mut() {
+            if a.state == "pending" && !a.deciding && a.expires_at <= now {
+                a.state = "expired".into();
+                a.resolution = Some("timeout".into());
+                a.decided_at = Some(now);
+                let _ = self.events.send(Ev::Resolved {
+                    owner: a.owner,
+                    view: a.view(false),
+                });
+            }
+        }
+    }
+
+    /// Marks approval `id` resolved and broadcasts it. Returns the view, or `None` if it was not pending.
+    pub fn resolve_locked(
+        &self,
+        g: &mut Inner,
+        id: Uuid,
+        state: &str,
+        resolution: &str,
+    ) -> Option<Value> {
+        let a = g
+            .approvals
+            .iter_mut()
+            .find(|a| a.id == id && a.state == "pending")?;
+        a.state = state.into();
+        a.resolution = Some(resolution.into());
+        a.decided_at = Some(Utc::now());
+        a.deciding = false;
+        let view = a.view(false);
+        let _ = self.events.send(Ev::Resolved {
+            owner: a.owner,
+            view: view.clone(),
+        });
+        Some(view)
+    }
+}
+
+impl Inner {
+    /// A `created_at` for a new approval: now, but strictly after the previous one.
+    pub fn next_created_at(&mut self) -> DateTime<Utc> {
+        let micros = Utc::now()
+            .timestamp_micros()
+            .max(self.last_created_micros + 1);
+        self.last_created_micros = micros;
+        DateTime::from_timestamp_micros(micros).unwrap_or_else(Utc::now)
+    }
+
+    /// The user a live token belongs to.
+    pub fn user_for_token(&self, token: &str) -> Option<&User> {
+        let t = self.tokens.get(token)?;
+        if t.expires <= Instant::now() {
+            return None;
+        }
+        self.users.iter().find(|u| u.id == t.user)
+    }
+}

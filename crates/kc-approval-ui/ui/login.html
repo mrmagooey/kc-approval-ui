@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Sign in</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="login-page">
+<main class="login">
+  <h1>kubeclaw approvals</h1>
+  <p class="note">Sign in with your kubeclaw account to approve or deny your pending tool calls.</p>
+  <div id="login-banner" class="banner warn" role="alert" data-testid="login-banner" hidden></div>
+  <p id="login-error" class="error" role="alert" data-testid="login-error" hidden></p>
+  <form id="login-form" data-testid="login-form" hidden>
+    <label for="username">Username</label>
+    <input id="username" name="username" type="text" autocomplete="username" required data-testid="username">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required data-testid="password">
+    <button id="login-submit" type="submit" data-testid="login-submit">Sign in</button>
+  </form>
+  <p id="oidc" hidden><a class="button" id="oidc-link" href="/auth/oidc/start" data-testid="oidc-login">Sign in with single sign-on</a></p>
+</main>
+<script src="/login.js"></script>
+</body>
+</html>

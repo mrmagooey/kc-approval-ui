@@ -1,0 +1,37 @@
+# kc-approval-ui: kustomize base. Install it into the coordinator's namespace, because the admin API (9002) accepts
+# only pods in that namespace labelled kubeclaw.io/admin-client: "true". No namespace is set here on purpose; set it in
+# your overlay (`namespace: kubeclaw`) or pass `-n`.
+#
+# Quick start (an overlay in your own repo; do not edit this base):
+#   resources: [ <path to>/deploy/k8s/base ]
+#   namespace: kubeclaw
+#   images:      [{name: kc-approval-ui, newName: registry.example.com/kc-approval-ui, newTag: "0.1.0"}]
+#   configMapGenerator:
+#     - {name: kc-approval-ui-config, behavior: merge, literals: [KCA_PUBLIC_ORIGIN=https://approvals.example.com, KCA_COORDINATOR_ADMIN_URL=https://coordinator.kubeclaw.svc:9002]}
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - deployment.yaml
+  - service.yaml
+
+# Not in `resources` by default (opt in from an overlay):
+#   ../components/networkpolicy   optional NetworkPolicy component (egress to coordinator :9002 + DNS, ingress :8080)
+#   ../examples/ingress.yaml      example Ingress (TLS, HTTP/2); copy it into your overlay
+
+# A generated ConfigMap: its name carries a content hash, so changing a value rolls the Deployment.
+configMapGenerator:
+  - name: kc-approval-ui-config
+    envs:
+      - config.env
+
+images:
+  - name: kc-approval-ui
+    newName: kc-approval-ui
+    newTag: "0.1.0"
+
+labels:
+  - pairs:
+      app.kubernetes.io/name: kc-approval-ui
+      app.kubernetes.io/part-of: kubeclaw
+    includeSelectors: true
