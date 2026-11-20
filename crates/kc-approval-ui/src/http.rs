@@ -3,15 +3,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::checks::require_same_origin_post;
 use crate::config::Config;
+use crate::errors::ApiError;
 
 pub const BODY_LIMIT: usize = 16 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,7 +30,9 @@ pub struct AppState {
 /// Sets the headers every response carries. `no-store` goes on HTML and `/api/*`; HSTS only on
 /// https origins. No CORS headers are ever added.
 pub async fn security_headers(State(secure): State<bool>, req: Request, next: Next) -> Response {
-    let api = req.uri().path().starts_with("/api/");
+    let path = req.uri().path();
+    let api = path == "/api" || path.starts_with("/api/");
+    let auth = path == "/auth" || path.starts_with("/auth/");
     let mut r = next.run(req).await;
     let html = r
         .headers()
@@ -55,19 +59,23 @@ pub async fn security_headers(State(secure): State<bool>, req: Request, next: Ne
             HeaderValue::from_static("max-age=31536000"),
         );
     }
-    if html || api {
+    if html || api || auth {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     r
 }
 
-/// 30 s per request, except the long-lived event stream.
-async fn timeout(req: Request, next: Next) -> Response {
-    if req.uri().path() == "/api/events" {
+/// A per-request timeout, except the long-lived event stream. `/api` paths answer with the JSON
+/// error body.
+async fn timeout(State(limit): State<Duration>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if path == "/api/events" {
         return next.run(req).await;
     }
-    match tokio::time::timeout(REQUEST_TIMEOUT, next.run(req)).await {
+    let api = path == "/api" || path.starts_with("/api/");
+    match tokio::time::timeout(limit, next.run(req)).await {
         Ok(r) => r,
+        Err(_) if api => ApiError::request_timeout().into_response(),
         Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
     }
 }
@@ -77,14 +85,21 @@ fn html(text: &'static str) -> impl IntoResponse {
 }
 
 pub fn router(state: AppState) -> Router {
+    build(state, Router::new(), REQUEST_TIMEOUT)
+}
+
+/// The router with extra routes merged in and an explicit timeout. The 16 KiB body limit wraps the
+/// request body itself and covers every route, so it holds whichever extractor a handler uses.
+pub(crate) fn build(state: AppState, extra: Router<AppState>, limit: Duration) -> Router {
     let origin: Arc<str> = Arc::from(state.config.public_origin_str.as_str());
     let secure = state.config.secure;
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/", get(|| async { html(INDEX_HTML) }))
         .route("/login", get(|| async { html(LOGIN_HTML) }))
-        .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .layer(middleware::from_fn(timeout))
+        .merge(extra)
+        .layer(RequestBodyLimitLayer::new(BODY_LIMIT))
+        .layer(middleware::from_fn_with_state(limit, timeout))
         .layer(middleware::from_fn_with_state(
             origin,
             require_same_origin_post,
@@ -170,22 +185,111 @@ mod tests {
         assert_eq!(hv(&r, "x-frame-options"), Some("DENY"));
     }
 
-    #[tokio::test]
-    async fn oversize_body_is_rejected() {
-        async fn echo(_body: axum::body::Bytes) -> StatusCode {
+    fn extra() -> Router<AppState> {
+        use axum::routing::post;
+        async fn raw(req: Request) -> StatusCode {
+            match axum::body::to_bytes(req.into_body(), usize::MAX).await {
+                Ok(_) => StatusCode::OK,
+                Err(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            }
+        }
+        async fn bytes(_b: axum::body::Bytes) -> StatusCode {
             StatusCode::OK
         }
-        let app = Router::new()
-            .route("/api/x", axum::routing::post(echo))
-            .layer(DefaultBodyLimit::max(BODY_LIMIT));
-        let r = app
+        async fn slow() -> &'static str {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            "late"
+        }
+        Router::new()
+            .route("/api/raw", post(raw))
+            .route("/api/bytes", post(bytes))
+            .route("/auth/raw", post(raw))
+            .route("/api/slow", get(slow))
+            .route("/api/events", get(slow))
+            .route("/slow", get(slow))
+            .route("/auth/slow", get(slow))
+    }
+
+    fn test_router(limit: Duration) -> Router {
+        build(state("https://a.example.com"), extra(), limit)
+    }
+
+    async fn post_body(path: &str, n: usize, chunked: bool) -> StatusCode {
+        let body = if chunked {
+            let half = Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'a'; n / 2]));
+            let rest = Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'a'; n - n / 2]));
+            Body::from_stream(futures_util::stream::iter([half, rest]))
+        } else {
+            Body::from(vec![b'a'; n])
+        };
+        test_router(REQUEST_TIMEOUT)
             .oneshot(
-                HttpRequest::post("/api/x")
-                    .body(Body::from(vec![b'a'; BODY_LIMIT + 1]))
+                HttpRequest::post(path)
+                    .header("origin", "https://a.example.com")
+                    .body(body)
                     .unwrap(),
             )
             .await
-            .unwrap();
-        assert_eq!(r.status(), 413);
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn oversize_body_is_rejected_for_every_reader_through_the_real_layers() {
+        for path in ["/api/raw", "/api/bytes", "/auth/raw"] {
+            assert_eq!(
+                post_body(path, BODY_LIMIT, false).await,
+                200,
+                "{path} at limit"
+            );
+            assert_eq!(
+                post_body(path, BODY_LIMIT + 1, false).await,
+                413,
+                "{path} over limit"
+            );
+        }
+        // No Content-Length: the wrapped body must still stop at the limit.
+        assert_eq!(post_body("/api/raw", BODY_LIMIT + 1, true).await, 413);
+        assert_eq!(post_body("/api/raw", BODY_LIMIT, true).await, 200);
+    }
+
+    async fn timed(path: &str) -> Response {
+        test_router(Duration::from_millis(50))
+            .oneshot(HttpRequest::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn api_timeout_is_json_and_keeps_headers() {
+        let r = timed("/api/slow").await;
+        assert_eq!(r.status(), 408);
+        assert_eq!(hv(&r, "x-frame-options"), Some("DENY"));
+        assert_eq!(hv(&r, "cache-control"), Some("no-store"));
+        let b = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(j["code"], "request_timeout");
+        let r = timed("/slow").await;
+        assert_eq!(r.status(), 408);
+        assert_eq!(hv(&r, "x-frame-options"), Some("DENY"));
+    }
+
+    #[tokio::test]
+    async fn events_path_is_exempt_from_the_timeout() {
+        let r = timed("/api/events").await;
+        assert_eq!(r.status(), 200);
+        // Only the exact path is exempt.
+        assert_eq!(timed("/api/events/x").await.status(), 404);
+        assert_eq!(timed("/api/slow").await.status(), 408);
+    }
+
+    #[tokio::test]
+    async fn no_store_on_auth_and_bare_api() {
+        let r = timed("/auth/slow").await;
+        assert_eq!(hv(&r, "cache-control"), Some("no-store"));
+        let r = get_path("https://a.example.com", "/api").await;
+        assert_eq!(hv(&r, "cache-control"), Some("no-store"));
+        let r = get_path("https://a.example.com", "/auth/nothing").await;
+        assert_eq!(hv(&r, "cache-control"), Some("no-store"));
     }
 }

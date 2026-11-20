@@ -5,6 +5,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Serialize;
 
+const MAX_MESSAGE_CHARS: usize = 500;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(into = "Body")]
 pub struct ApiError {
@@ -71,6 +73,14 @@ impl ApiError {
         )
     }
 
+    pub fn request_timeout() -> Self {
+        Self::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "request_timeout",
+            "the request took too long",
+        )
+    }
+
     pub fn origin_mismatch() -> Self {
         Self::new(
             StatusCode::FORBIDDEN,
@@ -92,10 +102,18 @@ impl ApiError {
     pub fn from_upstream(status: StatusCode, body: &[u8]) -> Self {
         let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
         let field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+        // A 2xx or 3xx here would make the browser treat an error body as success.
+        let status = if status.is_client_error() || status.is_server_error() {
+            status
+        } else {
+            StatusCode::BAD_GATEWAY
+        };
         ApiError {
             status,
             code: field("code").unwrap_or_else(|| "upstream_error".into()),
-            message: field("message").unwrap_or_else(|| "request failed".into()),
+            message: field("message")
+                .map(|m| m.chars().take(MAX_MESSAGE_CHARS).collect())
+                .unwrap_or_else(|| "request failed".into()),
             state: field("state"),
             field: field("field"),
         }
@@ -135,6 +153,35 @@ mod tests {
         let e = ApiError::from_upstream(StatusCode::BAD_REQUEST, br#"{"code":5,"state":{"x":1}}"#);
         assert_eq!(e.code, "upstream_error");
         assert_eq!(e.state, None);
+    }
+
+    #[test]
+    fn status_is_clamped_and_message_truncated() {
+        for s in [StatusCode::OK, StatusCode::ACCEPTED, StatusCode::FOUND] {
+            assert_eq!(
+                ApiError::from_upstream(s, b"{}").status,
+                StatusCode::BAD_GATEWAY
+            );
+        }
+        for s in [
+            StatusCode::CONFLICT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert_eq!(ApiError::from_upstream(s, b"{}").status, s);
+        }
+        let long = format!(r#"{{"message":"{}"}}"#, "é".repeat(2000));
+        let e = ApiError::from_upstream(StatusCode::BAD_REQUEST, long.as_bytes());
+        assert_eq!(e.message.chars().count(), 500);
+    }
+
+    #[test]
+    fn request_timeout_constructor() {
+        let e = ApiError::request_timeout();
+        assert_eq!(
+            (e.status, e.code.as_str()),
+            (StatusCode::REQUEST_TIMEOUT, "request_timeout")
+        );
     }
 
     #[tokio::test]

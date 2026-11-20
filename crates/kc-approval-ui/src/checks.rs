@@ -21,13 +21,18 @@ pub async fn require_same_origin_post(
         return next.run(req).await;
     }
     let h = req.headers();
-    let origin_ok = h
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|o| o == &*origin);
-    let site_ok = h
-        .get("sec-fetch-site")
-        .is_none_or(|v| v.to_str().is_ok_and(|s| s == "same-origin"));
+    // Exactly one Origin, and at most one Sec-Fetch-Site: duplicates are refused, not picked from.
+    let mut origins = h.get_all(header::ORIGIN).iter();
+    let origin_ok = match (origins.next(), origins.next()) {
+        (Some(o), None) => o.to_str().is_ok_and(|o| o == &*origin),
+        _ => false,
+    };
+    let mut sites = h.get_all("sec-fetch-site").iter();
+    let site_ok = match (sites.next(), sites.next()) {
+        (None, _) => true,
+        (Some(s), None) => s.to_str().is_ok_and(|s| s == "same-origin"),
+        (Some(_), Some(_)) => false,
+    };
     if origin_ok && site_ok {
         next.run(req).await
     } else {
@@ -147,9 +152,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_headers_are_refused() {
+        let u = "/auth/logout";
+        assert_eq!(
+            status("POST", u, &[("origin", ORIGIN), ("origin", ORIGIN)]).await,
+            403
+        );
+        assert_eq!(
+            status(
+                "POST",
+                u,
+                &[("origin", ORIGIN), ("origin", "https://evil.example")]
+            )
+            .await,
+            403
+        );
+        assert_eq!(
+            status(
+                "POST",
+                u,
+                &[
+                    ("origin", ORIGIN),
+                    ("sec-fetch-site", "same-origin"),
+                    ("sec-fetch-site", "same-origin")
+                ]
+            )
+            .await,
+            403
+        );
+    }
+
+    #[tokio::test]
     async fn other_methods_are_checked_and_get_is_not() {
         assert_eq!(status("GET", "/api/me", &[]).await, 200);
-        // No route, but the check runs first only when routed; DELETE on a routed path is 403.
+        // The check is a layer on the routed paths, so a DELETE there is refused too.
         assert_eq!(status("DELETE", "/auth/logout", &[]).await, 403);
     }
 
@@ -172,6 +208,10 @@ mod tests {
         assert_eq!(client_ip(&h, peer, 4), peer, "short header");
         assert_eq!(client_ip(&HeaderMap::new(), peer, 1), peer);
         assert_eq!(client_ip(&xff(&["junk"]), peer, 1), peer);
+        // Malformed at the trusted position: peer, never a neighbouring entry.
+        let h = xff(&["1.1.1.1, junk, 3.3.3.3"]);
+        assert_eq!(client_ip(&h, peer, 2), peer);
+        assert_eq!(client_ip(&xff(&["1.1.1.1,"]), peer, 1), peer);
     }
 
     #[test]

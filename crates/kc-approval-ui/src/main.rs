@@ -26,8 +26,23 @@ async fn main() {
     tracing::info!(bind = %config.bind, origin = %config.public_origin_str, "listening");
     let app =
         router(AppState { config }).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    if let Err(e) = axum::serve(listener, app).await {
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+    {
         eprintln!("kc-approval-ui: server error: {e}");
         std::process::exit(1);
     }
+}
+
+/// Resolves on SIGTERM or SIGINT so in-flight requests can finish.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+    let mut int = signal(SignalKind::interrupt()).expect("install SIGINT handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+    tracing::info!("shutting down");
 }
