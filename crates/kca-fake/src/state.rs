@@ -185,6 +185,9 @@ pub struct Inner {
     pub stream_total: usize,
     pub decision_delay: Duration,
     pub keepalive: Duration,
+    /// Delay before an event stream answers (its headers), and how many were requested.
+    pub stream_delay: Duration,
+    pub stream_requests: usize,
     pub fail_next: HashMap<String, Vec<Injected>>,
     pub logout_count: usize,
 }
@@ -220,6 +223,8 @@ impl Shared {
                 stream_total: 0,
                 decision_delay: Duration::ZERO,
                 keepalive: Duration::from_secs(15),
+                stream_delay: Duration::ZERO,
+                stream_requests: 0,
                 fail_next: HashMap::new(),
                 logout_count: 0,
             }),

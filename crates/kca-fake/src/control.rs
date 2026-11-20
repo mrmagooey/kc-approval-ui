@@ -10,6 +10,8 @@
 //! | `POST /control/set_stream_cap` | `{cap}` per principal (default 4) | `{}` |
 //! | `POST /control/set_decision_delay` | `{ms}`; above 0, decisions answer 202 and resolve after the delay | `{}` |
 //! | `POST /control/set_keepalive` | `{ms}` for streams opened from now on (default 15000) | `{}` |
+//! | `POST /control/set_stream_delay` | `{ms}`: event stream requests answer after this delay (default 0) | `{}` |
+//! | `GET /control/stream_requests` | | `{count}` event stream requests received, answered or not |
 //! | `POST /control/fail_next` | `{path, status, code?, message?, body?, retry_after?, bare?}`: queues one failure (FIFO per path) for the next request to that exact path. `status` is 400..=599. `bare` gives an empty body; `body` replaces the JSON body; else `{code (default injected_failure), message}`; `retry_after` (secs) sets `Retry-After` | `{}` |
 //! | `POST /control/set_oidc_disabled` | `{disabled: bool}`: `type: oidc` then answers 501 `admin_oidc_disabled` | `{}` |
 //! | `POST /control/set_login_throttle` | `{after_failures, retry_after_secs}`: after that many consecutive failed logins for a username, `/authenticate` answers 429 `login_throttled` + `Retry-After` until the window passes; a success clears the count; `after_failures: 0` turns it off | `{}` |
@@ -44,6 +46,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/control/set_stream_cap", post(set_stream_cap))
         .route("/control/set_decision_delay", post(set_decision_delay))
         .route("/control/set_keepalive", post(set_keepalive))
+        .route("/control/set_stream_delay", post(set_stream_delay))
+        .route("/control/stream_requests", get(stream_requests))
         .route("/control/fail_next", post(fail_next))
         .route("/control/set_oidc_disabled", post(set_oidc_disabled))
         .route("/control/set_login_throttle", post(set_login_throttle))
@@ -201,6 +205,15 @@ async fn set_keepalive(State(s): S, Json(b): Json<Ms>) -> Response {
 #[derive(Deserialize)]
 struct Cap {
     cap: usize,
+}
+
+async fn set_stream_delay(State(s): S, Json(b): Json<Ms>) -> Response {
+    s.lock().stream_delay = Duration::from_millis(b.ms);
+    ok()
+}
+
+async fn stream_requests(State(s): S) -> Response {
+    Json(json!({"count": s.lock().stream_requests})).into_response()
 }
 
 async fn set_stream_cap(State(s): S, Json(b): Json<Cap>) -> Response {

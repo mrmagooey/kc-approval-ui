@@ -368,6 +368,14 @@ fn sse(name: &str, data: &Value) -> Event {
 }
 
 async fn events(State(s): S, headers: HeaderMap) -> Response {
+    let delay = {
+        let mut g = s.lock();
+        g.stream_requests += 1;
+        g.stream_delay
+    };
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     let (me, keepalive, mut rx, snapshot, permit) = {
         let mut g = s.lock();
         let me = match approver(&g, &headers) {
