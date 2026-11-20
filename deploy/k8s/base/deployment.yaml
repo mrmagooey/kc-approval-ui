@@ -24,6 +24,8 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        # Lets the non-root user read group-owned volume files, e.g. an optional 0440 Secret mount (see the README).
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -61,22 +63,8 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            # Optional: the CA that signed the coordinator's listener certificate (KCA_COORDINATOR_CA_FILE).
-            # - name: coordinator-ca
-            #   mountPath: /etc/kca/ca
-            #   readOnly: true
-            # Optional: the OIDC client secret for a confidential client (KCA_OIDC_CLIENT_SECRET_FILE).
-            # - name: oidc-client-secret
-            #   mountPath: /etc/kca/oidc
-            #   readOnly: true
+            # Optional CA and OIDC-secret mounts are added by an overlay patch (see the README).
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi
-        # - name: coordinator-ca
-        #   configMap:
-        #     name: coordinator-ca            # a ConfigMap holding ca.crt (PEM)
-        # - name: oidc-client-secret
-        #   secret:
-        #     secretName: kc-approval-ui-oidc # a Secret holding client-secret
-        #     defaultMode: 0440

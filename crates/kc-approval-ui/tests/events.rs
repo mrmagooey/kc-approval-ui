@@ -550,8 +550,10 @@ async fn a_failed_stream_retry_while_polling_keeps_polling() {
         json!({"path": "/v1/approvals/events", "status": 500, "code": "boom", "message": "boom"}),
     )
     .await;
-    // Let the retry (about 300 ms) happen and fail.
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    // The retry (about 300 ms) must actually hit the injected failure, so the new arm is exercised.
+    e.wait_count("injected_count", 1).await;
+    // Give the hub a moment to act on it (it is now either polling on or in a 60 s backoff).
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     let (p1, _) = e.approval("alice", "t1", json!({})).await;
     let got = tab.until("approval.created").await;

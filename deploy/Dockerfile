@@ -7,12 +7,23 @@
 # ---- build: a static musl binary (rustls only, no openssl) ----
 # rust:1.99-alpine
 FROM rust@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383 AS build
+# musl-dev is not version-pinned: Alpine's package index drops old versions, so an exact pin would break the build
+# later. The compiler image itself is pinned by digest above; the resulting binary is checked by the tests, not by this pin.
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY crates/kc-approval-ui/Cargo.toml crates/kc-approval-ui/Cargo.toml
+COPY crates/kca-fake/Cargo.toml crates/kca-fake/Cargo.toml
+# Dependency layer: build the dependencies against stub sources, so source-only changes reuse this layer.
+RUN mkdir -p crates/kc-approval-ui/src crates/kca-fake/src \
+ && echo 'fn main() {}' > crates/kc-approval-ui/src/main.rs && : > crates/kc-approval-ui/src/lib.rs \
+ && echo 'fn main() {}' > crates/kca-fake/src/main.rs && : > crates/kca-fake/src/lib.rs \
+ && cargo build --release --locked -p kc-approval-ui --bin kc-approval-ui
 COPY crates ./crates
+# The copied files can be older than the stub build's outputs, so touch them to force the real build.
 # Only the kc-approval-ui binary. kca-fake is a dev-dependency (tests) and is not built or shipped.
-RUN cargo build --release --locked -p kc-approval-ui --bin kc-approval-ui \
+RUN find crates -name '*.rs' -exec touch {} + \
+ && cargo build --release --locked -p kc-approval-ui --bin kc-approval-ui \
  && cp target/release/kc-approval-ui /kc-approval-ui
 
 # ---- runtime: distroless static, non-root ----

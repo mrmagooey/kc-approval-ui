@@ -103,8 +103,42 @@ configMapGenerator:
   `KCA_PUBLIC_ORIGIN` must be exactly the external origin; and enable HTTP/2, because every open tab holds one long-lived
   event stream and HTTP/1.1 browsers allow only 6 connections per origin. Set `KCA_TRUSTED_PROXY_HOPS` to the number of
   proxies in front.
-- **Optional mounts** for the CA file and the OIDC client secret are shown commented out in `deployment.yaml` and
-  `config.env`.
+- **NodeLocal DNS.** If the cluster runs NodeLocal DNSCache, pods query the node-local address instead of the kube-dns
+  pods, so the policy's DNS rule does not match; add the commented `ipBlock` rule in the component for that address.
+- **Optional CA and OIDC-secret mounts.** Add them from your overlay; do not edit the base. This patch mounts a CA
+  ConfigMap and an OIDC client Secret and points the settings at them (create the ConfigMap `coordinator-ca` with a
+  `ca.crt` key and the Secret `kc-approval-ui-oidc` with a `client-secret` key yourself):
+
+  ```yaml
+  configMapGenerator:
+    - name: kc-approval-ui-config
+      behavior: merge
+      literals:
+        - KCA_COORDINATOR_CA_FILE=/etc/kca/ca/ca.crt
+        - KCA_OIDC_CLIENT_SECRET_FILE=/etc/kca/oidc/client-secret
+        # plus KCA_OIDC_ISSUER_URL, KCA_OIDC_AUTHORIZE_URL, KCA_OIDC_TOKEN_URL, KCA_OIDC_CLIENT_ID
+  patches:
+    - target: {kind: Deployment, name: kc-approval-ui}
+      patch: |-
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata: {name: kc-approval-ui}
+        spec:
+          template:
+            spec:
+              containers:
+                - name: kc-approval-ui
+                  volumeMounts:
+                    - {name: coordinator-ca, mountPath: /etc/kca/ca, readOnly: true}
+                    - {name: oidc-client-secret, mountPath: /etc/kca/oidc, readOnly: true}
+              volumes:
+                - name: coordinator-ca
+                  configMap: {name: coordinator-ca}
+                - name: oidc-client-secret
+                  secret: {secretName: kc-approval-ui-oidc, defaultMode: 0440}
+  ```
+
+  The pod runs as UID 65532 with `fsGroup: 65532`, so the group-readable (0440) Secret file is readable by the process.
 
 ### Local (kubeclaw-local)
 
@@ -118,6 +152,11 @@ configMapGenerator:
   `remember` tool temporarily (restored in a trap), and approves and denies a real tool call through `/v1/approvals` using
   alice's `approvals: true` API key, not a password. The key must be minted by alice herself from her own session (see the
   script header); on a stock kubeclaw-local, which has no password or OIDC for alice, you must supply one from elsewhere.
+  **Backups:** each run writes a directory under `~/.kubeclaw-local/backups/` (mode 0700) holding a full Postgres dump,
+  the Secrets of `kubeclaw` and `kc-rag` in **plaintext** and Qdrant snapshots. Nothing prunes them, so they accumulate:
+  keep them private and delete old ones. The Qdrant snapshots the script created on the cluster are deleted after a fully
+  passing run and remain on the Qdrant pod after a failed one. The script restores the rag manifest it gated, from a copy of
+  the live manifest saved in the backup directory, and prints manual instructions if it cannot.
 
 ## Security notes
 

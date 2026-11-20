@@ -68,6 +68,7 @@ async fn fail_next(State(s): S, req: Request, next: Next) -> Response {
         g.fail_next
             .get_mut(req.uri().path())
             .and_then(|q| (!q.is_empty()).then(|| q.remove(0)))
+            .inspect(|_| g.injected_count += 1)
     };
     let Some(f) = hit else {
         return next.run(req).await;
