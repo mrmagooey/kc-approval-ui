@@ -7,15 +7,16 @@
 mod admin;
 mod control;
 mod idp;
+mod json;
 mod state;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-pub use state::canonical_digest;
+pub use state::{canonical_args, canonical_digest};
 
 /// Where each listener binds.
 pub struct Addrs {
@@ -48,14 +49,14 @@ pub struct FakeHandle {
     pub idp_client_id: String,
     /// The HS256 key id_tokens are signed with.
     pub idp_secret: String,
-    tasks: Vec<JoinHandle<()>>,
+    shutdown: CancellationToken,
 }
 
 impl Drop for FakeHandle {
+    /// Shuts everything down: listeners stop, open event streams end (clients see EOF) and delayed decisions are
+    /// abandoned.
     fn drop(&mut self) {
-        for t in &self.tasks {
-            t.abort();
-        }
+        self.shutdown.cancel();
     }
 }
 
@@ -78,32 +79,34 @@ impl Fake {
 
         let shared = Arc::new(state::Shared::new(idp_url.clone()));
         let serve = |l: TcpListener, app: axum::Router| {
+            let token = shared.shutdown.clone();
             tokio::spawn(async move {
-                let _ = axum::serve(l, app).await;
-            })
+                let _ = axum::serve(l, app)
+                    .with_graceful_shutdown(async move { token.cancelled().await })
+                    .await;
+            });
         };
-        let sweeper = {
+        {
             let s = shared.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    s.sweep();
+                    tokio::select! {
+                        _ = s.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => s.sweep(),
+                    }
                 }
-            })
-        };
-        let tasks = vec![
-            serve(admin_l, admin::router(shared.clone())),
-            serve(idp_l, idp::router(shared.clone())),
-            serve(control_l, control::router(shared.clone())),
-            sweeper,
-        ];
+            });
+        }
+        serve(admin_l, admin::router(shared.clone()));
+        serve(idp_l, idp::router(shared.clone()));
+        serve(control_l, control::router(shared.clone()));
         FakeHandle {
             admin_url,
             idp_url,
             control,
             idp_client_id: state::CLIENT_ID.into(),
             idp_secret: state::IDP_SECRET.into(),
-            tasks,
+            shutdown: shared.shutdown.clone(),
         }
     }
 }

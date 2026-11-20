@@ -2,19 +2,21 @@
 //!
 //! | endpoint | body | answers |
 //! |---|---|---|
-//! | `POST /control/add_user` | `{username, password?, sub?}` (`sub` is the OIDC subject mapping to this user) | `{user_id}` |
+//! | `POST /control/add_user` | `{username?, password?, sub?}`: `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>` | `{user_id, username}` |
 //! | `POST /control/create_approval` | `{owner: username, tool, arguments, ttl_secs, reasons?, source?, rewritten_by?, turn_id?, channel_instance?, conversation_ref?}` | `{id, arguments_sha256}` |
-//! | `POST /control/resolve` | `{id, state, resolution}` | `{}` (409 if not pending) |
+//! | `POST /control/resolve` | `{id, state, resolution}`: state one of approved, denied, expired, cancelled; resolution one of channel, api, admin, timeout, turn_cancelled, record_failed, coordinator_restart (else 400) | `{}` (409 if not pending) |
 //! | `POST /control/expire_token` | `{token}` | `{}` |
 //! | `POST /control/set_token_ttl` | `{ttl_ms}` for tokens issued from now on (default 1 h) | `{}` |
 //! | `POST /control/set_stream_cap` | `{cap}` per principal (default 4) | `{}` |
 //! | `POST /control/set_decision_delay` | `{ms}`; above 0, decisions answer 202 and resolve after the delay | `{}` |
 //! | `POST /control/set_keepalive` | `{ms}` for streams opened from now on (default 15000) | `{}` |
-//! | `POST /control/fail_next` | `{path, status}`: the next request to that exact path answers `status` | `{}` |
+//! | `POST /control/fail_next` | `{path, status, code?, message?, body?, retry_after?, bare?}`: queues one failure (FIFO per path) for the next request to that exact path. `status` is 400..=599. `bare` gives an empty body; `body` replaces the JSON body; else `{code (default injected_failure), message}`; `retry_after` (secs) sets `Retry-After` | `{}` |
+//! | `POST /control/set_oidc_disabled` | `{disabled: bool}`: `type: oidc` then answers 501 `admin_oidc_disabled` | `{}` |
+//! | `POST /control/set_login_throttle` | `{after_failures, retry_after_secs}`: after that many consecutive failed logins for a username, `/authenticate` answers 429 `login_throttled` + `Retry-After` until the window passes; a success clears the count; `after_failures: 0` turns it off | `{}` |
 //! | `POST /control/emit_reset` | `{}`: every open stream sends `reset` and closes | `{}` |
 //! | `GET /control/stream_count` | | `{count}` open streams |
 //! | `GET /control/logout_count` | | `{count}` successful `/admin/logout` calls |
-//! | `POST /control/idp` | `{next_error?: "authorize"\|"token", wrong_nonce?: bool, default_sub?}`; one-shot errors | `{}` |
+//! | `POST /control/idp` | `{next_error?: "authorize"\|"token"\|"", wrong_nonce?: bool, default_sub?, exp_in_secs?: i64}`; `next_error` and `wrong_nonce` are one-shot; `exp_in_secs` (default 300, may be negative) is sticky | `{}` |
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,12 +26,11 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::state::{canonical_digest, Approval, Ev, Shared, User};
+use crate::state::{canonical_digest, Approval, Ev, Injected, Shared, User};
 
 type S = State<Arc<Shared>>;
 
@@ -44,6 +45,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/control/set_decision_delay", post(set_decision_delay))
         .route("/control/set_keepalive", post(set_keepalive))
         .route("/control/fail_next", post(fail_next))
+        .route("/control/set_oidc_disabled", post(set_oidc_disabled))
+        .route("/control/set_login_throttle", post(set_login_throttle))
         .route("/control/emit_reset", post(emit_reset))
         .route("/control/stream_count", get(stream_count))
         .route("/control/logout_count", get(logout_count))
@@ -61,22 +64,27 @@ fn fail(status: StatusCode, msg: &str) -> Response {
 
 #[derive(Deserialize)]
 struct AddUser {
-    username: String,
+    username: Option<String>,
     password: Option<String>,
     sub: Option<String>,
 }
 
 async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
+    let username = match (b.username, &b.sub) {
+        (Some(u), _) => u,
+        (None, Some(sub)) => format!("oidc:{}:{sub}", s.idp_url),
+        (None, None) => return fail(StatusCode::BAD_REQUEST, "username or sub is required"),
+    };
     let mut g = s.lock();
     let id = Uuid::new_v4();
-    g.users.retain(|u| u.username != b.username);
+    g.users.retain(|u| u.username != username);
     g.users.push(User {
         id,
-        username: b.username,
+        username: username.clone(),
         password: b.password,
         sub: b.sub,
     });
-    Json(json!({"user_id": id})).into_response()
+    Json(json!({"user_id": id, "username": username})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -98,7 +106,7 @@ async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response
     let Some(owner) = g.users.iter().find(|u| u.username == b.owner).map(|u| u.id) else {
         return fail(StatusCode::NOT_FOUND, "unknown owner");
     };
-    let now = Utc::now();
+    let now = g.next_created_at();
     let ttl = chrono::Duration::seconds(b.ttl_secs.unwrap_or(120) as i64);
     let digest = canonical_digest(&b.arguments);
     let a = Approval {
@@ -136,6 +144,19 @@ struct Resolve {
 }
 
 async fn resolve(State(s): S, Json(b): Json<Resolve>) -> Response {
+    const STATES: [&str; 4] = ["approved", "denied", "expired", "cancelled"];
+    const RESOLUTIONS: [&str; 7] = [
+        "channel",
+        "api",
+        "admin",
+        "timeout",
+        "turn_cancelled",
+        "record_failed",
+        "coordinator_restart",
+    ];
+    if !STATES.contains(&b.state.as_str()) || !RESOLUTIONS.contains(&b.resolution.as_str()) {
+        return fail(StatusCode::BAD_REQUEST, "invalid state or resolution");
+    }
     let mut g = s.lock();
     if !g.approvals.iter().any(|a| a.id == b.id) {
         return fail(StatusCode::NOT_FOUND, "unknown approval");
@@ -191,10 +212,56 @@ async fn set_stream_cap(State(s): S, Json(b): Json<Cap>) -> Response {
 struct FailNext {
     path: String,
     status: u16,
+    code: Option<String>,
+    message: Option<String>,
+    body: Option<Value>,
+    retry_after: Option<u64>,
+    #[serde(default)]
+    bare: bool,
 }
 
 async fn fail_next(State(s): S, Json(b): Json<FailNext>) -> Response {
-    s.lock().fail_next.entry(b.path).or_default().push(b.status);
+    if !(400..=599).contains(&b.status) {
+        return fail(StatusCode::BAD_REQUEST, "status must be 400..=599");
+    }
+    s.lock()
+        .fail_next
+        .entry(b.path)
+        .or_default()
+        .push(Injected {
+            status: b.status,
+            code: b.code.unwrap_or_else(|| "injected_failure".into()),
+            message: b
+                .message
+                .unwrap_or_else(|| "failure injected by /control/fail_next".into()),
+            body: b.body,
+            retry_after: b.retry_after,
+            bare: b.bare,
+        });
+    ok()
+}
+
+#[derive(Deserialize)]
+struct OidcDisabled {
+    disabled: bool,
+}
+
+async fn set_oidc_disabled(State(s): S, Json(b): Json<OidcDisabled>) -> Response {
+    s.lock().oidc_disabled = b.disabled;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct LoginThrottle {
+    after_failures: u32,
+    retry_after_secs: u64,
+}
+
+async fn set_login_throttle(State(s): S, Json(b): Json<LoginThrottle>) -> Response {
+    let mut g = s.lock();
+    g.login_throttle =
+        (b.after_failures > 0).then(|| (b.after_failures, Duration::from_secs(b.retry_after_secs)));
+    g.login_failures.clear();
     ok()
 }
 
@@ -216,12 +283,25 @@ struct Idp {
     next_error: Option<String>,
     wrong_nonce: Option<bool>,
     default_sub: Option<String>,
+    exp_in_secs: Option<i64>,
 }
 
 async fn idp(State(s): S, Json(b): Json<Idp>) -> Response {
+    if b.next_error
+        .as_deref()
+        .is_some_and(|e| !matches!(e, "" | "authorize" | "token"))
+    {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "next_error must be authorize, token or empty",
+        );
+    }
     let mut g = s.lock();
     if b.next_error.is_some() {
         g.idp.next_error = b.next_error.filter(|e| !e.is_empty());
+    }
+    if let Some(e) = b.exp_in_secs {
+        g.idp.exp_in_secs = e;
     }
     if let Some(w) = b.wrong_nonce {
         g.idp.wrong_nonce = w;

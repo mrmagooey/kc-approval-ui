@@ -4,10 +4,11 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub const CLIENT_ID: &str = "kca-fake-client";
@@ -15,44 +16,62 @@ pub const IDP_SECRET: &str = "kca-fake-idp-secret-0123456789abcdef";
 /// The coordinator's broadcast buffer holds 256 events; a slower reader gets `reset`.
 const EVENT_CAPACITY: usize = 256;
 
-/// Lowercase hex SHA-256 of the compact JSON of `v` with object keys sorted recursively.
-pub fn canonical_digest(v: &Value) -> String {
+/// Compact JSON with object keys sorted at every level; a port of upstream `canonical_args`
+/// (kubeclaw-core `turn/approval.rs`). Bidi controls and invisible format characters become lowercase `\uXXXX`
+/// in keys and strings.
+pub fn canonical_args(args: &Value) -> String {
+    fn string_lit(s: &str, out: &mut String) {
+        for c in serde_json::to_string(s).unwrap_or_default().chars() {
+            if matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}'
+                | '\u{061c}' | '\u{2060}' | '\u{feff}')
+            {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            } else {
+                out.push(c);
+            }
+        }
+    }
+    fn write(v: &Value, out: &mut String) {
+        match v {
+            Value::Array(a) => {
+                out.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write(x, out);
+                }
+                out.push(']');
+            }
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    string_lit(k, out);
+                    out.push(':');
+                    write(&m[k], out);
+                }
+                out.push('}');
+            }
+            Value::String(st) => string_lit(st, out),
+            scalar => out.push_str(&serde_json::to_string(scalar).unwrap_or_default()),
+        }
+    }
     let mut out = String::new();
-    canonical(v, &mut out);
-    Sha256::digest(out.as_bytes())
+    write(args, &mut out);
+    out
+}
+
+/// Lowercase hex SHA-256 of [`canonical_args`].
+pub fn canonical_digest(v: &Value) -> String {
+    Sha256::digest(canonical_args(v).as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-fn canonical(v: &Value, out: &mut String) {
-    match v {
-        Value::Object(m) => {
-            let mut keys: Vec<&String> = m.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, k) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&Value::String(k.clone()).to_string());
-                out.push(':');
-                canonical(&m[k], out);
-            }
-            out.push('}');
-        }
-        Value::Array(a) => {
-            out.push('[');
-            for (i, x) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canonical(x, out);
-            }
-            out.push(']');
-        }
-        other => out.push_str(&other.to_string()),
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -91,10 +110,6 @@ pub struct Approval {
     pub deciding: bool,
 }
 
-fn ts(t: &DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Secs, true)
-}
-
 impl Approval {
     pub fn key(&self) -> (i64, Uuid) {
         (self.created_at.timestamp_micros(), self.id)
@@ -107,8 +122,7 @@ impl Approval {
             "source": self.source, "reasons": self.reasons, "rewritten_by": self.rewritten_by,
             "arguments_sha256": self.digest, "turn_id": self.turn_id,
             "channel_instance": self.channel_instance, "conversation_ref": self.conversation_ref,
-            "created_at": ts(&self.created_at), "expires_at": ts(&self.expires_at),
-            "decided_at": self.decided_at.as_ref().map(ts),
+            "created_at": self.created_at, "expires_at": self.expires_at, "decided_at": self.decided_at,
         });
         if with_arguments && self.state == "pending" {
             v["arguments"] = self.arguments.clone();
@@ -125,8 +139,7 @@ pub struct TokenInfo {
 pub struct CodeInfo {
     pub sub: String,
     pub nonce: Option<String>,
-    pub challenge: Option<String>,
-    pub method: String,
+    pub challenge: String,
     pub redirect_uri: String,
 }
 
@@ -139,6 +152,18 @@ pub struct IdpKnobs {
     pub wrong_nonce: bool,
     /// The `sub` /authorize signs in when there is no `login_hint`.
     pub default_sub: String,
+    /// Seconds from now the next id_tokens expire at (sticky; negative gives an already expired token).
+    pub exp_in_secs: i64,
+}
+
+/// One failure queued by `/control/fail_next`.
+pub struct Injected {
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+    pub body: Option<Value>,
+    pub retry_after: Option<u64>,
+    pub bare: bool,
 }
 
 pub struct Inner {
@@ -148,12 +173,19 @@ pub struct Inner {
     pub codes: HashMap<String, CodeInfo>,
     pub idp: IdpKnobs,
     pub token_ttl: Duration,
+    /// Last `created_at` handed out, in micros, so approvals are strictly ordered.
+    pub last_created_micros: i64,
+    pub oidc_disabled: bool,
+    /// `(after_failures, retry_after)`: this many consecutive failures per username throttle `/authenticate`.
+    pub login_throttle: Option<(u32, Duration)>,
+    /// Consecutive failed logins per username (`""` for OIDC) and the time of the latest.
+    pub login_failures: HashMap<String, (u32, Instant)>,
     pub stream_cap: usize,
     pub streams_by_user: HashMap<Uuid, usize>,
     pub stream_total: usize,
     pub decision_delay: Duration,
     pub keepalive: Duration,
-    pub fail_next: HashMap<String, Vec<u16>>,
+    pub fail_next: HashMap<String, Vec<Injected>>,
     pub logout_count: usize,
 }
 
@@ -161,6 +193,8 @@ pub struct Shared {
     inner: Mutex<Inner>,
     pub events: broadcast::Sender<Ev>,
     pub idp_url: String,
+    /// Cancelled when the `FakeHandle` drops: listeners, streams and delayed decisions all stop.
+    pub shutdown: CancellationToken,
 }
 
 impl Shared {
@@ -173,9 +207,14 @@ impl Shared {
                 codes: HashMap::new(),
                 idp: IdpKnobs {
                     default_sub: "default-user".into(),
+                    exp_in_secs: 300,
                     ..Default::default()
                 },
                 token_ttl: Duration::from_secs(3600),
+                last_created_micros: 0,
+                oidc_disabled: false,
+                login_throttle: None,
+                login_failures: HashMap::new(),
                 stream_cap: 4,
                 streams_by_user: HashMap::new(),
                 stream_total: 0,
@@ -186,6 +225,7 @@ impl Shared {
             }),
             events: broadcast::channel(EVENT_CAPACITY).0,
             idp_url,
+            shutdown: CancellationToken::new(),
         }
     }
 
@@ -241,6 +281,15 @@ impl Shared {
 }
 
 impl Inner {
+    /// A `created_at` for a new approval: now, but strictly after the previous one.
+    pub fn next_created_at(&mut self) -> DateTime<Utc> {
+        let micros = Utc::now()
+            .timestamp_micros()
+            .max(self.last_created_micros + 1);
+        self.last_created_micros = micros;
+        DateTime::from_timestamp_micros(micros).unwrap_or_else(Utc::now)
+    }
+
     /// The user a live token belongs to.
     pub fn user_for_token(&self, token: &str) -> Option<&User> {
         let t = self.tokens.get(token)?;

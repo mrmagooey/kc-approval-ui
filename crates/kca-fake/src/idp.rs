@@ -42,16 +42,46 @@ fn redirect(to: &str) -> Response {
     (StatusCode::FOUND, [(header::LOCATION, to.to_string())]).into_response()
 }
 
+fn oauth_error(status: StatusCode, code: &str, description: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": code, "error_description": description})),
+    )
+        .into_response()
+}
+
+fn invalid_request(description: &str) -> Response {
+    oauth_error(StatusCode::BAD_REQUEST, "invalid_request", description)
+}
+
+/// Authorization endpoint. PKCE (`S256`), `client_id`, `redirect_uri` and `state` are all required.
 async fn authorize(State(s): S, Query(q): Query<HashMap<String, String>>) -> Response {
-    let Some(redirect_uri) = q.get("redirect_uri") else {
-        return (StatusCode::BAD_REQUEST, "missing redirect_uri").into_response();
-    };
-    if q.get("client_id").is_some_and(|c| c != CLIENT_ID) {
-        return (StatusCode::BAD_REQUEST, "unknown client_id").into_response();
+    let get = |k: &str| q.get(k).filter(|v| !v.is_empty());
+    if get("response_type").map(String::as_str) != Some("code") {
+        return invalid_request("response_type must be code");
     }
-    let Ok(mut back) = url::Url::parse(redirect_uri) else {
-        return (StatusCode::BAD_REQUEST, "bad redirect_uri").into_response();
+    if get("client_id").map(String::as_str) != Some(CLIENT_ID) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "unknown client_id",
+        );
+    }
+    let Some(redirect_uri) = get("redirect_uri") else {
+        return invalid_request("redirect_uri is required");
     };
+    let Ok(mut back) = url::Url::parse(redirect_uri) else {
+        return invalid_request("redirect_uri is not a URL");
+    };
+    let Some(state) = get("state") else {
+        return invalid_request("state is required");
+    };
+    let Some(challenge) = get("code_challenge") else {
+        return invalid_request("code_challenge is required");
+    };
+    if get("code_challenge_method").map(String::as_str) != Some("S256") {
+        return invalid_request("code_challenge_method must be S256");
+    }
     let mut g = s.lock();
     {
         let mut pairs = back.query_pairs_mut();
@@ -60,87 +90,99 @@ async fn authorize(State(s): S, Query(q): Query<HashMap<String, String>>) -> Res
             pairs.append_pair("error", "access_denied");
         } else {
             let code = Uuid::new_v4().simple().to_string();
-            let sub = q
-                .get("login_hint")
-                .filter(|h| !h.is_empty())
+            let sub = get("login_hint")
                 .cloned()
-                .unwrap_or(g.idp.default_sub.clone());
+                .unwrap_or_else(|| g.idp.default_sub.clone());
             g.codes.insert(
                 code.clone(),
                 CodeInfo {
                     sub,
                     nonce: q.get("nonce").cloned(),
-                    challenge: q.get("code_challenge").cloned(),
-                    method: q
-                        .get("code_challenge_method")
-                        .cloned()
-                        .unwrap_or_else(|| "plain".into()),
+                    challenge: challenge.clone(),
                     redirect_uri: redirect_uri.clone(),
                 },
             );
             pairs.append_pair("code", &code);
         }
-        if let Some(st) = q.get("state") {
-            pairs.append_pair("state", st);
-        }
+        pairs.append_pair("state", state);
     }
     redirect(back.as_str())
 }
 
-fn oauth_error(code: &str) -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({"error": code}))).into_response()
-}
-
+/// Token endpoint. `code_verifier`, `client_id` and the same `redirect_uri` are required; a code is single use.
 async fn token(State(s): S, Form(f): Form<HashMap<String, String>>) -> Response {
     let mut g = s.lock();
     if g.idp.next_error.as_deref() == Some("token") {
         g.idp.next_error = None;
-        return oauth_error("invalid_grant");
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "injected by /control/idp",
+        );
     }
-    if f.get("grant_type").map(String::as_str) != Some("authorization_code") {
-        return oauth_error("unsupported_grant_type");
+    let get = |k: &str| f.get(k).filter(|v| !v.is_empty());
+    if get("grant_type").map(String::as_str) != Some("authorization_code") {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "grant_type must be authorization_code",
+        );
     }
-    if f.get("client_id").is_some_and(|c| c != CLIENT_ID) {
-        return oauth_error("invalid_client");
+    if get("client_id").map(String::as_str) != Some(CLIENT_ID) {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_client",
+            "unknown client_id",
+        );
     }
-    // A code is single use, whatever the rest of the request holds.
-    let Some(info) = f.get("code").and_then(|c| g.codes.remove(c)) else {
-        return oauth_error("invalid_grant");
+    let (Some(code), Some(verifier), Some(redirect_uri)) =
+        (get("code"), get("code_verifier"), get("redirect_uri"))
+    else {
+        return invalid_request("code, code_verifier and redirect_uri are required");
     };
-    if f.get("redirect_uri")
-        .is_some_and(|r| *r != info.redirect_uri)
-    {
-        return oauth_error("invalid_grant");
+    // A code is single use, whatever the rest of the request holds.
+    let Some(info) = g.codes.remove(code) else {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "unknown or used code",
+        );
+    };
+    if *redirect_uri != info.redirect_uri {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "redirect_uri does not match",
+        );
     }
-    if let Some(challenge) = &info.challenge {
-        let Some(verifier) = f.get("code_verifier") else {
-            return oauth_error("invalid_grant");
-        };
-        let computed = if info.method == "S256" {
-            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
-        } else {
-            verifier.clone()
-        };
-        if &computed != challenge {
-            return oauth_error("invalid_grant");
-        }
+    if URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())) != info.challenge {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+            "PKCE verification failed",
+        );
     }
     let nonce = if std::mem::take(&mut g.idp.wrong_nonce) {
         Some("wrong-nonce".to_string())
     } else {
         info.nonce
     };
-    let exp = chrono::Utc::now().timestamp() + 300;
+    let exp = chrono::Utc::now().timestamp() + g.idp.exp_in_secs;
     let mut claims = json!({"iss": s.idp_url, "aud": CLIENT_ID, "sub": info.sub, "exp": exp});
     if let Some(n) = nonce {
         claims["nonce"] = n.into();
     }
-    let id_token = jsonwebtoken::encode(
+    let Ok(id_token) = jsonwebtoken::encode(
         &Header::new(Algorithm::HS256),
         &claims,
         &EncodingKey::from_secret(IDP_SECRET.as_bytes()),
-    )
-    .unwrap_or_default();
+    ) else {
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "could not sign the id_token",
+        );
+    };
     Json(json!({
         "access_token": Uuid::new_v4().simple().to_string(), "token_type": "Bearer", "expires_in": 300,
         "id_token": id_token,

@@ -5,9 +5,12 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use futures::StreamExt;
-use kca_fake::{canonical_digest, Fake, FakeHandle};
+use kca_fake::{canonical_args, canonical_digest, Fake, FakeHandle};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+const VERIFIER: &str = "0123456789012345678901234567890123456789012345";
+const REDIRECT: &str = "http://app.test/auth/callback";
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -16,15 +19,34 @@ fn client() -> reqwest::Client {
         .unwrap()
 }
 
+/// Status and JSON body; an empty body is `Null`, anything else must parse.
+async fn read(r: reqwest::Response) -> (u16, Value) {
+    let status = r.status().as_u16();
+    let text = r.text().await.unwrap();
+    let body = if text.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&text).expect("JSON body")
+    };
+    (status, body)
+}
+
+async fn ctl_raw(f: &FakeHandle, path: &str, body: Value) -> (u16, Value) {
+    read(
+        client()
+            .post(format!("{}/control/{path}", f.control))
+            .json(&body)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
 async fn ctl(f: &FakeHandle, path: &str, body: Value) -> Value {
-    let r = client()
-        .post(format!("{}/control/{path}", f.control))
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert!(r.status().is_success(), "control {path}: {}", r.status());
-    r.json().await.unwrap()
+    let (st, v) = ctl_raw(f, path, body).await;
+    assert!((200..300).contains(&st), "control {path}: {st} {v}");
+    v
 }
 
 async fn ctl_get(f: &FakeHandle, path: &str) -> usize {
@@ -33,7 +55,23 @@ async fn ctl_get(f: &FakeHandle, path: &str) -> usize {
         .send()
         .await
         .unwrap();
-    r.json::<Value>().await.unwrap()["count"].as_u64().unwrap() as usize
+    read(r).await.1["count"].as_u64().unwrap() as usize
+}
+
+/// Polls `check` until it holds, failing after 5 s.
+async fn eventually<F, Fut>(what: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !check().await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Starts a fake with user `alice` (password `pw`, oidc sub `sub-alice`) and returns her bearer token.
@@ -56,21 +94,21 @@ async fn login(f: &FakeHandle, user: &str, pw: &str) -> String {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
-    r.json::<Value>().await.unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    let (st, body) = read(r).await;
+    assert_eq!(st, 200);
+    body["token"].as_str().unwrap().to_string()
 }
 
 async fn get(f: &FakeHandle, tok: &str, path: &str) -> (u16, Value) {
-    let r = client()
-        .get(format!("{}{path}", f.admin_url))
-        .bearer_auth(tok)
-        .send()
-        .await
-        .unwrap();
-    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    read(
+        client()
+            .get(format!("{}{path}", f.admin_url))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await
 }
 
 async fn decide(f: &FakeHandle, tok: &str, id: &str, body: Value) -> (u16, Value) {
@@ -81,7 +119,7 @@ async fn decide(f: &FakeHandle, tok: &str, id: &str, body: Value) -> (u16, Value
         .send()
         .await
         .unwrap();
-    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    read(r).await
 }
 
 async fn create(f: &FakeHandle, owner: &str, args: Value, ttl: u64) -> (String, String) {
@@ -98,17 +136,30 @@ async fn create(f: &FakeHandle, owner: &str, args: Value, ttl: u64) -> (String, 
     )
 }
 
+async fn post_authenticate(f: &FakeHandle, content_type: Option<&str>, body: &str) -> (u16, Value) {
+    let mut r = client()
+        .post(format!("{}/authenticate", f.admin_url))
+        .body(body.to_string());
+    if let Some(ct) = content_type {
+        r = r.header("content-type", ct);
+    }
+    read(r.send().await.unwrap()).await
+}
+
+// ---- /authenticate, whoami, logout -------------------------------------------------------------------------
+
 #[tokio::test]
 async fn authenticate_local_returns_token_and_failures_are_bare_401() {
     let (f, tok) = setup().await;
     assert!(tok.len() >= 32);
     for body in [
-        json!({"type": "local", "username": "alice", "password": "nope"}),
-        json!({"type": "local", "username": "ghost", "password": "pw"}),
+        r#"{"type":"local","username":"alice","password":"nope"}"#,
+        r#"{"type":"local","username":"ghost","password":"pw"}"#,
     ] {
         let r = client()
             .post(format!("{}/authenticate", f.admin_url))
-            .json(&body)
+            .header("content-type", "application/json")
+            .body(body)
             .send()
             .await
             .unwrap();
@@ -122,6 +173,38 @@ async fn authenticate_local_returns_token_and_failures_are_bare_401() {
 }
 
 #[tokio::test]
+async fn authenticate_malformed_bodies_are_400_with_upstream_codes() {
+    let (f, _) = setup().await;
+    let ok = r#"{"type":"local","username":"alice","password":"pw"}"#;
+    let (st, b) = post_authenticate(&f, None, ok).await;
+    assert_eq!(
+        (st, b["code"].as_str()),
+        (400, Some("invalid_content_type"))
+    );
+    let (st, b) = post_authenticate(&f, Some("text/plain"), ok).await;
+    assert_eq!(
+        (st, b["code"].as_str()),
+        (400, Some("invalid_content_type"))
+    );
+    let (st, b) = post_authenticate(&f, Some("application/json"), "{nope").await;
+    assert_eq!((st, b["code"].as_str()), (400, Some("invalid_json")));
+    let (st, b) = post_authenticate(&f, Some("application/json"), r#"{"type":"saml"}"#).await;
+    assert_eq!((st, b["code"].as_str()), (400, Some("invalid_body")));
+    let (st, b) = post_authenticate(
+        &f,
+        Some("application/json"),
+        r#"{"type":"local","username":"alice"}"#,
+    )
+    .await;
+    assert_eq!(
+        (st, b["code"].as_str(), b["field"].as_str()),
+        (400, Some("invalid_body"), Some("password"))
+    );
+    let (st, b) = post_authenticate(&f, Some("application/json"), r#"{"type":"oidc"}"#).await;
+    assert_eq!((st, b["field"].as_str()), (400, Some("id_token")));
+}
+
+#[tokio::test]
 async fn whoami_and_missing_credential() {
     let (f, tok) = setup().await;
     let (st, body) = get(&f, &tok, "/admin/whoami").await;
@@ -129,13 +212,19 @@ async fn whoami_and_missing_credential() {
     assert_eq!(body["username"], "alice");
     assert!(body["user_id"].as_str().unwrap().len() == 36);
     for path in ["/admin/whoami", "/v1/approvals", "/v1/approvals/events"] {
-        let r = client()
-            .get(format!("{}{path}", f.admin_url))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 401, "{path}");
-        assert_eq!(r.json::<Value>().await.unwrap()["code"], "unauthorized");
+        let (st, b) = read(
+            client()
+                .get(format!("{}{path}", f.admin_url))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (st, b["code"].as_str()),
+            (401, Some("unauthorized")),
+            "{path}"
+        );
     }
     assert_eq!(get(&f, "bogus", "/admin/whoami").await.0, 401);
 }
@@ -171,65 +260,174 @@ async fn token_ttl_and_expire_token() {
         json!({"username": "alice", "password": "pw"}),
     )
     .await;
-    ctl(&f, "set_token_ttl", json!({"ttl_ms": 200})).await;
-    let short = login(&f, "alice", "pw").await;
-    assert_eq!(get(&f, &short, "/admin/whoami").await.0, 200);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    ctl(&f, "set_token_ttl", json!({"ttl_ms": 0})).await;
+    let dead = login(&f, "alice", "pw").await;
     assert_eq!(
-        get(&f, &short, "/admin/whoami").await.0,
+        get(&f, &dead, "/admin/whoami").await.0,
         401,
-        "token past its TTL"
+        "a zero TTL token is already expired"
     );
-    ctl(&f, "set_token_ttl", json!({"ttl_ms": 60000})).await;
+    ctl(&f, "set_token_ttl", json!({"ttl_ms": 600_000})).await;
     let t = login(&f, "alice", "pw").await;
+    assert_eq!(get(&f, &t, "/admin/whoami").await.0, 200);
     ctl(&f, "expire_token", json!({"token": t})).await;
     assert_eq!(get(&f, &t, "/admin/whoami").await.0, 401);
 }
 
-/// Runs the authorize + token legs; returns `(id_token, nonce)`.
-async fn oidc_login(
-    f: &FakeHandle,
-    hint: Option<&str>,
-    verifier_for_token: &str,
-) -> (reqwest::Response, String) {
-    let verifier = "v".repeat(50);
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let mut q = vec![
-        ("response_type", "code".to_string()),
-        ("client_id", f.idp_client_id.clone()),
-        ("redirect_uri", "http://app.test/auth/callback".into()),
-        ("state", "st-1".into()),
-        ("nonce", "nonce-1".into()),
-        ("code_challenge", challenge),
-        ("code_challenge_method", "S256".into()),
-    ];
-    if let Some(h) = hint {
-        q.push(("login_hint", h.into()));
+#[tokio::test]
+async fn oidc_disabled_answers_501_before_anything_else() {
+    let (f, _) = setup().await;
+    ctl(&f, "set_oidc_disabled", json!({"disabled": true})).await;
+    let (st, b) = post_authenticate(
+        &f,
+        Some("application/json"),
+        r#"{"type":"oidc","id_token":"x"}"#,
+    )
+    .await;
+    assert_eq!(st, 501);
+    assert_eq!(
+        b,
+        json!({"code": "admin_oidc_disabled",
+               "message": "admin OIDC login is not enabled on this coordinator (KUBECLAW_ADMIN_OIDC_AUDIENCE is not set)"})
+    );
+    // Local login is unaffected, and re-enabling restores the bare 401 for a bad token.
+    login(&f, "alice", "pw").await;
+    ctl(&f, "set_oidc_disabled", json!({"disabled": false})).await;
+    let (st, _) = post_authenticate(
+        &f,
+        Some("application/json"),
+        r#"{"type":"oidc","id_token":"x"}"#,
+    )
+    .await;
+    assert_eq!(st, 401);
+}
+
+#[tokio::test]
+async fn login_throttle_counts_consecutive_failures_and_a_success_clears() {
+    let (f, _) = setup().await;
+    ctl(
+        &f,
+        "set_login_throttle",
+        json!({"after_failures": 2, "retry_after_secs": 120}),
+    )
+    .await;
+    let bad = r#"{"type":"local","username":"alice","password":"nope"}"#;
+    let good = r#"{"type":"local","username":"alice","password":"pw"}"#;
+    for _ in 0..2 {
+        assert_eq!(
+            post_authenticate(&f, Some("application/json"), bad).await.0,
+            401
+        );
     }
+    // Throttled even for the right password, with upstream's code and a Retry-After in whole seconds.
     let r = client()
-        .get(format!("{}/authorize", f.idp_url))
-        .query(&q)
+        .post(format!("{}/authenticate", f.admin_url))
+        .header("content-type", "application/json")
+        .body(good)
         .send()
         .await
         .unwrap();
+    let retry: u64 = r.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=120).contains(&retry));
+    let (st, b) = read(r).await;
+    assert_eq!(st, 429);
+    assert_eq!(
+        b,
+        json!({"code": "login_throttled", "message": "too many failed login attempts; retry later"})
+    );
+    // Another username is not throttled, and a success below the threshold resets the count.
+    ctl(&f, "add_user", json!({"username": "bob", "password": "pw"})).await;
+    login(&f, "bob", "pw").await;
+    ctl(
+        &f,
+        "set_login_throttle",
+        json!({"after_failures": 2, "retry_after_secs": 120}),
+    )
+    .await;
+    assert_eq!(
+        post_authenticate(&f, Some("application/json"), bad).await.0,
+        401
+    );
+    login(&f, "alice", "pw").await;
+    assert_eq!(
+        post_authenticate(&f, Some("application/json"), bad).await.0,
+        401
+    );
+    login(&f, "alice", "pw").await;
+}
+
+// ---- IdP ---------------------------------------------------------------------------------------------------
+
+fn challenge_of(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+fn full_params() -> Vec<(&'static str, String)> {
+    vec![
+        ("response_type", "code".into()),
+        ("client_id", "kca-fake-client".into()),
+        ("redirect_uri", REDIRECT.into()),
+        ("state", "st-1".into()),
+        ("nonce", "nonce-1".into()),
+        ("code_challenge", challenge_of(VERIFIER)),
+        ("code_challenge_method", "S256".into()),
+    ]
+}
+
+async fn authorize(f: &FakeHandle, params: &[(&str, String)]) -> reqwest::Response {
+    client()
+        .get(format!("{}/authorize", f.idp_url))
+        .query(params)
+        .send()
+        .await
+        .unwrap()
+}
+
+/// The `code` an accepted /authorize redirect carries (its `state` must be echoed).
+fn code_of(r: &reqwest::Response) -> String {
     assert_eq!(r.status(), 302);
     let loc = url::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
     let p: std::collections::HashMap<_, _> = loc.query_pairs().into_owned().collect();
     assert_eq!(p["state"], "st-1");
-    let code = p.get("code").cloned().unwrap_or_default();
-    let tr = client()
-        .post(format!("{}/token", f.idp_url))
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("code", code.as_str()),
-            ("redirect_uri", "http://app.test/auth/callback"),
-            ("client_id", f.idp_client_id.as_str()),
-            ("code_verifier", verifier_for_token),
-        ])
-        .send()
-        .await
-        .unwrap();
-    (tr, verifier)
+    p["code"].clone()
+}
+
+fn token_form(code: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("grant_type", "authorization_code".into()),
+        ("code", code.into()),
+        ("redirect_uri", REDIRECT.into()),
+        ("client_id", "kca-fake-client".into()),
+        ("code_verifier", VERIFIER.into()),
+    ]
+}
+
+async fn token(f: &FakeHandle, form: &[(&str, String)]) -> (u16, Value) {
+    read(
+        client()
+            .post(format!("{}/token", f.idp_url))
+            .form(form)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await
+}
+
+/// Runs a valid authorize + token exchange (optionally with a `login_hint`) and returns the id_token.
+async fn id_token_for(f: &FakeHandle, hint: Option<&str>) -> String {
+    let mut p = full_params();
+    if let Some(h) = hint {
+        p.push(("login_hint", h.into()));
+    }
+    let code = code_of(&authorize(f, &p).await);
+    let (st, b) = token(f, &token_form(&code)).await;
+    assert_eq!(st, 200, "{b}");
+    b["id_token"].as_str().unwrap().to_string()
 }
 
 fn claims(jwt: &str) -> Value {
@@ -247,41 +445,197 @@ async fn authenticate_oidc(f: &FakeHandle, id_token: &str) -> reqwest::Response 
 }
 
 #[tokio::test]
-async fn oidc_flow_maps_sub_to_user_and_rejects_other_tokens() {
+async fn oidc_flow_maps_sub_to_user() {
     let (f, _) = setup().await;
-    let (tr, _) = oidc_login(&f, Some("sub-alice"), &"v".repeat(50)).await;
-    assert_eq!(tr.status(), 200);
-    let id_token = tr.json::<Value>().await.unwrap()["id_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let id_token = id_token_for(&f, Some("sub-alice")).await;
     let c = claims(&id_token);
     assert_eq!(c["iss"], f.idp_url.as_str());
     assert_eq!(c["aud"], f.idp_client_id.as_str());
     assert_eq!(c["sub"], "sub-alice");
     assert_eq!(c["nonce"], "nonce-1");
     assert!(c["exp"].as_i64().unwrap() > chrono_now());
+    let (st, b) = read(authenticate_oidc(&f, &id_token).await).await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        get(&f, b["token"].as_str().unwrap(), "/admin/whoami")
+            .await
+            .1["username"],
+        "alice"
+    );
+}
 
-    let r = authenticate_oidc(&f, &id_token).await;
-    assert_eq!(r.status(), 200);
-    let tok = r.json::<Value>().await.unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(get(&f, &tok, "/admin/whoami").await.1["username"], "alice");
-
-    // An unknown sub, a tampered signature and garbage are each a bare 401.
-    let (tr, _) = oidc_login(&f, Some("stranger"), &"v".repeat(50)).await;
-    let stranger = tr.json::<Value>().await.unwrap()["id_token"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let tampered = format!("{}x", id_token);
-    for bad in [stranger, tampered, "garbage".to_string()] {
+#[tokio::test]
+async fn oidc_rejects_unknown_sub_tampered_garbage_and_expired_tokens_with_bare_401() {
+    let (f, _) = setup().await;
+    let good = id_token_for(&f, Some("sub-alice")).await;
+    let stranger = id_token_for(&f, Some("stranger")).await;
+    ctl(&f, "idp", json!({"exp_in_secs": -10})).await;
+    let expired = id_token_for(&f, Some("sub-alice")).await;
+    for bad in [stranger, format!("{good}x"), "garbage".to_string(), expired] {
         let r = authenticate_oidc(&f, &bad).await;
         assert_eq!(r.status(), 401);
         assert_eq!(r.bytes().await.unwrap().len(), 0);
     }
+}
+
+#[tokio::test]
+async fn oidc_user_without_explicit_username_is_named_after_issuer_and_sub() {
+    let f = Fake::start().await;
+    let v = ctl(&f, "add_user", json!({"sub": "abc"})).await;
+    let want = format!("oidc:{}:abc", f.idp_url);
+    assert_eq!(v["username"], want.as_str());
+    let (_, b) = read(authenticate_oidc(&f, &id_token_for(&f, Some("abc")).await).await).await;
+    assert_eq!(
+        get(&f, b["token"].as_str().unwrap(), "/admin/whoami")
+            .await
+            .1["username"],
+        want.as_str()
+    );
+}
+
+#[tokio::test]
+async fn idp_signs_in_the_default_user_without_a_login_hint() {
+    let (f, _) = setup().await;
+    ctl(&f, "idp", json!({"default_sub": "sub-alice"})).await;
+    assert_eq!(claims(&id_token_for(&f, None).await)["sub"], "sub-alice");
+}
+
+#[tokio::test]
+async fn authorize_refuses_each_missing_or_wrong_parameter() {
+    let (f, _) = setup().await;
+    for drop in [
+        "response_type",
+        "client_id",
+        "redirect_uri",
+        "state",
+        "code_challenge",
+        "code_challenge_method",
+    ] {
+        let p: Vec<_> = full_params()
+            .into_iter()
+            .filter(|(k, _)| *k != drop)
+            .collect();
+        let (st, _) = read(authorize(&f, &p).await).await;
+        assert_eq!(st, 400, "without {drop}");
+    }
+    for (k, v) in [
+        ("code_challenge_method", "plain"),
+        ("client_id", "other"),
+        ("response_type", "token"),
+    ] {
+        let p: Vec<_> = full_params()
+            .into_iter()
+            .map(|(a, b)| if a == k { (a, v.to_string()) } else { (a, b) })
+            .collect();
+        assert_eq!(read(authorize(&f, &p).await).await.0, 400, "{k}={v}");
+    }
+}
+
+#[tokio::test]
+async fn token_refuses_each_missing_or_wrong_parameter_and_reused_codes() {
+    let (f, _) = setup().await;
+    for drop in [
+        "grant_type",
+        "code",
+        "redirect_uri",
+        "client_id",
+        "code_verifier",
+    ] {
+        let code = code_of(&authorize(&f, &full_params()).await);
+        let form: Vec<_> = token_form(&code)
+            .into_iter()
+            .filter(|(k, _)| *k != drop)
+            .collect();
+        assert_eq!(token(&f, &form).await.0, 400, "without {drop}");
+    }
+    for (k, v) in [
+        ("code_verifier", "x".repeat(50)),
+        ("redirect_uri", "http://evil.test/cb".into()),
+    ] {
+        let code = code_of(&authorize(&f, &full_params()).await);
+        let form: Vec<_> = token_form(&code)
+            .into_iter()
+            .map(|(a, b)| if a == k { (a, v.clone()) } else { (a, b) })
+            .collect();
+        let (st, b) = token(&f, &form).await;
+        assert_eq!(
+            (st, b["error"].as_str()),
+            (400, Some("invalid_grant")),
+            "wrong {k}"
+        );
+        // The failed attempt burned the code.
+        assert_eq!(token(&f, &token_form(&code)).await.0, 400);
+    }
+    let code = code_of(&authorize(&f, &full_params()).await);
+    assert_eq!(token(&f, &token_form(&code)).await.0, 200);
+    assert_eq!(
+        token(&f, &token_form(&code)).await.0,
+        400,
+        "a code is single use"
+    );
+    assert_eq!(token(&f, &token_form("nonsense")).await.0, 400);
+}
+
+#[tokio::test]
+async fn idp_wrong_nonce_affects_exactly_the_next_token() {
+    let (f, _) = setup().await;
+    ctl(&f, "idp", json!({"wrong_nonce": true})).await;
+    assert_ne!(claims(&id_token_for(&f, None).await)["nonce"], "nonce-1");
+    assert_eq!(claims(&id_token_for(&f, None).await)["nonce"], "nonce-1");
+}
+
+#[tokio::test]
+async fn idp_next_error_token_fails_once() {
+    let (f, _) = setup().await;
+    ctl(&f, "idp", json!({"next_error": "token"})).await;
+    let code = code_of(&authorize(&f, &full_params()).await);
+    assert_eq!(token(&f, &token_form(&code)).await.0, 400);
+    id_token_for(&f, None).await;
+}
+
+#[tokio::test]
+async fn idp_next_error_authorize_redirects_back_with_error_and_state_once() {
+    let (f, _) = setup().await;
+    ctl(&f, "idp", json!({"next_error": "authorize"})).await;
+    let r = authorize(&f, &full_params()).await;
+    let loc = r.headers()["location"].to_str().unwrap().to_string();
+    assert!(
+        loc.contains("error=access_denied") && loc.contains("state=st-1") && !loc.contains("code="),
+        "{loc}"
+    );
+    code_of(&authorize(&f, &full_params()).await);
+}
+
+#[tokio::test]
+async fn control_rejects_invalid_values() {
+    let (f, _) = setup().await;
+    let (id, _) = create(&f, "alice", json!({}), 60).await;
+    assert_eq!(
+        ctl_raw(&f, "idp", json!({"next_error": "boom"})).await.0,
+        400
+    );
+    for (state, resolution) in [("bogus", "api"), ("pending", "api"), ("denied", "bogus")] {
+        let (st, _) = ctl_raw(
+            &f,
+            "resolve",
+            json!({"id": id, "state": state, "resolution": resolution}),
+        )
+        .await;
+        assert_eq!(st, 400, "{state}/{resolution}");
+    }
+    for status in [200, 302, 99, 600] {
+        assert_eq!(
+            ctl_raw(&f, "fail_next", json!({"path": "/x", "status": status}))
+                .await
+                .0,
+            400,
+            "{status}"
+        );
+    }
+    assert_eq!(
+        ctl_raw(&f, "add_user", json!({"password": "x"})).await.0,
+        400
+    );
 }
 
 fn chrono_now() -> i64 {
@@ -291,73 +645,56 @@ fn chrono_now() -> i64 {
         .as_secs() as i64
 }
 
-#[tokio::test]
-async fn idp_default_user_pkce_and_control_knobs() {
-    let (f, _) = setup().await;
-    // No login_hint: the default sub signs in.
-    ctl(&f, "idp", json!({"default_sub": "sub-alice"})).await;
-    let (tr, _) = oidc_login(&f, None, &"v".repeat(50)).await;
+// ---- canonical digest --------------------------------------------------------------------------------------
+
+#[test]
+fn canonical_args_matches_upstream_vectors() {
+    // Vectors from kubeclaw-core turn/approval.rs tests.
+    let v = json!({"b": 1, "a": {"z": [3, {"y": 1, "x": 2}], "c": "é€😀"}});
     assert_eq!(
-        claims(
-            tr.json::<Value>().await.unwrap()["id_token"]
-                .as_str()
-                .unwrap()
-        )["sub"],
-        "sub-alice"
+        canonical_args(&v),
+        r#"{"a":{"c":"é€😀","z":[3,{"x":2,"y":1}]},"b":1}"#
     );
-    // A wrong PKCE verifier is refused.
-    let (tr, _) = oidc_login(&f, None, "wrong-verifier").await;
-    assert_eq!(tr.status(), 400);
-    // wrong_nonce affects exactly the next token.
-    ctl(&f, "idp", json!({"wrong_nonce": true})).await;
-    let (tr, _) = oidc_login(&f, None, &"v".repeat(50)).await;
-    assert_ne!(
-        claims(
-            tr.json::<Value>().await.unwrap()["id_token"]
-                .as_str()
-                .unwrap()
-        )["nonce"],
-        "nonce-1"
-    );
-    let (tr, _) = oidc_login(&f, None, &"v".repeat(50)).await;
+
+    let v = json!({"k": "a\u{202e}b\u{200b}c\u{feff}", "\u{2066}key": "é€😀"});
+    let text = canonical_args(&v);
     assert_eq!(
-        claims(
-            tr.json::<Value>().await.unwrap()["id_token"]
-                .as_str()
-                .unwrap()
-        )["nonce"],
-        "nonce-1"
+        text,
+        "{\"k\":\"a\\u202eb\\u200bc\\ufeff\",\"\\u2066key\":\"é€😀\"}"
     );
-    // next_error: token endpoint fails once.
-    ctl(&f, "idp", json!({"next_error": "token"})).await;
-    let (tr, _) = oidc_login(&f, None, &"v".repeat(50)).await;
-    assert_eq!(tr.status(), 400);
-    let (tr, _) = oidc_login(&f, None, &"v".repeat(50)).await;
-    assert_eq!(tr.status(), 200);
-    // next_error: authorize redirects back with an error and the state.
-    ctl(&f, "idp", json!({"next_error": "authorize"})).await;
-    let r = client()
-        .get(format!("{}/authorize", f.idp_url))
-        .query(&[("redirect_uri", "http://app.test/cb"), ("state", "s9")])
-        .send()
-        .await
-        .unwrap();
-    let loc = r.headers()["location"].to_str().unwrap().to_string();
-    assert!(
-        loc.contains("error=access_denied") && loc.contains("state=s9"),
-        "{loc}"
-    );
+    for c in ['\u{202e}', '\u{2066}', '\u{200b}', '\u{feff}'] {
+        assert!(!text.contains(c));
+    }
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), v);
+
+    let all: String = ('\u{202a}'..='\u{202e}')
+        .chain('\u{2066}'..='\u{2069}')
+        .chain([
+            '\u{200e}', '\u{200f}', '\u{61c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}',
+            '\u{feff}',
+        ])
+        .collect();
+    let v2 = Value::String(all);
+    let t2 = canonical_args(&v2);
+    assert!(t2.is_ascii());
+    assert_eq!(serde_json::from_str::<Value>(&t2).unwrap(), v2);
 }
 
-#[tokio::test]
-async fn canonical_digest_sorts_keys_recursively_and_is_compact() {
-    let v = json!({"b": 1, "a": {"d": 2, "c": [3, {"z": 1, "y": null}]}});
-    let want: String = Sha256::digest(br#"{"a":{"c":[3,{"y":null,"z":1}],"d":2},"b":1}"#)
+#[test]
+fn canonical_digest_is_sha256_hex_of_the_canonical_text() {
+    let v = json!({"k": "a\u{202e}b", "n": [1, 2]});
+    let want: String = Sha256::digest(canonical_args(&v).as_bytes())
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
     assert_eq!(canonical_digest(&v), want);
+    assert_eq!(
+        canonical_digest(&json!({"b": 1, "a": 2})),
+        canonical_digest(&json!({"a": 2, "b": 1}))
+    );
 }
+
+// ---- approvals: list, get, decision ------------------------------------------------------------------------
 
 #[tokio::test]
 async fn list_is_owner_filtered_paged_and_never_has_arguments() {
@@ -365,10 +702,9 @@ async fn list_is_owner_filtered_paged_and_never_has_arguments() {
     ctl(&f, "add_user", json!({"username": "bob", "password": "pw"})).await;
     let mut ids = vec![];
     for i in 0..5 {
-        ids.push(create(&f, "alice", json!({"n": i}), 60).await.0);
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        ids.push(create(&f, "alice", json!({"n": i}), 600).await.0);
     }
-    create(&f, "bob", json!({"n": 99}), 60).await;
+    create(&f, "bob", json!({"n": 99}), 600).await;
     ctl(
         &f,
         "resolve",
@@ -414,23 +750,51 @@ async fn list_is_owner_filtered_paged_and_never_has_arguments() {
     let (_, denied) = get(&f, &tok, "/v1/approvals?state=denied").await;
     assert_eq!(denied["items"][0]["id"], ids[0].as_str());
     assert_eq!(denied["items"][0]["resolution"], "channel");
+}
 
+#[tokio::test]
+async fn list_query_errors_use_upstream_codes() {
+    let (f, tok) = setup().await;
     for (q, code) in [
         ("state=bogus", "invalid_state"),
         ("limit=0", "invalid_limit"),
+        ("limit=501", "invalid_limit"),
         ("cursor=%21", "invalid_cursor"),
+        ("limit=abc", "invalid_query"),
+        ("limit=-1", "invalid_query"),
     ] {
         let (st, b) = get(&f, &tok, &format!("/v1/approvals?{q}")).await;
-        assert_eq!((st, b["code"].as_str()), (400, Some(code)));
+        assert_eq!((st, b["code"].as_str()), (400, Some(code)), "{q}");
     }
+}
+
+#[tokio::test]
+async fn timestamps_are_chrono_serde_rfc3339_with_fractional_seconds() {
+    let (f, tok) = setup().await;
+    let (id, _) = create(&f, "alice", json!({}), 600).await;
+    let (_, v) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
+    for k in ["created_at", "expires_at"] {
+        let s = v[k].as_str().unwrap();
+        assert!(s.ends_with('Z') && s.contains('.'), "{k}: {s}");
+        chrono_parse(s);
+    }
+}
+
+fn chrono_parse(s: &str) {
+    // `YYYY-MM-DDTHH:MM:SS.ffffffZ`
+    let b = s.as_bytes();
+    assert!(
+        b[4] == b'-' && b[10] == b'T' && b[13] == b':' && b[19] == b'.',
+        "{s}"
+    );
 }
 
 #[tokio::test]
 async fn get_has_arguments_only_while_pending_and_foreign_equals_missing() {
     let (f, tok) = setup().await;
     ctl(&f, "add_user", json!({"username": "bob", "password": "pw"})).await;
-    let (id, digest) = create(&f, "alice", json!({"path": "/x"}), 60).await;
-    let (bob_id, _) = create(&f, "bob", json!({}), 60).await;
+    let (id, digest) = create(&f, "alice", json!({"path": "/x"}), 600).await;
+    let (bob_id, _) = create(&f, "bob", json!({}), 600).await;
 
     let (st, v) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
     assert_eq!(st, 200);
@@ -481,8 +845,8 @@ async fn get_has_arguments_only_while_pending_and_foreign_equals_missing() {
 async fn decision_answers_200_409_404_and_400() {
     let (f, tok) = setup().await;
     ctl(&f, "add_user", json!({"username": "bob", "password": "pw"})).await;
-    let (id, digest) = create(&f, "alice", json!({"a": 1}), 60).await;
-    let (bob_id, bob_digest) = create(&f, "bob", json!({}), 60).await;
+    let (id, digest) = create(&f, "alice", json!({"a": 1}), 600).await;
+    let (bob_id, bob_digest) = create(&f, "bob", json!({}), 600).await;
 
     let (st, b) = decide(
         &f,
@@ -557,9 +921,38 @@ async fn decision_answers_200_409_404_and_400() {
 }
 
 #[tokio::test]
+async fn decision_body_errors_precede_id_parsing_and_need_json_content_type() {
+    let (f, tok) = setup().await;
+    let url = format!("{}/v1/approvals/not-a-uuid/decision", f.admin_url);
+    let good = r#"{"decision":"approve","arguments_sha256":"x"}"#;
+    for (ct, body, code) in [
+        (None, good, "invalid_content_type"),
+        (Some("text/plain"), good, "invalid_content_type"),
+        (Some("application/json"), "{nope", "invalid_json"),
+    ] {
+        let mut r = client().post(&url).bearer_auth(&tok).body(body.to_string());
+        if let Some(ct) = ct {
+            r = r.header("content-type", ct);
+        }
+        let (st, b) = read(r.send().await.unwrap()).await;
+        assert_eq!((st, b["code"].as_str()), (400, Some(code)), "{ct:?} {body}");
+    }
+    // With a valid body, the bad id is the usual 404.
+    let r = client()
+        .post(&url)
+        .bearer_auth(&tok)
+        .header("content-type", "application/json")
+        .body(good)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read(r).await.0, 404);
+}
+
+#[tokio::test]
 async fn decision_delay_answers_202_then_resolves() {
     let (f, tok) = setup().await;
-    let (id, digest) = create(&f, "alice", json!({}), 60).await;
+    let (id, digest) = create(&f, "alice", json!({}), 600).await;
     ctl(&f, "set_decision_delay", json!({"ms": 300})).await;
     let (st, b) = decide(
         &f,
@@ -578,19 +971,19 @@ async fn decision_delay_answers_202_then_resolves() {
     )
     .await;
     assert_eq!((st, b["state"].as_str()), (409, Some("pending")));
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let (_, v) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
-    assert_eq!(
-        (v["state"].as_str(), v["resolution"].as_str()),
-        (Some("denied"), Some("api"))
-    );
+    let path = format!("/v1/approvals/{id}");
+    eventually("the delayed decision", || async {
+        get(&f, &tok, &path).await.1["state"] == "denied"
+    })
+    .await;
+    let (_, v) = get(&f, &tok, &path).await;
+    assert_eq!(v["resolution"], "api");
 }
 
 #[tokio::test]
 async fn approvals_expire_at_their_ttl() {
     let (f, tok) = setup().await;
-    let (id, digest) = create(&f, "alice", json!({}), 1).await;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (id, digest) = create(&f, "alice", json!({}), 0).await;
     let (_, v) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
     assert_eq!(
         (v["state"].as_str(), v["resolution"].as_str()),
@@ -606,8 +999,10 @@ async fn approvals_expire_at_their_ttl() {
     assert_eq!((st, b["state"].as_str()), (409, Some("expired")));
 }
 
+// ---- fail_next ---------------------------------------------------------------------------------------------
+
 #[tokio::test]
-async fn fail_next_answers_the_status_once() {
+async fn fail_next_answers_queued_failures_in_order_then_recovers() {
     let (f, tok) = setup().await;
     ctl(
         &f,
@@ -615,9 +1010,61 @@ async fn fail_next_answers_the_status_once() {
         json!({"path": "/v1/approvals", "status": 503}),
     )
     .await;
-    assert_eq!(get(&f, &tok, "/v1/approvals").await.0, 503);
+    ctl(
+        &f,
+        "fail_next",
+        json!({"path": "/v1/approvals", "status": 500, "code": "boom", "message": "m"}),
+    )
+    .await;
+    let (st, b) = get(&f, &tok, "/v1/approvals").await;
+    assert_eq!((st, b["code"].as_str()), (503, Some("injected_failure")));
+    let (st, b) = get(&f, &tok, "/v1/approvals").await;
+    assert_eq!((st, b), (500, json!({"code": "boom", "message": "m"})));
     assert_eq!(get(&f, &tok, "/v1/approvals").await.0, 200);
 }
+
+#[tokio::test]
+async fn fail_next_supports_bare_body_and_retry_after() {
+    let (f, tok) = setup().await;
+    ctl(
+        &f,
+        "fail_next",
+        json!({"path": "/admin/whoami", "status": 502, "bare": true}),
+    )
+    .await;
+    let r = client()
+        .get(format!("{}/admin/whoami", f.admin_url))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 502);
+    assert_eq!(r.bytes().await.unwrap().len(), 0);
+
+    ctl(
+        &f,
+        "fail_next",
+        json!({"path": "/v1/approvals", "status": 429, "retry_after": 7,
+                                  "body": {"code": "too_many_requests", "message": "slow down"}}),
+    )
+    .await;
+    let r = client()
+        .get(format!("{}/v1/approvals", f.admin_url))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["retry-after"], "7");
+    assert_eq!(
+        read(r).await,
+        (
+            429,
+            json!({"code": "too_many_requests", "message": "slow down"})
+        )
+    );
+}
+
+// ---- SSE ---------------------------------------------------------------------------------------------------
 
 /// Reads SSE frames off a response.
 struct Sse {
@@ -670,36 +1117,34 @@ impl Sse {
 }
 
 async fn wait_stream_count(f: &FakeHandle, want: usize) {
-    for _ in 0..50 {
-        if ctl_get(f, "stream_count").await == want {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!(
-        "stream_count never reached {want}, is {}",
-        ctl_get(f, "stream_count").await
-    );
+    eventually(&format!("stream_count {want}"), || async {
+        ctl_get(f, "stream_count").await == want
+    })
+    .await;
+}
+
+fn json_of(data: &str) -> Value {
+    serde_json::from_str(data).unwrap()
 }
 
 #[tokio::test]
 async fn sse_snapshot_then_created_and_resolved_for_the_owner_only() {
     let (f, tok) = setup().await;
     ctl(&f, "add_user", json!({"username": "bob", "password": "pw"})).await;
-    let (first, _) = create(&f, "alice", json!({"secret": 1}), 60).await;
-    create(&f, "bob", json!({}), 60).await;
+    let (first, _) = create(&f, "alice", json!({"secret": 1}), 600).await;
+    create(&f, "bob", json!({}), 600).await;
     let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
     let (ev, data) = sse.next().await.unwrap();
     assert_eq!(ev, "snapshot");
-    let snap: Value = serde_json::from_str(&data).unwrap();
+    let snap = json_of(&data);
     assert_eq!(snap["items"].as_array().unwrap().len(), 1);
     assert_eq!(snap["items"][0]["id"], first.as_str());
     assert!(snap["items"][0].get("arguments").is_none());
 
-    create(&f, "bob", json!({}), 60).await; // never delivered to alice
-    let (second, _) = create(&f, "alice", json!({"secret": 2}), 60).await;
+    create(&f, "bob", json!({}), 600).await; // never delivered to alice
+    let (second, _) = create(&f, "alice", json!({"secret": 2}), 600).await;
     let (ev, data) = sse.next().await.unwrap();
-    let v: Value = serde_json::from_str(&data).unwrap();
+    let v = json_of(&data);
     assert_eq!(
         (ev.as_str(), v["id"].as_str()),
         ("approval.created", Some(second.as_str()))
@@ -713,10 +1158,49 @@ async fn sse_snapshot_then_created_and_resolved_for_the_owner_only() {
     )
     .await;
     let (ev, data) = sse.next().await.unwrap();
-    let v: Value = serde_json::from_str(&data).unwrap();
+    let v = json_of(&data);
     assert_eq!(
         (ev.as_str(), v["state"].as_str(), v["resolution"].as_str()),
         ("approval.resolved", Some("denied"), Some("channel"))
+    );
+}
+
+#[tokio::test]
+async fn sse_snapshot_excludes_resolved_and_expired_approvals() {
+    let (f, tok) = setup().await;
+    let (a, _) = create(&f, "alice", json!({}), 600).await;
+    let (b, _) = create(&f, "alice", json!({}), 600).await;
+    create(&f, "alice", json!({}), 0).await;
+    ctl(
+        &f,
+        "resolve",
+        json!({"id": a, "state": "approved", "resolution": "channel"}),
+    )
+    .await;
+    let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
+    let (ev, data) = sse.next().await.unwrap();
+    assert_eq!(ev, "snapshot");
+    let items = json_of(&data)["items"].clone();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["id"], b.as_str());
+}
+
+#[tokio::test]
+async fn sse_delivers_resolved_when_the_sweeper_expires_an_approval() {
+    let (f, tok) = setup().await;
+    let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
+    assert_eq!(sse.next().await.unwrap().0, "snapshot");
+    let (id, _) = create(&f, "alice", json!({}), 0).await;
+    let (ev, data) = sse.next().await.unwrap();
+    assert_eq!(
+        (ev.as_str(), json_of(&data)["id"].as_str()),
+        ("approval.created", Some(id.as_str()))
+    );
+    let (ev, data) = sse.next().await.unwrap();
+    let v = json_of(&data);
+    assert_eq!(
+        (ev.as_str(), v["state"].as_str(), v["resolution"].as_str()),
+        ("approval.resolved", Some("expired"), Some("timeout"))
     );
 }
 
@@ -732,13 +1216,27 @@ async fn sse_keepalive_comment_and_reset_then_close() {
     );
     ctl(&f, "emit_reset", json!({})).await;
     let (ev, data) = loop {
-        let f = sse.next().await.unwrap();
-        if !f.0.is_empty() {
-            break f;
+        let frame = sse.next().await.unwrap();
+        if !frame.0.is_empty() {
+            break frame;
         }
     };
     assert_eq!((ev.as_str(), data.as_str()), ("reset", "{}"));
     assert!(sse.next().await.is_none(), "the stream closes after reset");
+}
+
+/// Drains keepalives until the stream closes, failing if it stays open too long.
+async fn expect_close(sse: &mut Sse) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = sse.next().await {
+            assert!(
+                frame.0.is_empty(),
+                "only keepalives before the close: {frame:?}"
+            );
+        }
+    })
+    .await
+    .expect("stream did not close");
 }
 
 #[tokio::test]
@@ -748,16 +1246,36 @@ async fn sse_credential_is_rechecked_at_keepalive() {
     let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
     assert_eq!(sse.next().await.unwrap().0, "snapshot");
     ctl(&f, "expire_token", json!({"token": tok})).await;
-    loop {
-        match sse.next().await {
-            None => break,
-            Some(frame) => assert!(
-                frame.0.is_empty(),
-                "only keepalives before the close: {frame:?}"
-            ),
-        }
-    }
+    expect_close(&mut sse).await;
     wait_stream_count(&f, 0).await;
+}
+
+#[tokio::test]
+async fn sse_logout_closes_the_stream() {
+    let (f, tok) = setup().await;
+    ctl(&f, "set_keepalive", json!({"ms": 150})).await;
+    let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
+    assert_eq!(sse.next().await.unwrap().0, "snapshot");
+    let r = client()
+        .post(format!("{}/admin/logout", f.admin_url))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    expect_close(&mut sse).await;
+}
+
+#[tokio::test]
+async fn dropping_the_handle_ends_open_streams() {
+    let (f, tok) = setup().await;
+    let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
+    assert_eq!(sse.next().await.unwrap().0, "snapshot");
+    drop(f);
+    let end = tokio::time::timeout(Duration::from_secs(5), sse.next())
+        .await
+        .expect("no EOF after drop");
+    assert!(end.is_none(), "EOF expected, got {end:?}");
 }
 
 #[tokio::test]
@@ -775,7 +1293,7 @@ async fn sse_per_principal_cap_answers_429_and_slots_free_on_close() {
         .err()
         .expect("fifth stream refused");
     assert_eq!(r.status(), 429);
-    assert_eq!(r.json::<Value>().await.unwrap()["code"], "too_many_streams");
+    assert_eq!(read(r).await.1["code"], "too_many_streams");
     // Another principal is unaffected.
     ctl(&f, "add_user", json!({"username": "bob", "password": "pw"})).await;
     let bob = login(&f, "bob", "pw").await;
