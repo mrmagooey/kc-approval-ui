@@ -1,0 +1,41 @@
+# OPTIONAL: shipped as the component deploy/k8s/components/networkpolicy, not part of the base. Add it to an overlay with
+# `components: [../../components/networkpolicy]`. Without it, the kubeclaw install leaves this pod's egress
+# unrestricted (an admin-client pod carries none of the labels its egress policies select).
+#
+# With it, the pod may reach: the coordinator on 9002, and DNS. Nothing else.
+#   * OIDC sign-in needs egress to the IdP's token endpoint: add the rule below, or sign-in fails.
+#   * Ingress is allowed to 8080 from anywhere in the cluster; narrow `from` to your ingress controller's namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kc-approval-ui
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kc-approval-ui
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: 8080}
+      # from:
+      #   - namespaceSelector:
+      #       matchLabels: {kubernetes.io/metadata.name: ingress-nginx}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app: coordinator}
+      ports:
+        - {protocol: TCP, port: 9002}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # OIDC: the IdP token endpoint (replace the CIDR with your IdP's addresses).
+    # - to:
+    #     - ipBlock: {cidr: 203.0.113.0/24}
+    #   ports:
+    #     - {protocol: TCP, port: 443}

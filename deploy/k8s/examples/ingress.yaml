@@ -1,0 +1,34 @@
+# EXAMPLE ONLY. Not part of any kustomization; copy it into your overlay and adapt it.
+#
+#  * TLS: terminate https here (or in front). The UI sets `Secure` __Host- cookies and HSTS when KCA_PUBLIC_ORIGIN is
+#    https; do not serve an https origin over plain http.
+#  * KCA_PUBLIC_ORIGIN must be exactly the external origin users type, e.g. https://approvals.example.com, because every
+#    POST is checked against it (and the OIDC redirect_uri is that origin + /auth/oidc/callback).
+#  * Enable HTTP/2 on the ingress. Each open tab holds one long-lived event stream (/api/events); over HTTP/1.1 browsers
+#    allow only 6 connections per origin, so several tabs would starve ordinary requests. HTTP/2 multiplexes them.
+#  * Do not buffer or time out /api/events too early: the stream sends a keepalive comment every 15 s. For ingress-nginx
+#    the annotations below turn proxy buffering off and lengthen the read timeout.
+#  * Set KCA_TRUSTED_PROXY_HOPS to the number of proxies in front (usually 1) so the login limiter keys on the client IP.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kc-approval-ui
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [approvals.example.com]
+      secretName: approvals-example-com-tls
+  rules:
+    - host: approvals.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: kc-approval-ui
+                port:
+                  name: http
