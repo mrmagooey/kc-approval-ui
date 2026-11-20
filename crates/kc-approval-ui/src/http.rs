@@ -28,6 +28,10 @@ const CSP: &str = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; 
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
 const LOGIN_HTML: &str = include_str!("../ui/login.html");
+const APP_JS: &str = include_str!("../ui/app.js");
+const LOGIN_JS: &str = include_str!("../ui/login.js");
+const RENDER_JS: &str = include_str!("../ui/render.js");
+const STYLE_CSS: &str = include_str!("../ui/style.css");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -154,6 +158,12 @@ fn html(text: &'static str) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], text)
 }
 
+fn asset(content_type: &'static str, text: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, content_type)], text)
+}
+
+const JS: &str = "text/javascript; charset=utf-8";
+
 pub fn router(state: AppState) -> Router {
     build(state, auth::routes().merge(api::routes()), REQUEST_TIMEOUT)
 }
@@ -167,6 +177,13 @@ pub(crate) fn build(state: AppState, extra: Router<AppState>, limit: Duration) -
         .route("/healthz", get(|| async { "ok" }))
         .route("/", get(|| async { html(INDEX_HTML) }))
         .route("/login", get(|| async { html(LOGIN_HTML) }))
+        .route("/app.js", get(|| async { asset(JS, APP_JS) }))
+        .route("/login.js", get(|| async { asset(JS, LOGIN_JS) }))
+        .route("/render.js", get(|| async { asset(JS, RENDER_JS) }))
+        .route(
+            "/style.css",
+            get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }),
+        )
         .merge(extra)
         .layer(RequestBodyLimitLayer::new(BODY_LIMIT))
         .layer(middleware::from_fn_with_state(limit, timeout))
@@ -227,6 +244,46 @@ mod tests {
         assert_eq!(hv(&r, "cache-control"), Some("no-store"));
         assert!(hv(&r, "strict-transport-security").is_none());
         assert_eq!(hv(&r, "x-frame-options"), Some("DENY"));
+    }
+
+    #[tokio::test]
+    async fn static_assets_have_content_types_csp_and_no_inline_script() {
+        for (path, ct) in [
+            ("/app.js", JS),
+            ("/login.js", JS),
+            ("/render.js", JS),
+            ("/style.css", "text/css; charset=utf-8"),
+            ("/", "text/html; charset=utf-8"),
+            ("/login", "text/html; charset=utf-8"),
+        ] {
+            let r = get_path("http://127.0.0.1:8090", path).await;
+            assert_eq!(r.status(), 200, "{path}");
+            assert_eq!(hv(&r, "content-type"), Some(ct), "{path}");
+            assert_eq!(hv(&r, "content-security-policy"), Some(CSP), "{path}");
+            assert_eq!(hv(&r, "x-content-type-options"), Some("nosniff"), "{path}");
+        }
+    }
+
+    #[test]
+    fn pages_have_no_inline_script_style_or_handlers() {
+        for page in [INDEX_HTML, LOGIN_HTML] {
+            let l = page.to_ascii_lowercase();
+            assert!(!l.contains("<style"));
+            assert!(!l.contains(" style="));
+            assert!(!l.contains("javascript:"));
+            assert!(
+                !l.contains(" onclick=") && !l.contains(" onload=") && !l.contains(" onerror=")
+            );
+            for tag in l.split("<script").skip(1) {
+                let open = tag.split('>').next().unwrap();
+                assert!(open.contains("src=\"/"), "inline script: {open}");
+            }
+        }
+        for js in [APP_JS, LOGIN_JS, RENDER_JS] {
+            assert!(!js.contains("innerHTML") && !js.contains("outerHTML"));
+            assert!(!js.contains("insertAdjacentHTML") && !js.contains("document.write"));
+            assert!(!js.contains("eval(") && !js.contains("new Function"));
+        }
     }
 
     #[tokio::test]

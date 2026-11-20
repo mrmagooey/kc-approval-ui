@@ -1,3 +1,56 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>kubeclaw approvals</title></head>
-<body><h1>kubeclaw approvals</h1><p>Placeholder UI.</p></body></html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Approvals</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <h1>kubeclaw approvals</h1>
+  <div class="who">
+    <span id="me" data-testid="me"></span>
+    <span id="session-end" data-testid="session-end"></span>
+    <span id="conn" class="conn" data-testid="conn" data-state="connecting" role="status">connecting</span>
+    <button id="logout" type="button" data-testid="logout">Log out</button>
+  </div>
+</header>
+<div id="session-warning" class="banner warn" role="alert" data-testid="session-warning" hidden></div>
+<div id="notice" class="banner" role="status" data-testid="notice" hidden></div>
+<main id="main">
+  <div class="tabs" role="tablist" aria-label="Views">
+    <button id="tab-pending" type="button" role="tab" aria-selected="true" aria-controls="pending-view" data-testid="tab-pending">Pending <span id="pending-count" class="count" data-testid="pending-count">0</span></button>
+    <button id="tab-history" type="button" role="tab" aria-selected="false" aria-controls="history-view" data-testid="tab-history" tabindex="-1">History</button>
+  </div>
+
+  <section id="pending-view" role="tabpanel" aria-labelledby="tab-pending">
+    <p class="note">Review each tool call before approving it. Approvals you don't decide time out in kubeclaw.</p>
+    <p id="empty" class="empty" data-testid="empty" hidden>Nothing is waiting for your approval.</p>
+    <div id="cards" data-testid="cards"></div>
+  </section>
+
+  <section id="history-view" role="tabpanel" aria-labelledby="tab-history" hidden>
+    <div class="filter">
+      <label for="history-filter">State</label>
+      <select id="history-filter" data-testid="history-filter">
+        <option value="all">all</option>
+        <option value="approved">approved</option>
+        <option value="denied">denied</option>
+        <option value="expired">expired</option>
+        <option value="cancelled">cancelled</option>
+      </select>
+    </div>
+    <p id="history-empty" class="empty" data-testid="history-empty" hidden>No approvals to show.</p>
+    <p id="history-error" class="error" data-testid="history-error" hidden></p>
+    <ul id="history-list" class="history" data-testid="history-list"></ul>
+    <button id="history-more" type="button" data-testid="history-more" hidden>Load more</button>
+  </section>
+</main>
+<div id="toasts" class="toasts" role="status" aria-live="polite" data-testid="toasts"></div>
+<script src="/render.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
