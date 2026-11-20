@@ -3,6 +3,7 @@
 (() => {
   'use strict';
   const R = window.KCARender;
+  const L = window.KCARelist;
   const $ = (id) => document.getElementById(id);
 
   const WAIT_202_MS = 30000;
@@ -18,7 +19,6 @@
     es: null,
     leaving: false,
     ready: false, // a snapshot or list has arrived
-    relistGen: 0,
     loggingOut: false,
     probing: false,
     view: 'pending',
@@ -329,10 +329,12 @@
     approve.addEventListener('click', () => decide(card, 'approve'));
     deny.addEventListener('click', () => decide(card, 'deny'));
     recheck.addEventListener('click', async () => {
+      if (card.loading) return;
       recheck.hidden = true;
       setStatus(card, 'Checking...');
-      await loadDetail(card);
-      if (app.cards.get(card.id) === card && card.loaded) setStatus(card, 'Still pending. Decide again, or check History.');
+      await loadDetail(card, 'Still pending. Decide again, or check History.');
+      // A failed check leaves the error and its Retry in the arguments area; keep this button.
+      if (app.cards.get(card.id) === card && !card.loaded) recheck.hidden = false;
     });
     approve.disabled = true;
     deny.disabled = true;
@@ -360,7 +362,7 @@
       renderMeta(have);
       // The arguments changed under the card: review the new ones.
       if (have.loaded && !have.inflight && view.arguments_sha256 && have.detail && view.arguments_sha256 !== have.detail.arguments_sha256) {
-        loadDetail(have);
+        reviewAgain(have);
       }
       return;
     }
@@ -394,6 +396,7 @@
   function detailFailed(card, msg) {
     card.loaded = false;
     card.detailError = true;
+    setStatus(card, '');
     card.args.replaceChildren(S(msg) + ' ');
     const retry = el('button', null, 'Retry');
     retry.type = 'button';
@@ -403,7 +406,8 @@
     updateButtons(card);
   }
 
-  async function loadDetail(card) {
+  // `okText` becomes the card status once the arguments are shown (empty clears it).
+  async function loadDetail(card, okText, okErr) {
     if (card.loading) return;
     card.loading = true;
     card.loaded = false;
@@ -433,9 +437,33 @@
         card.loaded = true;
         renderMeta(card);
         renderArgs(card);
+        if (okText) setStatus(card, okText, okErr);
+        else if (card.expired) setStatus(card, 'This approval has expired in kubeclaw.', true);
+        else setStatus(card, '');
         updateButtons(card);
       }
     }
+  }
+
+  // After an outcome that keeps the card: focus goes back to the button that was clicked (or the
+  // card heading while that button is disabled).
+  function restoreFocus(card, decision) {
+    const had = card.hadFocus;
+    card.hadFocus = false;
+    if (!had || app.leaving) return;
+    const btn = decision === 'approve' ? card.approve : card.deny;
+    (btn.disabled ? card.title : btn).focus();
+  }
+
+  // The arguments changed under the card: show the new ones and hold Approve for a moment.
+  async function reviewAgain(card) {
+    setStatus(card, 'Arguments changed, review again.', true);
+    await loadDetail(card, 'Arguments changed, review again.', true);
+    if (app.cards.get(card.id) !== card || !card.loaded) return;
+    card.lockUntil = Date.now() + MISMATCH_LOCK_MS;
+    clearTimeout(card.lockTimer);
+    card.lockTimer = setTimeout(() => updateButtons(card), MISMATCH_LOCK_MS + 20);
+    updateButtons(card);
   }
 
   // ---- deciding -----------------------------------------------------------------------------
@@ -463,25 +491,24 @@
       if (r.body.state === 'pending') waitForResolve(card, 'A decision is already in progress, waiting for confirmation...');
       else removeCard(card.id, 'Already ' + (typeof r.body.state === 'string' ? S(r.body.state) : 'resolved') + ': ' + tool);
     } else if (r.status === 409 && code === 'arguments_mismatch') {
-      card.lockUntil = Date.now() + MISMATCH_LOCK_MS;
-      clearTimeout(card.lockTimer);
-      card.lockTimer = setTimeout(() => updateButtons(card), MISMATCH_LOCK_MS + 20);
-      setStatus(card, 'Arguments changed, review again.', true);
-      await loadDetail(card);
-      updateButtons(card);
+      await reviewAgain(card);
+      restoreFocus(card, decision);
     } else if (r.status === 404) {
       removeCard(card.id, 'No longer available: ' + tool);
     } else if (r.status === 0 || r.status === 502 || r.status === 504 || r.status === 408) {
       // The request may have reached kubeclaw even though no answer came back.
       setStatus(card, 'The decision may not have been recorded; check History.', true);
       updateButtons(card);
+      restoreFocus(card, decision);
     } else {
       setStatus(card, 'The decision was not recorded: ' + S(r.body.message || 'error ' + r.status), true);
       updateButtons(card);
+      restoreFocus(card, decision);
     }
   }
 
   function waitForResolve(card, text) {
+    card.hadFocus = false;
     card.waiting = true;
     setStatus(card, text);
     updateButtons(card);
@@ -498,49 +525,30 @@
 
   // ---- live data ----------------------------------------------------------------------------
 
-  // Returns {items, complete}, or null when a request failed. Hitting the page cap is incomplete.
-  async function listPending() {
-    const out = [];
-    let cursor = null;
-    for (let page = 0; page < 20; page++) {
+  function listPending() {
+    return L.listAll(async (cursor) => {
       const q = new URLSearchParams({ state: 'pending', limit: '100' });
       if (cursor) q.set('cursor', cursor);
       const r = await api('/api/approvals?' + q);
-      if (r.status !== 200 || !r.body || !Array.isArray(r.body.items)) return null;
-      out.push(...r.body.items);
-      cursor = r.body.next_cursor;
-      if (!cursor) return { items: out, complete: true };
-    }
-    return { items: out, complete: false };
+      return r.status === 200 && r.body && Array.isArray(r.body.items) ? r.body : null;
+    });
   }
 
   // `authoritative`: cards missing from `items` are gone. An incomplete list never says that.
   function applyPending(items, authoritative) {
     app.ready = true;
-    if (authoritative) {
-      const keep = new Set(items.filter((v) => v && v.state === 'pending').map((v) => v.id));
-      for (const id of [...app.cards.keys()]) if (!keep.has(id)) removeCard(id, null);
-    }
-    for (const v of items) upsert(v);
+    const plan = L.planApply([...app.cards.keys()], items, authoritative);
+    for (const id of plan.remove) removeCard(id, null);
+    for (const v of plan.upsert) upsert(v);
     title();
   }
 
-  // After a reset: re-list with backoff until it works or a snapshot arrives (which is
-  // authoritative and cancels this).
-  async function relist() {
-    const gen = ++app.relistGen;
-    let delay = 1000;
-    while (gen === app.relistGen && !app.leaving) {
-      const r = await listPending();
-      if (gen !== app.relistGen || app.leaving) return;
-      if (r) {
-        applyPending(r.items, r.complete);
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      delay = Math.min(delay * 2, 30000);
-    }
-  }
+  // After a reset: re-list with backoff until it works; a snapshot (authoritative) cancels it.
+  const relister = L.makeRelister({
+    list: () => (app.leaving ? new Promise(() => {}) : listPending()),
+    apply: applyPending,
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  });
 
   function onResolved(view) {
     if (view && app.cards.has(view.id)) {
@@ -570,7 +578,7 @@
       const d = parse(e);
       if (!d || !Array.isArray(d.items)) return;
       setNotice('');
-      app.relistGen += 1; // a snapshot supersedes any re-list in progress
+      relister.cancel(); // a snapshot supersedes any re-list in progress
       setConn(d.mode === 'polling' ? 'polling' : 'live');
       applyPending(d.items, true);
     });
@@ -584,7 +592,7 @@
     });
     es.addEventListener('reset', () => {
       setConn('reconnecting');
-      relist();
+      relister.start();
     });
     es.addEventListener('session_expired', () => {
       es.close();

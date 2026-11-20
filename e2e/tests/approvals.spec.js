@@ -581,7 +581,7 @@ test('hostile_arguments_render_inert_and_gate_approve', async ({ page, stack }) 
   // Nothing executed and nothing was injected.
   expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
   await expect(page.locator('img, svg')).toHaveCount(0);
-  await expect(page.locator('script')).toHaveCount(2);
+  await expect(page.locator('script')).toHaveCount(3);
   expect(dialogs).toEqual([]);
 
   // The hostile text is on the page as text, and the bidi and control characters are visible escapes.
@@ -712,4 +712,62 @@ test('a failed logout keeps the user on the page with an error', async ({ page, 
   await expect(T(page, 'notice')).toContainText('Could not sign out');
   await expect(page).toHaveURL(/\/$/);
   await expect(T(page, 'logout')).toBeEnabled();
+});
+
+test('a snapshot carrying a new digest reloads the arguments, asks for a new review and holds Approve 2 s', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  const c = card(page, a.id);
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await expect(c.getByTestId('args')).toContainText('/data/old.csv');
+  await stack.control('/control/set_arguments', { id: a.id, arguments: { path: '/data/SWAPPED' } });
+  const changedAt = Date.now();
+  await stack.control('/control/emit_reset'); // the next snapshot carries the new digest
+  await expect(c.getByTestId('card-status')).toContainText('Arguments changed, review again');
+  await expect(c.getByTestId('args')).toContainText('/data/SWAPPED');
+  await expect(c.getByTestId('args')).not.toContainText('/data/old.csv');
+  await expect(c.getByTestId('approve')).toBeDisabled();
+  await expect(c.getByTestId('deny')).toBeEnabled();
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  expect(Date.now() - changedAt).toBeGreaterThanOrEqual(1900);
+  await c.getByTestId('approve').click();
+  await expect(cards(page)).toHaveCount(0);
+});
+
+test('after a refused decision focus returns to the clicked button', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  const c = card(page, a.id);
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await stack.control('/control/fail_next', {
+    path: `/v1/approvals/${a.id}/decision`,
+    status: 400,
+    code: 'invalid_body',
+    message: 'bad body',
+  });
+  await c.getByTestId('approve').focus();
+  await page.keyboard.press('Enter');
+  await expect(c.getByTestId('card-status')).toContainText('The decision was not recorded');
+  await expect(c.getByTestId('approve')).toBeFocused();
+});
+
+test('Check again never leaves "Checking..." behind', async ({ page, stack }) => {
+  await page.clock.install();
+  await signIn(page, stack);
+  await stack.control('/control/set_decision_delay', { ms: 600000 });
+  const a = await approval(stack, { ttl_secs: 3600 });
+  const c = card(page, a.id);
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await c.getByTestId('approve').click();
+  await expect(c.getByTestId('card-status')).toContainText('Recorded, waiting for confirmation');
+  await page.clock.fastForward(31_000);
+  await expect(c.getByTestId('recheck')).toBeVisible();
+  await stack.control('/control/fail_next', { path: `/v1/approvals/${a.id}`, status: 500 });
+  await c.getByTestId('recheck').click();
+  await expect(c.getByTestId('retry')).toBeVisible();
+  await expect(c.getByTestId('card-status')).not.toContainText('Checking');
+  await expect(c.getByTestId('recheck')).toBeVisible();
+  await c.getByTestId('retry').click();
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await expect(c.getByTestId('card-status')).not.toContainText('Checking');
 });

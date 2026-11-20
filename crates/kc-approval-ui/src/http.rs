@@ -31,6 +31,7 @@ const LOGIN_HTML: &str = include_str!("../ui/login.html");
 const APP_JS: &str = include_str!("../ui/app.js");
 const LOGIN_JS: &str = include_str!("../ui/login.js");
 const RENDER_JS: &str = include_str!("../ui/render.js");
+const RELIST_JS: &str = include_str!("../ui/relist.js");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 
 #[derive(Clone)]
@@ -180,6 +181,7 @@ pub(crate) fn build(state: AppState, extra: Router<AppState>, limit: Duration) -
         .route("/app.js", get(|| async { asset(JS, APP_JS) }))
         .route("/login.js", get(|| async { asset(JS, LOGIN_JS) }))
         .route("/render.js", get(|| async { asset(JS, RENDER_JS) }))
+        .route("/relist.js", get(|| async { asset(JS, RELIST_JS) }))
         .route(
             "/style.css",
             get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }),
@@ -252,6 +254,7 @@ mod tests {
             ("/app.js", JS),
             ("/login.js", JS),
             ("/render.js", JS),
+            ("/relist.js", JS),
             ("/style.css", "text/css; charset=utf-8"),
             ("/", "text/html; charset=utf-8"),
             ("/login", "text/html; charset=utf-8"),
@@ -279,7 +282,7 @@ mod tests {
                 assert!(open.contains("src=\"/"), "inline script: {open}");
             }
         }
-        for js in [APP_JS, LOGIN_JS, RENDER_JS] {
+        for js in [APP_JS, LOGIN_JS, RENDER_JS, RELIST_JS] {
             assert!(!js.contains("innerHTML") && !js.contains("outerHTML"));
             assert!(!js.contains("insertAdjacentHTML") && !js.contains("document.write"));
             assert!(!js.contains("eval(") && !js.contains("new Function"));
