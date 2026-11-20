@@ -3,3 +3,7 @@
 /e2e/test-results
 /e2e/playwright-report
 /.superpowers
+.env*
+*.pem
+*.key
+*.log
