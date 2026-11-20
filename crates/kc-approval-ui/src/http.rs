@@ -11,9 +11,13 @@ use axum::routing::get;
 use axum::Router;
 use tower_http::limit::RequestBodyLimitLayer;
 
+use crate::auth::{self, Oidc};
 use crate::checks::require_same_origin_post;
 use crate::config::Config;
 use crate::errors::ApiError;
+use crate::limiter::{LoginLimiter, OidcStartLimiter};
+use crate::session::{Sessions, SESSION_TTL, SWEEP_INTERVAL};
+use crate::upstream::Upstream;
 
 pub const BODY_LIMIT: usize = 16 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -25,6 +29,37 @@ const LOGIN_HTML: &str = include_str!("../ui/login.html");
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
+    pub upstream: Upstream,
+    pub sessions: Sessions,
+    pub login_limiter: LoginLimiter,
+    pub oidc_start_limiter: OidcStartLimiter,
+    /// Present when OIDC is configured.
+    pub oidc: Option<Arc<Oidc>>,
+}
+
+impl AppState {
+    /// Production state: one-hour sessions. Starts the session expiry sweeper, so it must run
+    /// inside a tokio runtime.
+    pub fn new(config: Arc<Config>) -> Result<AppState, String> {
+        Self::with_session_ttl(config, SESSION_TTL)
+    }
+
+    pub fn with_session_ttl(config: Arc<Config>, ttl: Duration) -> Result<AppState, String> {
+        let sessions = Sessions::new(ttl);
+        sessions.spawn_sweeper(SWEEP_INTERVAL);
+        Ok(AppState {
+            upstream: Upstream::new(&config)?,
+            oidc: config
+                .oidc
+                .as_ref()
+                .map(|_| Oidc::new().map(Arc::new))
+                .transpose()?,
+            sessions,
+            login_limiter: LoginLimiter::new(),
+            oidc_start_limiter: OidcStartLimiter::new(),
+            config,
+        })
+    }
 }
 
 /// Sets the headers every response carries. `no-store` goes on HTML and `/api/*`; HSTS only on
@@ -85,7 +120,7 @@ fn html(text: &'static str) -> impl IntoResponse {
 }
 
 pub fn router(state: AppState) -> Router {
-    build(state, Router::new(), REQUEST_TIMEOUT)
+    build(state, auth::routes(), REQUEST_TIMEOUT)
 }
 
 /// The router with extra routes merged in and an explicit timeout. The 16 KiB body limit wraps the
@@ -122,9 +157,7 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        AppState {
-            config: Arc::new(cfg),
-        }
+        AppState::new(Arc::new(cfg)).unwrap()
     }
 
     async fn get_path(origin: &str, path: &str) -> Response {

@@ -16,6 +16,13 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    let state = match AppState::new(config.clone()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("kc-approval-ui: {e}");
+            std::process::exit(2);
+        }
+    };
     let listener = match tokio::net::TcpListener::bind(config.bind).await {
         Ok(l) => l,
         Err(e) => {
@@ -24,8 +31,7 @@ async fn main() {
         }
     };
     tracing::info!(bind = %config.bind, origin = %config.public_origin_str, "listening");
-    let app =
-        router(AppState { config }).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let app = router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
     if let Err(e) = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
