@@ -1,0 +1,93 @@
+// The real-cluster smoke (spec section 7), the browser half. Run by deploy/e2e-cluster/smoke.sh against the disposable
+// kubeclaw-e2e profile; skipped unless KCA_REAL=1 (see playwright.config.js). It uses plain @playwright/test, never
+// ./stack, so no fake is started.
+//
+// Env (set by smoke.sh): KCA_REAL_BASE_URL (the UI, equal to its KCA_PUBLIC_ORIGIN), KCA_REAL_ADAPTER_URL (a channel-http
+// adapter for the fixture channel, `http://127.0.0.1:<port>`), KCA_REAL_USER and KCA_REAL_PASSWORD (the fixture principal's
+// local login), KCA_REAL_NATIVE_USER (the channel identity linked to that principal, default e2e-user).
+// POST /message needs no credential: the adapter holds the channel credential itself.
+const { test, expect } = require('@playwright/test');
+
+const need = (n) => {
+  const v = process.env[n];
+  if (!v) throw new Error(`${n} is required (run this through deploy/e2e-cluster/smoke.sh)`);
+  return v;
+};
+const T = (page, id) => page.getByTestId(id);
+
+// The exact message of structured_approvals.rs (GET_CALL): the fake LLM turns it into a call of http_get.
+const GET_CALL = 'CALL_TOOL:http_get:{"path":"/get"}';
+
+// The SSE body of POST /message: `data: <json>` events separated by blank lines.
+function sseEvents(body) {
+  return body
+    .split('\n\n')
+    .map((c) => c.trim())
+    .filter(Boolean)
+    .map((c) => {
+      if (!c.startsWith('data: ')) throw new Error(`SSE chunk without data: prefix: ${c}`);
+      return JSON.parse(c.slice('data: '.length));
+    });
+}
+
+test('a real tool call is approved in the UI and the turn completes', async ({ page }) => {
+  const user = need('KCA_REAL_USER');
+  const password = need('KCA_REAL_PASSWORD');
+  const adapter = need('KCA_REAL_ADAPTER_URL');
+  const native = process.env.KCA_REAL_NATIVE_USER || 'e2e-user';
+
+  // 1. Log in through the UI.
+  await page.goto('/login');
+  await T(page, 'username').fill(user);
+  await T(page, 'password').fill(password);
+  await T(page, 'login-submit').click();
+  await expect(T(page, 'me')).toHaveText(user);
+  await expect(T(page, 'conn')).toHaveText('live');
+  await expect(T(page, 'card')).toHaveCount(0);
+
+  // 2. Start the turn without awaiting it: it blocks on the approval until the click below.
+  const stamp = Date.now();
+  const turn = fetch(`${adapter}/message`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      user: native,
+      conversation: `kca-smoke-conv-${stamp}`,
+      text: GET_CALL,
+      idempotency_key: `kca-smoke-key-${stamp}`,
+    }),
+    signal: AbortSignal.timeout(200_000),
+  }).then(async (r) => ({ status: r.status, body: await r.text() }));
+  turn.catch(() => {}); // a failure is reported where it is awaited, not as an unhandled rejection
+
+  // 3. The card arrives live, with its arguments.
+  const card = T(page, 'card');
+  await expect(card).toHaveCount(1, { timeout: 60_000 });
+  await expect(card.getByTestId('tool')).toHaveText('http_get');
+  await expect(card.getByTestId('args')).toContainText('"path": "/get"');
+  await expect(card.getByTestId('meta')).toContainText('sha256:');
+  await expect(card.getByTestId('countdown')).toContainText('expires in');
+  await expect(card.getByTestId('approve')).toBeEnabled();
+  await expect(page).toHaveTitle('(1) Approvals');
+
+  // 4. Approve.
+  await card.getByTestId('approve').click();
+  await expect(card).toHaveCount(0);
+  await expect(T(page, 'toasts')).toContainText('Approved: http_get');
+
+  // 5. The turn's reply: the approved tool ran (httpbin's /get echoes `url`, as in structured_approvals.rs).
+  const { status, body } = await turn;
+  expect(status, `POST /message: ${body}`).toBe(200);
+  const events = sseEvents(body);
+  const done = events.find((e) => e.done === true) || events[events.length - 1];
+  expect(String(done && done.text), `final SSE event: ${JSON.stringify(done)}`).toContain('url');
+
+  // The decision shows in the history (newest first; earlier smoke runs of the same user may be listed below it).
+  await T(page, 'tab-history').click();
+  await expect(T(page, 'history-item').first()).toBeVisible();
+  await expect(T(page, 'history-state').first()).toHaveText('approved');
+
+  // 12. Log out through the UI; smoke.sh then checks the token it held is refused upstream.
+  await T(page, 'logout').click();
+  await expect(page).toHaveURL(/\/login$/);
+});

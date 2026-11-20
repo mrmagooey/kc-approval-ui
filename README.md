@@ -158,6 +158,36 @@ configMapGenerator:
   passing run and remain on the Qdrant pod after a failed one. The script restores the rag manifest it gated, from a copy of
   the live manifest saved in the backup directory, and prints manual instructions if it cannot.
 
+## Real-cluster smoke
+
+`deploy/e2e-cluster/smoke.sh` (with the Playwright project `real`, `e2e/tests/real.spec.js`) runs the UI against a real
+coordinator, a real `channel-http` adapter and a real tool Job on the disposable **kubeclaw-e2e** minikube profile: it signs
+in through the UI, sees a gated `http_get` call arrive as a live card with its arguments, approves it, checks the turn's reply
+shows the tool ran, checks `authz_audit` has one new `approval:http_get` row (`approved`, `allow`, via `api`), and checks that
+after the UI's logout the session token it held is refused upstream (401). It is opt-in; nothing else runs it.
+
+```sh
+deploy/e2e-cluster/smoke.sh     # from this repository; needs the profile up and `cd e2e && npm ci` done
+```
+
+Prerequisites, each checked with a clear failure: the kubeclaw-e2e profile is up (`cd e2e && ./cluster-up.sh` in
+kubeclaw-core) with images built from core main 41f3d5ba or later; a kubeclaw-core checkout at or after 41f3d5ba
+(`KCA_CORE_DIR`, default `~/work/kubeclaw-core`); cargo; `kubectl`, `minikube`, `node`, `curl`, `flock`; Playwright
+and its Chromium installed; and no concurrent core e2e run (the script refuses if `/tmp/kubeclaw-test.lock` is held, a
+`gate.sh` runs or a recorded port-forward of the profile is alive, and it holds that lock while it runs). The core binaries are
+built into `target/e2e-cluster-core` (`KCA_CORE_TARGET_DIR`), leaving the core checkout's `target/` alone.
+
+**Warning: it mutates the kubeclaw-e2e profile's database.** It seeds a bootstrap admin (`approval-admin`, the same fixed
+password as the core e2e), a fixture channel `kca-smoke`, principal `kca-smoke-user` and a grant of `http_get`, sets that
+user's password (random, never printed), flips `tool_manifest.requires_approval` for `http_get` and creates conversations and
+audit rows. On exit it resets the flag and deletes the fixture's conversations; the seeded rows and audit rows stay. Every
+`kubectl` call is pinned with `--context kubeclaw-e2e` (the script never changes your current context), and it refuses to run
+against `kubeclaw-local`, or any profile other than kubeclaw-e2e unless `KCA_SMOKE_PROFILE` is set.
+
+The UI reaches the coordinator's 9002 forward through `deploy/e2e-cluster/token-tap.js`, a pass-through proxy that records only
+the session token of the UI's `POST /authenticate`, so the logout check can use the UI's own token. `KCA_SMOKE_NO_TAP=1`
+connects directly and skips that check.
+
 ## Security notes
 
 - **Network reach.** The `kubeclaw.io/admin-client: "true"` label gives the pod network reach to the *whole* admin API

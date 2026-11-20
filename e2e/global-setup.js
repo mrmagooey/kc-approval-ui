@@ -4,6 +4,8 @@ const { spawnSync } = require('node:child_process');
 const path = require('node:path');
 
 module.exports = async () => {
+  // The real-cluster smoke (KCA_REAL=1) builds and starts its own binaries (deploy/e2e-cluster/smoke.sh).
+  if (process.env.KCA_REAL === '1') return;
   const root = path.resolve(__dirname, '..');
   const env = {
     ...process.env,
