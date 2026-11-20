@@ -19,3 +19,9 @@ url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+jsonwebtoken = "9"
+async-stream = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+futures = "0.3"
+bytes = "1"
+tokio-util = "0.7"

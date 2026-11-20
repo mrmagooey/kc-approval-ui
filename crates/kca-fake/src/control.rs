@@ -1,0 +1,313 @@
+//! The JSON control surface (`FakeHandle::control`). Everything is `POST` with a JSON body except the two counters.
+//!
+//! | endpoint | body | answers |
+//! |---|---|---|
+//! | `POST /control/add_user` | `{username?, password?, sub?}`: `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>` | `{user_id, username}` |
+//! | `POST /control/create_approval` | `{owner: username, tool, arguments, ttl_secs, reasons?, source?, rewritten_by?, turn_id?, channel_instance?, conversation_ref?}` | `{id, arguments_sha256}` |
+//! | `POST /control/resolve` | `{id, state, resolution}`: state one of approved, denied, expired, cancelled; resolution one of channel, api, admin, timeout, turn_cancelled, record_failed, coordinator_restart (else 400) | `{}` (409 if not pending) |
+//! | `POST /control/expire_token` | `{token}` | `{}` |
+//! | `POST /control/set_token_ttl` | `{ttl_ms}` for tokens issued from now on (default 1 h) | `{}` |
+//! | `POST /control/set_stream_cap` | `{cap}` per principal (default 4) | `{}` |
+//! | `POST /control/set_decision_delay` | `{ms}`; above 0, decisions answer 202 and resolve after the delay | `{}` |
+//! | `POST /control/set_keepalive` | `{ms}` for streams opened from now on (default 15000) | `{}` |
+//! | `POST /control/fail_next` | `{path, status, code?, message?, body?, retry_after?, bare?}`: queues one failure (FIFO per path) for the next request to that exact path. `status` is 400..=599. `bare` gives an empty body; `body` replaces the JSON body; else `{code (default injected_failure), message}`; `retry_after` (secs) sets `Retry-After` | `{}` |
+//! | `POST /control/set_oidc_disabled` | `{disabled: bool}`: `type: oidc` then answers 501 `admin_oidc_disabled` | `{}` |
+//! | `POST /control/set_login_throttle` | `{after_failures, retry_after_secs}`: after that many consecutive failed logins for a username, `/authenticate` answers 429 `login_throttled` + `Retry-After` until the window passes; a success clears the count; `after_failures: 0` turns it off | `{}` |
+//! | `POST /control/emit_reset` | `{}`: every open stream sends `reset` and closes | `{}` |
+//! | `GET /control/stream_count` | | `{count}` open streams |
+//! | `GET /control/logout_count` | | `{count}` successful `/admin/logout` calls |
+//! | `POST /control/idp` | `{next_error?: "authorize"\|"token"\|"", wrong_nonce?: bool, default_sub?, exp_in_secs?: i64}`; `next_error` and `wrong_nonce` are one-shot; `exp_in_secs` (default 300, may be negative) is sticky | `{}` |
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use crate::state::{canonical_digest, Approval, Ev, Injected, Shared, User};
+
+type S = State<Arc<Shared>>;
+
+pub fn router(shared: Arc<Shared>) -> Router {
+    Router::new()
+        .route("/control/add_user", post(add_user))
+        .route("/control/create_approval", post(create_approval))
+        .route("/control/resolve", post(resolve))
+        .route("/control/expire_token", post(expire_token))
+        .route("/control/set_token_ttl", post(set_token_ttl))
+        .route("/control/set_stream_cap", post(set_stream_cap))
+        .route("/control/set_decision_delay", post(set_decision_delay))
+        .route("/control/set_keepalive", post(set_keepalive))
+        .route("/control/fail_next", post(fail_next))
+        .route("/control/set_oidc_disabled", post(set_oidc_disabled))
+        .route("/control/set_login_throttle", post(set_login_throttle))
+        .route("/control/emit_reset", post(emit_reset))
+        .route("/control/stream_count", get(stream_count))
+        .route("/control/logout_count", get(logout_count))
+        .route("/control/idp", post(idp))
+        .with_state(shared)
+}
+
+fn ok() -> Response {
+    Json(json!({})).into_response()
+}
+
+fn fail(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({"error": msg}))).into_response()
+}
+
+#[derive(Deserialize)]
+struct AddUser {
+    username: Option<String>,
+    password: Option<String>,
+    sub: Option<String>,
+}
+
+async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
+    let username = match (b.username, &b.sub) {
+        (Some(u), _) => u,
+        (None, Some(sub)) => format!("oidc:{}:{sub}", s.idp_url),
+        (None, None) => return fail(StatusCode::BAD_REQUEST, "username or sub is required"),
+    };
+    let mut g = s.lock();
+    let id = Uuid::new_v4();
+    g.users.retain(|u| u.username != username);
+    g.users.push(User {
+        id,
+        username: username.clone(),
+        password: b.password,
+        sub: b.sub,
+    });
+    Json(json!({"user_id": id, "username": username})).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateApproval {
+    owner: String,
+    tool: String,
+    arguments: Value,
+    ttl_secs: Option<u64>,
+    reasons: Option<Value>,
+    source: Option<Value>,
+    rewritten_by: Option<String>,
+    turn_id: Option<String>,
+    channel_instance: Option<String>,
+    conversation_ref: Option<String>,
+}
+
+async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response {
+    let mut g = s.lock();
+    let Some(owner) = g.users.iter().find(|u| u.username == b.owner).map(|u| u.id) else {
+        return fail(StatusCode::NOT_FOUND, "unknown owner");
+    };
+    let now = g.next_created_at();
+    let ttl = chrono::Duration::seconds(b.ttl_secs.unwrap_or(120) as i64);
+    let digest = canonical_digest(&b.arguments);
+    let a = Approval {
+        id: Uuid::new_v4(),
+        owner,
+        state: "pending".into(),
+        resolution: None,
+        tool: b.tool,
+        source: b.source.unwrap_or_else(|| json!({"kind": "registry"})),
+        reasons: b
+            .reasons
+            .unwrap_or_else(|| json!([{"kind": "requires_approval"}])),
+        rewritten_by: b.rewritten_by,
+        arguments: b.arguments,
+        digest: digest.clone(),
+        turn_id: b.turn_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
+        channel_instance: b.channel_instance.unwrap_or_else(|| "web-1".into()),
+        conversation_ref: b.conversation_ref.unwrap_or_else(|| "room-1".into()),
+        created_at: now,
+        expires_at: now + ttl,
+        decided_at: None,
+        deciding: false,
+    };
+    let (id, view) = (a.id, a.view(false));
+    g.approvals.push(a);
+    let _ = s.events.send(Ev::Created { owner, view });
+    Json(json!({"id": id, "arguments_sha256": digest})).into_response()
+}
+
+#[derive(Deserialize)]
+struct Resolve {
+    id: Uuid,
+    state: String,
+    resolution: String,
+}
+
+async fn resolve(State(s): S, Json(b): Json<Resolve>) -> Response {
+    const STATES: [&str; 4] = ["approved", "denied", "expired", "cancelled"];
+    const RESOLUTIONS: [&str; 7] = [
+        "channel",
+        "api",
+        "admin",
+        "timeout",
+        "turn_cancelled",
+        "record_failed",
+        "coordinator_restart",
+    ];
+    if !STATES.contains(&b.state.as_str()) || !RESOLUTIONS.contains(&b.resolution.as_str()) {
+        return fail(StatusCode::BAD_REQUEST, "invalid state or resolution");
+    }
+    let mut g = s.lock();
+    if !g.approvals.iter().any(|a| a.id == b.id) {
+        return fail(StatusCode::NOT_FOUND, "unknown approval");
+    }
+    match s.resolve_locked(&mut g, b.id, &b.state, &b.resolution) {
+        Some(_) => ok(),
+        None => fail(StatusCode::CONFLICT, "not pending"),
+    }
+}
+
+#[derive(Deserialize)]
+struct Token {
+    token: String,
+}
+
+async fn expire_token(State(s): S, Json(b): Json<Token>) -> Response {
+    s.lock().tokens.remove(&b.token);
+    ok()
+}
+
+#[derive(Deserialize)]
+struct Ms {
+    #[serde(alias = "ttl_ms")]
+    ms: u64,
+}
+
+async fn set_token_ttl(State(s): S, Json(b): Json<Ms>) -> Response {
+    s.lock().token_ttl = Duration::from_millis(b.ms);
+    ok()
+}
+
+async fn set_decision_delay(State(s): S, Json(b): Json<Ms>) -> Response {
+    s.lock().decision_delay = Duration::from_millis(b.ms);
+    ok()
+}
+
+async fn set_keepalive(State(s): S, Json(b): Json<Ms>) -> Response {
+    s.lock().keepalive = Duration::from_millis(b.ms.max(1));
+    ok()
+}
+
+#[derive(Deserialize)]
+struct Cap {
+    cap: usize,
+}
+
+async fn set_stream_cap(State(s): S, Json(b): Json<Cap>) -> Response {
+    s.lock().stream_cap = b.cap;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct FailNext {
+    path: String,
+    status: u16,
+    code: Option<String>,
+    message: Option<String>,
+    body: Option<Value>,
+    retry_after: Option<u64>,
+    #[serde(default)]
+    bare: bool,
+}
+
+async fn fail_next(State(s): S, Json(b): Json<FailNext>) -> Response {
+    if !(400..=599).contains(&b.status) {
+        return fail(StatusCode::BAD_REQUEST, "status must be 400..=599");
+    }
+    s.lock()
+        .fail_next
+        .entry(b.path)
+        .or_default()
+        .push(Injected {
+            status: b.status,
+            code: b.code.unwrap_or_else(|| "injected_failure".into()),
+            message: b
+                .message
+                .unwrap_or_else(|| "failure injected by /control/fail_next".into()),
+            body: b.body,
+            retry_after: b.retry_after,
+            bare: b.bare,
+        });
+    ok()
+}
+
+#[derive(Deserialize)]
+struct OidcDisabled {
+    disabled: bool,
+}
+
+async fn set_oidc_disabled(State(s): S, Json(b): Json<OidcDisabled>) -> Response {
+    s.lock().oidc_disabled = b.disabled;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct LoginThrottle {
+    after_failures: u32,
+    retry_after_secs: u64,
+}
+
+async fn set_login_throttle(State(s): S, Json(b): Json<LoginThrottle>) -> Response {
+    let mut g = s.lock();
+    g.login_throttle =
+        (b.after_failures > 0).then(|| (b.after_failures, Duration::from_secs(b.retry_after_secs)));
+    g.login_failures.clear();
+    ok()
+}
+
+async fn emit_reset(State(s): S) -> Response {
+    let _ = s.events.send(Ev::Reset);
+    ok()
+}
+
+async fn stream_count(State(s): S) -> Response {
+    Json(json!({"count": s.lock().stream_total})).into_response()
+}
+
+async fn logout_count(State(s): S) -> Response {
+    Json(json!({"count": s.lock().logout_count})).into_response()
+}
+
+#[derive(Deserialize)]
+struct Idp {
+    next_error: Option<String>,
+    wrong_nonce: Option<bool>,
+    default_sub: Option<String>,
+    exp_in_secs: Option<i64>,
+}
+
+async fn idp(State(s): S, Json(b): Json<Idp>) -> Response {
+    if b.next_error
+        .as_deref()
+        .is_some_and(|e| !matches!(e, "" | "authorize" | "token"))
+    {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "next_error must be authorize, token or empty",
+        );
+    }
+    let mut g = s.lock();
+    if b.next_error.is_some() {
+        g.idp.next_error = b.next_error.filter(|e| !e.is_empty());
+    }
+    if let Some(e) = b.exp_in_secs {
+        g.idp.exp_in_secs = e;
+    }
+    if let Some(w) = b.wrong_nonce {
+        g.idp.wrong_nonce = w;
+    }
+    if let Some(d) = b.default_sub {
+        g.idp.default_sub = d;
+    }
+    ok()
+}
