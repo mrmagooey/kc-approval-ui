@@ -1,0 +1,13 @@
+{
+  "name": "kc-approval-ui-e2e",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Playwright end-to-end tests for kc-approval-ui",
+  "scripts": {
+    "test": "playwright test --project=fake --trace off",
+    "unit": "node --test unit/"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0"
+  }
+}

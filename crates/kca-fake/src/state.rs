@@ -99,6 +99,9 @@ pub struct Approval {
     pub reasons: Value,
     pub rewritten_by: Option<String>,
     pub arguments: Value,
+    /// Verbatim JSON text of the arguments, served as the `arguments` member of the single GET
+    /// when set (number lexemes, member order and duplicate keys survive).
+    pub arguments_raw: Option<String>,
     pub digest: String,
     pub turn_id: String,
     pub channel_instance: String,
@@ -128,6 +131,19 @@ impl Approval {
             v["arguments"] = self.arguments.clone();
         }
         v
+    }
+
+    /// The single-GET body as text. With `arguments_raw` the raw text is spliced in as the last
+    /// member, byte for byte.
+    pub fn view_text(&self) -> String {
+        match (&self.arguments_raw, self.state == "pending") {
+            (Some(raw), true) => {
+                let mut t = self.view(false).to_string();
+                t.pop(); // the closing brace
+                format!("{t},\"arguments\":{raw}}}")
+            }
+            _ => self.view(true).to_string(),
+        }
     }
 }
 

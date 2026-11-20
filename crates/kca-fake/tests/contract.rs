@@ -1317,3 +1317,121 @@ async fn sse_per_principal_cap_answers_429_and_slots_free_on_close() {
         .await
         .unwrap_or_else(|_| panic!("reopen"));
 }
+
+#[tokio::test]
+async fn arguments_raw_is_served_verbatim_and_digested_from_its_parsed_value() {
+    let (f, tok) = setup().await;
+    let raw = r#"{"2":"a","1":"b","1":"dup","n":9007199254740993,"p":1.10,"z":-0,"e":1E+2}"#;
+    let v = ctl(
+        &f,
+        "create_approval",
+        json!({"owner": "alice", "tool": "t", "arguments_raw": raw, "ttl_secs": 600}),
+    )
+    .await;
+    let id = v["id"].as_str().unwrap();
+    let r = client()
+        .get(format!("{}/v1/approvals/{id}", f.admin_url))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["content-type"], "application/json");
+    let text = r.text().await.unwrap();
+    assert!(
+        text.ends_with(&format!(",\"arguments\":{raw}}}")),
+        "raw text spliced in verbatim: {text}"
+    );
+    // The body is valid JSON and the digest is that of the parsed value.
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        parsed["arguments_sha256"],
+        canonical_digest(&serde_json::from_str::<Value>(raw).unwrap()).as_str()
+    );
+    assert_eq!(parsed["arguments_sha256"], v["arguments_sha256"]);
+    // The list never has arguments, and once resolved the raw text is gone too.
+    ctl(
+        &f,
+        "resolve",
+        json!({"id": id, "state": "denied", "resolution": "api"}),
+    )
+    .await;
+    let (_, v) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
+    assert!(v.get("arguments").is_none());
+    // Not JSON is refused.
+    let (st, _) = ctl_raw(
+        &f,
+        "create_approval",
+        json!({"owner": "alice", "tool": "t", "arguments_raw": "{nope", "ttl_secs": 60}),
+    )
+    .await;
+    assert_eq!(st, 400);
+}
+
+#[tokio::test]
+async fn set_arguments_changes_a_pending_approval_and_its_digest() {
+    let (f, tok) = setup().await;
+    let (id, old) = create(&f, "alice", json!({"path": "/x"}), 600).await;
+    let v = ctl(
+        &f,
+        "set_arguments",
+        json!({"id": id, "arguments": {"path": "/y"}}),
+    )
+    .await;
+    let new = v["arguments_sha256"].as_str().unwrap().to_string();
+    assert_ne!(new, old);
+    let (_, g) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
+    assert_eq!(g["arguments"], json!({"path": "/y"}));
+    assert_eq!(g["arguments_sha256"], new.as_str());
+    // The old digest no longer decides; the new one does.
+    let (st, b) = decide(
+        &f,
+        &tok,
+        &id,
+        json!({"decision": "approve", "arguments_sha256": old}),
+    )
+    .await;
+    assert_eq!((st, b["code"].as_str()), (409, Some("arguments_mismatch")));
+    let (st, _) = decide(
+        &f,
+        &tok,
+        &id,
+        json!({"decision": "approve", "arguments_sha256": new}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    // Raw text can be set too; resolved and unknown approvals are refused.
+    let (st, _) = ctl_raw(&f, "set_arguments", json!({"id": id, "arguments": {}})).await;
+    assert_eq!(st, 409);
+    let (st, _) = ctl_raw(
+        &f,
+        "set_arguments",
+        json!({"id": uuid::Uuid::new_v4(), "arguments": {}}),
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (id2, _) = create(&f, "alice", json!({}), 600).await;
+    let (st, _) = ctl_raw(
+        &f,
+        "set_arguments",
+        json!({"id": id2, "arguments_raw": "[1.50]"}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let text = client()
+        .get(format!("{}/v1/approvals/{id2}", f.admin_url))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(text.ends_with(",\"arguments\":[1.50]}"));
+    let (st, _) = ctl_raw(
+        &f,
+        "set_arguments",
+        json!({"id": id2, "arguments_raw": "x"}),
+    )
+    .await;
+    assert_eq!(st, 400);
+}
