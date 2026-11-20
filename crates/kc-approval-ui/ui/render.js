@@ -23,7 +23,7 @@
   // isolates), FEFF (BOM), FFF9-FFFB (interlinear annotation), the E0000 tag block, and lone
   // surrogates (in unicode mode a paired surrogate is one code point and does not match).
   const RANGES = [
-    [0x0, 0x1f], [0x7f, 0x9f], [0xad, 0xad], [0x61c, 0x61c], [0x180e, 0x180e],
+    [0x0, 0x1f], [0x7f, 0xa0], [0xad, 0xad], [0x61c, 0x61c], [0x180e, 0x180e],
     [0x200b, 0x200f], [0x2028, 0x202e], [0x2060, 0x2069], [0xfeff, 0xfeff],
     [0xfff9, 0xfffb], [0xe0000, 0xe007f], [0xd800, 0xdfff],
     // Visually blank characters: combining grapheme joiner, Hangul fillers, Khmer inherent
@@ -57,8 +57,9 @@
     return '"' + escapeInvisible(String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"')) + '"';
   }
 
+  const encoder = new TextEncoder();
   function utf8Length(s) {
-    return new TextEncoder().encode(s).length;
+    return encoder.encode(s).length;
   }
 
   function strNode(raw) {
@@ -269,13 +270,17 @@
   // Parses an approval response body from its text. `meta` is the document without `arguments`
   // (taken from JSON.parse: only for state, digest and the like, never rendered as arguments).
   // `args` is the render tree of the "arguments" member built from the wire text, or null when
-  // there is none. A top-level duplicate "arguments" is refused as ambiguous.
+  // there is none. Any duplicate top-level member is refused as ambiguous.
   function parseApproval(text) {
     try {
       const raw = rawParse(text);
       if (raw.k !== 'obj') return { ok: false, error: 'not an object' };
+      const seen = new Set();
+      for (const e of raw.entries) {
+        if (seen.has(e.key)) return { ok: false, error: 'duplicate top-level member' };
+        seen.add(e.key);
+      }
       const found = raw.entries.filter((e) => e.key === 'arguments');
-      if (found.length > 1) return { ok: false, error: 'duplicate arguments member' };
       const meta = JSON.parse(text);
       delete meta.arguments;
       return { ok: true, meta, args: found.length ? analyzeRaw(found[0].value) : null };

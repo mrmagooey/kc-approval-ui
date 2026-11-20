@@ -17,6 +17,8 @@
     conn: 'connecting',
     es: null,
     leaving: false,
+    ready: false, // a snapshot or list has arrived
+    relistGen: 0,
     loggingOut: false,
     probing: false,
     view: 'pending',
@@ -94,7 +96,7 @@
     const n = app.cards.size;
     $('pending-count').textContent = String(n);
     document.title = n > 0 ? '(' + n + ') Approvals' : 'Approvals';
-    $('empty').hidden = n > 0;
+    $('empty').hidden = n > 0 || !app.ready;
   }
 
   function fmtTime(iso) {
@@ -145,6 +147,8 @@
   function renderMeta(card) {
     const v = card.view;
     card.title.textContent = S(v.tool);
+    card.approve.setAttribute('aria-label', 'Approve ' + S(v.tool));
+    card.deny.setAttribute('aria-label', 'Deny ' + S(v.tool));
     card.meta.replaceChildren();
     row(card.meta, 'Source', sourceText(v.source));
     row(card.meta, 'Conversation', S(v.conversation_ref));
@@ -164,15 +168,20 @@
     card.approve.disabled = !(ready && card.reviewable && card.pendingExpand === 0 && Date.now() >= card.lockUntil);
     card.deny.disabled = !ready;
     let hint = '';
-    if (card.loaded && !card.reviewable) hint = 'These arguments cannot be displayed in full, so they cannot be approved here. You can still deny.';
-    else if (card.loaded && card.pendingExpand > 0) hint = 'Show all of every collapsed value to enable Approve.';
+    if (card.loading || (!card.loaded && !card.detailError)) hint = 'Loading the arguments.';
+    else if (card.detailError) hint = 'The arguments could not be loaded, so nothing can be decided.';
+    else if (card.expired) hint = 'This approval has expired.';
+    else if (card.waiting) hint = 'A decision was sent and is waiting for confirmation.';
+    else if (card.inflight) hint = 'Sending the decision.';
+    else if (!card.reviewable) hint = 'These arguments cannot be displayed in full, so they cannot be approved here. You can still deny.';
+    else if (card.pendingExpand > 0) hint = 'Show all of every collapsed value to enable Approve.';
+    else if (Date.now() < card.lockUntil) hint = 'Approve is held for a moment because the arguments changed.';
     card.hint.textContent = hint;
     card.hint.hidden = !hint;
   }
 
   function setStatus(card, text, isErr) {
     card.status.textContent = text || '';
-    card.status.hidden = !text;
     card.status.classList.toggle('err', !!isErr);
   }
 
@@ -233,11 +242,12 @@
   }
 
   function renderArgs(card) {
-    card.args.replaceChildren();
     const a = card.analysis;
     card.pendingExpand = a.collapsed;
     card.reviewable = a.reviewable;
-    renderValue(a.tree, card.args, card);
+    const frag = document.createDocumentFragment();
+    renderValue(a.tree, frag, card);
+    card.args.replaceChildren(frag);
     card.args.setAttribute('data-digest', String(card.detail.arguments_sha256));
   }
 
@@ -247,6 +257,8 @@
     root.dataset.id = view.id;
     const head = el('div', 'card-head');
     const title = el('h2', 'tool');
+    title.id = 'title-' + view.id;
+    title.tabIndex = -1;
     title.setAttribute('data-testid', 'tool');
     const countdown = el('span', 'countdown');
     countdown.setAttribute('data-testid', 'countdown');
@@ -256,14 +268,16 @@
     const reasons = el('ul', 'reasons');
     reasons.setAttribute('data-testid', 'reasons');
     const label = el('div', 'args-label', 'Arguments');
+    label.id = 'argslabel-' + view.id;
     const args = el('div', 'json');
     args.setAttribute('data-testid', 'args');
     args.tabIndex = 0;
     args.setAttribute('role', 'region');
-    args.setAttribute('aria-label', 'Arguments');
+    args.setAttribute('aria-labelledby', label.id + ' ' + title.id);
     args.textContent = 'Loading arguments...';
     const hint = el('p', 'hint');
     hint.setAttribute('data-testid', 'hint');
+    hint.id = 'hint-' + view.id;
     hint.hidden = true;
     const actions = el('div', 'actions');
     const approve = el('button', 'primary', 'Approve');
@@ -272,11 +286,17 @@
     const deny = el('button', 'danger', 'Deny');
     deny.type = 'button';
     deny.setAttribute('data-testid', 'deny');
-    actions.append(approve, deny);
+    // A disabled button is still described: the hint says why.
+    approve.setAttribute('aria-describedby', hint.id);
+    deny.setAttribute('aria-describedby', hint.id);
+    const recheck = el('button', null, 'Check again');
+    recheck.type = 'button';
+    recheck.hidden = true;
+    recheck.setAttribute('data-testid', 'recheck');
+    actions.append(approve, deny, recheck);
     const status = el('p', 'card-status');
     status.setAttribute('data-testid', 'card-status');
     status.setAttribute('role', 'status');
-    status.hidden = true;
     root.append(head, meta, reasons, label, args, hint, actions, status);
 
     const card = {
@@ -291,8 +311,10 @@
       hint,
       approve,
       deny,
+      recheck,
       status,
       detail: null,
+      detailError: false,
       loaded: false,
       loading: false,
       inflight: false,
@@ -306,6 +328,12 @@
     };
     approve.addEventListener('click', () => decide(card, 'approve'));
     deny.addEventListener('click', () => decide(card, 'deny'));
+    recheck.addEventListener('click', async () => {
+      recheck.hidden = true;
+      setStatus(card, 'Checking...');
+      await loadDetail(card);
+      if (app.cards.get(card.id) === card && card.loaded) setStatus(card, 'Still pending. Decide again, or check History.');
+    });
     approve.disabled = true;
     deny.disabled = true;
     return card;
@@ -328,8 +356,12 @@
     if (!view || view.state !== 'pending') return;
     const have = app.cards.get(view.id);
     if (have) {
-      have.view = view;
+      have.view = { ...have.view, ...view };
       renderMeta(have);
+      // The arguments changed under the card: review the new ones.
+      if (have.loaded && !have.inflight && view.arguments_sha256 && have.detail && view.arguments_sha256 !== have.detail.arguments_sha256) {
+        loadDetail(have);
+      }
       return;
     }
     const card = makeCard(view);
@@ -345,14 +377,23 @@
     if (!card) return;
     clearTimeout(card.waitTimer);
     clearTimeout(card.lockTimer);
+    let target = null;
+    // A button that was focused when it was disabled for the request has lost focus by now.
+    const lost = card.hadFocus && (!document.activeElement || document.activeElement === document.body);
+    if (lost || card.root.contains(document.activeElement)) {
+      const sib = card.root.nextElementSibling || card.root.previousElementSibling;
+      target = sib ? sib.querySelector('h2') : $('main');
+    }
     card.root.remove();
     app.cards.delete(id);
+    if (target) target.focus();
     title();
     if (message) toast(message);
   }
 
   function detailFailed(card, msg) {
     card.loaded = false;
+    card.detailError = true;
     card.args.replaceChildren(S(msg) + ' ');
     const retry = el('button', null, 'Retry');
     retry.type = 'button';
@@ -366,6 +407,7 @@
     if (card.loading) return;
     card.loading = true;
     card.loaded = false;
+    card.detailError = false;
     updateButtons(card);
     const r = await api('/api/approvals/' + encodeURIComponent(card.id));
     card.loading = false;
@@ -400,6 +442,7 @@
 
   async function decide(card, decision) {
     if (card.inflight || card.waiting || !card.loaded) return;
+    card.hadFocus = card.root.contains(document.activeElement);
     card.inflight = true;
     setStatus(card, 'Sending...');
     updateButtons(card);
@@ -443,13 +486,19 @@
     setStatus(card, text);
     updateButtons(card);
     clearTimeout(card.waitTimer);
+    card.recheck.hidden = true;
     card.waitTimer = setTimeout(() => {
+      // Give the card back: the approval may still be pending (a later snapshot does not lock it).
+      card.waiting = false;
       setStatus(card, 'Decision sent; check History.');
+      card.recheck.hidden = false;
+      updateButtons(card);
     }, WAIT_202_MS);
   }
 
   // ---- live data ----------------------------------------------------------------------------
 
+  // Returns {items, complete}, or null when a request failed. Hitting the page cap is incomplete.
   async function listPending() {
     const out = [];
     let cursor = null;
@@ -460,16 +509,37 @@
       if (r.status !== 200 || !r.body || !Array.isArray(r.body.items)) return null;
       out.push(...r.body.items);
       cursor = r.body.next_cursor;
-      if (!cursor) return out;
+      if (!cursor) return { items: out, complete: true };
     }
-    return out;
+    return { items: out, complete: false };
   }
 
-  function applyPending(items) {
-    const keep = new Set(items.filter((v) => v && v.state === 'pending').map((v) => v.id));
-    for (const id of [...app.cards.keys()]) if (!keep.has(id)) removeCard(id, null);
+  // `authoritative`: cards missing from `items` are gone. An incomplete list never says that.
+  function applyPending(items, authoritative) {
+    app.ready = true;
+    if (authoritative) {
+      const keep = new Set(items.filter((v) => v && v.state === 'pending').map((v) => v.id));
+      for (const id of [...app.cards.keys()]) if (!keep.has(id)) removeCard(id, null);
+    }
     for (const v of items) upsert(v);
     title();
+  }
+
+  // After a reset: re-list with backoff until it works or a snapshot arrives (which is
+  // authoritative and cancels this).
+  async function relist() {
+    const gen = ++app.relistGen;
+    let delay = 1000;
+    while (gen === app.relistGen && !app.leaving) {
+      const r = await listPending();
+      if (gen !== app.relistGen || app.leaving) return;
+      if (r) {
+        applyPending(r.items, r.complete);
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      delay = Math.min(delay * 2, 30000);
+    }
   }
 
   function onResolved(view) {
@@ -500,8 +570,9 @@
       const d = parse(e);
       if (!d || !Array.isArray(d.items)) return;
       setNotice('');
+      app.relistGen += 1; // a snapshot supersedes any re-list in progress
       setConn(d.mode === 'polling' ? 'polling' : 'live');
-      applyPending(d.items);
+      applyPending(d.items, true);
     });
     es.addEventListener('approval.created', (e) => {
       const v = parse(e);
@@ -511,10 +582,9 @@
       const v = parse(e);
       if (v) onResolved(v);
     });
-    es.addEventListener('reset', async () => {
+    es.addEventListener('reset', () => {
       setConn('reconnecting');
-      const items = await listPending();
-      if (items && !app.leaving) applyPending(items);
+      relist();
     });
     es.addEventListener('session_expired', () => {
       es.close();
@@ -626,6 +696,7 @@
     $('history-error').hidden = true;
     $('history-more').hidden = true;
     let shown = $('history-list').children.length;
+    let failed = false;
     // "all" has no server filter, so pending items are skipped; keep paging until something shows.
     for (let guard = 0; guard < 10; guard++) {
       const q = new URLSearchParams({ limit: '25' });
@@ -636,6 +707,7 @@
       if (r.status !== 200 || !r.body || !Array.isArray(r.body.items)) {
         $('history-error').textContent = 'Could not load history: ' + S((r.body && r.body.message) || r.status);
         $('history-error').hidden = false;
+        failed = true;
         break;
       }
       for (const v of r.body.items) {
@@ -648,7 +720,7 @@
     }
     h.loading = false;
     $('history-more').hidden = !h.cursor;
-    $('history-empty').hidden = shown > 0 || !!h.cursor;
+    $('history-empty').hidden = shown > 0 || !!h.cursor || failed;
   }
 
   function historyRow(v) {
@@ -662,8 +734,8 @@
     const sub = el('span', 'sub');
     const bits = [];
     if (v.resolution) bits.push('by ' + S(v.resolution));
-    if (v.decided_at) bits.push('decided ' + fmtTime(v.decided_at));
-    bits.push('requested ' + fmtTime(v.created_at));
+    if (v.decided_at) bits.push('decided ' + S(fmtTime(v.decided_at)));
+    bits.push('requested ' + S(fmtTime(v.created_at)));
     bits.push(S(v.channel_instance) + ' / ' + S(v.conversation_ref));
     sub.textContent = bits.join(' - ');
     li.append(left, badge, sub);
@@ -687,8 +759,15 @@
   async function logout() {
     $('logout').disabled = true;
     app.loggingOut = true;
-    await api('/auth/logout', { method: 'POST' });
-    goLogin(false);
+    const r = await api('/auth/logout', { method: 'POST' });
+    if (r.status === 204 || r.status === 401) {
+      goLogin(false);
+      return;
+    }
+    // Not signed out: say so and stay.
+    app.loggingOut = false;
+    $('logout').disabled = false;
+    setNotice('Could not sign out (the server did not answer). You are still signed in. Try again.');
   }
 
   async function start() {

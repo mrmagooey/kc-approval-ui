@@ -26,6 +26,13 @@ const live = new Set();
 process.on('exit', () => {
   for (const c of live) killGroup(c);
 });
+// A worker told to stop must not leave servers behind.
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    for (const c of live) killGroup(c);
+    process.exit(1);
+  });
+}
 function killGroup(child) {
   live.delete(child);
   try {
@@ -48,8 +55,14 @@ function start(procs, cmd, env, re) {
   };
   return new Promise((resolve, reject) => {
     const t = setTimeout(() => reject(new Error(`${cmd}: no ready line; saw ${lines.join(' | ')}`)), 20_000);
-    child.on('error', (e) => reject(new Error(`${cmd}: ${e.message}`)));
-    child.on('exit', (c) => reject(new Error(`${cmd} exited ${c}: ${lines.join(' | ')}`)));
+    child.on('error', (e) => {
+      clearTimeout(t);
+      reject(new Error(`${cmd}: ${e.message}`));
+    });
+    child.on('exit', (c) => {
+      clearTimeout(t);
+      reject(new Error(`${cmd} exited ${c}: ${lines.join(' | ')}`));
+    });
     readline.createInterface({ input: child.stdout }).on('line', (l) => {
       keep(l);
       const m = l.match(re);
@@ -84,25 +97,35 @@ async function startStack(opts = {}) {
       if (!r.ok) throw new Error(`control ${p}: ${r.status}`);
       return r.json();
     };
-    const port = await freePort();
-    const origin = `http://127.0.0.1:${port}`;
-    await start(
-      procs,
-      BIN('kc-approval-ui'),
-      {
-        KCA_BIND: `127.0.0.1:${port}`,
-        KCA_PUBLIC_ORIGIN: origin,
-        KCA_COORDINATOR_ADMIN_URL: fake.admin_url,
-        KCA_OIDC_ISSUER_URL: fake.idp_url,
-        KCA_OIDC_AUTHORIZE_URL: `${fake.idp_url}/authorize`,
-        KCA_OIDC_TOKEN_URL: `${fake.idp_url}/token`,
-        KCA_OIDC_CLIENT_ID: fake.idp_client_id,
-        RUST_LOG: 'warn,kc_approval_ui=info',
-        ...(opts.env || {}),
-      },
-      // tracing prints "listening" on stdout.
-      /listening/,
-    );
+    // A free port is picked, then released and bound by the UI; if something else takes it in
+    // between, the UI exits at once and is started again on another port.
+    let origin;
+    for (let attempt = 1; ; attempt++) {
+      const port = await freePort();
+      origin = `http://127.0.0.1:${port}`;
+      try {
+        await start(
+          procs,
+          BIN('kc-approval-ui'),
+          {
+            KCA_BIND: `127.0.0.1:${port}`,
+            KCA_PUBLIC_ORIGIN: origin,
+            KCA_COORDINATOR_ADMIN_URL: fake.admin_url,
+            KCA_OIDC_ISSUER_URL: fake.idp_url,
+            KCA_OIDC_AUTHORIZE_URL: `${fake.idp_url}/authorize`,
+            KCA_OIDC_TOKEN_URL: `${fake.idp_url}/token`,
+            KCA_OIDC_CLIENT_ID: fake.idp_client_id,
+            RUST_LOG: 'warn,kc_approval_ui=info',
+            ...(opts.env || {}),
+          },
+          // tracing prints "listening" on stdout.
+          /listening/,
+        );
+        break;
+      } catch (e) {
+        if (attempt >= 3 || !/cannot bind|in use/i.test(String(e.message))) throw e;
+      }
+    }
     return { origin, fake, control, controlGet, stop };
   } catch (e) {
     stop();

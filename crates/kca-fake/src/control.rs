@@ -3,7 +3,8 @@
 //! | endpoint | body | answers |
 //! |---|---|---|
 //! | `POST /control/add_user` | `{username?, password?, sub?}`: `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>` | `{user_id, username}` |
-//! | `POST /control/create_approval` | `{owner: username, tool, arguments, ttl_secs, reasons?, source?, rewritten_by?, turn_id?, channel_instance?, conversation_ref?}` | `{id, arguments_sha256}` |
+//! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, turn_id?, channel_instance?, conversation_ref?}`; `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
+//! | `POST /control/set_arguments` | `{id, arguments?, arguments_raw?}`: replaces a pending approval's arguments (as `create_approval` takes them) and recomputes its digest; 404 unknown, 409 not pending, 400 invalid | `{arguments_sha256}` |
 //! | `POST /control/resolve` | `{id, state, resolution}`: state one of approved, denied, expired, cancelled; resolution one of channel, api, admin, timeout, turn_cancelled, record_failed, coordinator_restart (else 400) | `{}` (409 if not pending) |
 //! | `POST /control/expire_token` | `{token}` | `{}` |
 //! | `POST /control/set_token_ttl` | `{ttl_ms}` for tokens issued from now on (default 1 h) | `{}` |
@@ -40,6 +41,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/control/add_user", post(add_user))
         .route("/control/create_approval", post(create_approval))
+        .route("/control/set_arguments", post(set_arguments))
         .route("/control/resolve", post(resolve))
         .route("/control/expire_token", post(expire_token))
         .route("/control/set_token_ttl", post(set_token_ttl))
@@ -95,7 +97,9 @@ async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
 struct CreateApproval {
     owner: String,
     tool: String,
+    #[serde(default)]
     arguments: Value,
+    arguments_raw: Option<String>,
     ttl_secs: Option<u64>,
     reasons: Option<Value>,
     source: Option<Value>,
@@ -106,13 +110,17 @@ struct CreateApproval {
 }
 
 async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response {
+    let (arguments, raw) = match parse_arguments(b.arguments, b.arguments_raw) {
+        Ok(x) => x,
+        Err(r) => return *r,
+    };
     let mut g = s.lock();
     let Some(owner) = g.users.iter().find(|u| u.username == b.owner).map(|u| u.id) else {
         return fail(StatusCode::NOT_FOUND, "unknown owner");
     };
     let now = g.next_created_at();
     let ttl = chrono::Duration::seconds(b.ttl_secs.unwrap_or(120) as i64);
-    let digest = canonical_digest(&b.arguments);
+    let digest = canonical_digest(&arguments);
     let a = Approval {
         id: Uuid::new_v4(),
         owner,
@@ -124,7 +132,8 @@ async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response
             .reasons
             .unwrap_or_else(|| json!([{"kind": "requires_approval"}])),
         rewritten_by: b.rewritten_by,
-        arguments: b.arguments,
+        arguments,
+        arguments_raw: raw,
         digest: digest.clone(),
         turn_id: b.turn_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
         channel_instance: b.channel_instance.unwrap_or_else(|| "web-1".into()),
@@ -138,6 +147,49 @@ async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response
     g.approvals.push(a);
     let _ = s.events.send(Ev::Created { owner, view });
     Json(json!({"id": id, "arguments_sha256": digest})).into_response()
+}
+
+/// The parsed arguments and the raw text to serve, from `arguments` / `arguments_raw`.
+fn parse_arguments(
+    args: Value,
+    raw: Option<String>,
+) -> Result<(Value, Option<String>), Box<Response>> {
+    match raw {
+        None => Ok((args, None)),
+        Some(r) => match serde_json::from_str::<Value>(&r) {
+            Ok(v) => Ok((v, Some(r))),
+            Err(_) => Err(Box::new(fail(
+                StatusCode::BAD_REQUEST,
+                "arguments_raw is not JSON",
+            ))),
+        },
+    }
+}
+
+#[derive(Deserialize)]
+struct SetArguments {
+    id: Uuid,
+    #[serde(default)]
+    arguments: Value,
+    arguments_raw: Option<String>,
+}
+
+async fn set_arguments(State(s): S, Json(b): Json<SetArguments>) -> Response {
+    let (arguments, raw) = match parse_arguments(b.arguments, b.arguments_raw) {
+        Ok(x) => x,
+        Err(r) => return *r,
+    };
+    let mut g = s.lock();
+    let Some(a) = g.approvals.iter_mut().find(|a| a.id == b.id) else {
+        return fail(StatusCode::NOT_FOUND, "unknown approval");
+    };
+    if a.state != "pending" {
+        return fail(StatusCode::CONFLICT, "not pending");
+    }
+    a.digest = canonical_digest(&arguments);
+    a.arguments = arguments;
+    a.arguments_raw = raw;
+    Json(json!({"arguments_sha256": a.digest})).into_response()
 }
 
 #[derive(Deserialize)]

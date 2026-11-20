@@ -18,7 +18,7 @@ test('C1 controls are escaped', () => {
   for (let cp = 0x80; cp <= 0x9f; cp++) {
     assert.equal(esc(String.fromCharCode(cp)), '\\u' + cp.toString(16).toUpperCase().padStart(4, '0'));
   }
-  assert.equal(esc(c(0xa0)), c(0xa0), 'no-break space is visible enough and left alone');
+  assert.equal(esc(c(0xa0)), '\\u00A0', 'no-break space is escaped too');
 });
 
 test('zero width and directional marks U+200B-U+200F', () => {
@@ -43,7 +43,7 @@ test('U+2060-U+2069, U+FEFF, U+061C', () => {
 });
 
 test('range edges: neighbours outside the ranges are untouched', () => {
-  for (const cp of [0x20, 0x7e, 0xa0, 0x2010, 0x2030, 0x205e, 0x206a, 0xfeff - 1, 0x061b, 0x061d]) {
+  for (const cp of [0x20, 0x7e, 0xa1, 0x2010, 0x2030, 0x205e, 0x206a, 0xfeff - 1, 0x061b, 0x061d]) {
     assert.equal(esc(String.fromCharCode(cp)), String.fromCharCode(cp), cp.toString(16));
   }
 });
@@ -255,4 +255,10 @@ test('parseApproval: no arguments, duplicate arguments, malformed, non-object', 
 test('a nested "arguments" key is not mistaken for the top-level one', () => {
   const r = R.parseApproval('{"x":{"arguments":1},"arguments":2}');
   assert.equal(r.args.tree.text, '2');
+});
+
+test('parseApproval refuses any duplicate top-level member', () => {
+  assert.equal(R.parseApproval('{"state":"pending","state":"approved"}').ok, false);
+  assert.equal(R.parseApproval('{"arguments_sha256":"a","arguments_sha256":"b","arguments":1}').ok, false);
+  assert.equal(R.parseApproval('{"a":{"x":1,"x":2},"arguments":{"y":1,"y":2}}').ok, true, 'nested duplicates are shown, not refused');
 });

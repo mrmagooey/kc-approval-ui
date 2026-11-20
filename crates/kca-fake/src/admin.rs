@@ -267,7 +267,7 @@ async fn get_one(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> Res
         .ok()
         .and_then(|id| g.approvals.iter().find(|a| a.id == id && a.owner == me));
     match found {
-        Some(a) => Json(a.view(true)).into_response(),
+        Some(a) => ([(header::CONTENT_TYPE, "application/json")], a.view_text()).into_response(),
         None => not_found(),
     }
 }

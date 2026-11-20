@@ -127,15 +127,46 @@ test('deny removes the card', async ({ page, stack }) => {
   await expect(T(page, 'history-state')).toHaveText('denied');
 });
 
-test('keyboard: Tab reaches Approve and Enter approves', async ({ page, stack }) => {
+test('keyboard: Enter approves, and focus moves to the next card, then to the page', async ({ page, stack }) => {
   await signIn(page, stack);
-  const a = await approval(stack);
-  const approve = card(page, a.id).getByTestId('approve');
+  const a = await approval(stack, { tool: 'first_made' });
+  await expect(card(page, a.id)).toBeVisible();
+  const b = await approval(stack, { tool: 'second_made' });
+  // Newest first: b is on top.
+  await expect(cards(page).first()).toHaveAttribute('data-id', b.id);
+  const approve = card(page, b.id).getByTestId('approve');
   await expect(approve).toBeEnabled();
   await approve.focus();
   await expect(approve).toBeFocused();
   await page.keyboard.press('Enter');
+  await expect(card(page, b.id)).toHaveCount(0);
+  await expect(card(page, a.id).getByTestId('tool')).toBeFocused();
+  await expect(T(page, 'toasts')).toContainText('Approved: second_made');
+  await expect(card(page, a.id).getByTestId('approve')).toBeEnabled();
+  await card(page, a.id).getByTestId('deny').focus();
+  await page.keyboard.press('Enter');
   await expect(cards(page)).toHaveCount(0);
+  await expect(page.locator('#main')).toBeFocused();
+});
+
+test('buttons and regions have distinct accessible names and disabled Approve says why', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { tool: 'tool_a', arguments: { big: 'x'.repeat(5000) } });
+  const b = await approval(stack, { tool: 'tool_b' });
+  await expect(card(page, b.id).getByTestId('approve')).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Approve tool_a' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Deny tool_a' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Approve tool_b' })).toBeEnabled();
+  await expect(page.getByRole('region', { name: 'Arguments tool_a' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Arguments tool_b' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'tool_a' })).toBeVisible();
+  const approveA = page.getByRole('button', { name: 'Approve tool_a' });
+  await expect(approveA).toBeDisabled();
+  await expect(approveA).toHaveAccessibleDescription(/Show all of every collapsed value/);
+  await page.getByRole('region', { name: 'Arguments tool_a' }).getByRole('button', { name: /show all/ }).click();
+  await expect(approveA).toBeEnabled();
+  await expect(approveA).toHaveAccessibleDescription('');
+  await expect(card(page, a.id).getByTestId('card-status')).toHaveAttribute('role', 'status');
 });
 
 test('a 202 shows "recorded, waiting" until the late resolve arrives', async ({ page, stack }) => {
@@ -151,16 +182,32 @@ test('a 202 shows "recorded, waiting" until the late resolve arrives', async ({ 
   await expect(T(page, 'toasts')).toContainText('Approved: files__delete');
 });
 
-test('a 202 that never resolves falls back to "check History" after 30 s', async ({ page, stack }) => {
+test('a 202 that never resolves gives the card back after 30 s and Check again re-fetches', async ({ page, stack }) => {
   await page.clock.install();
   await signIn(page, stack);
   await stack.control('/control/set_decision_delay', { ms: 600000 });
   const a = await approval(stack, { ttl_secs: 3600 });
   const c = card(page, a.id);
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  let gets = 0;
+  page.on('request', (r) => {
+    if (r.method() === 'GET' && r.url().endsWith(`/api/approvals/${a.id}`)) gets += 1;
+  });
   await c.getByTestId('approve').click();
   await expect(c.getByTestId('card-status')).toContainText('Recorded, waiting for confirmation');
+  await expect(c.getByTestId('approve')).toBeDisabled();
   await page.clock.fastForward(31_000);
   await expect(c.getByTestId('card-status')).toContainText('Decision sent; check History');
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await expect(c.getByTestId('deny')).toBeEnabled();
+  // A snapshot that still lists it as pending does not lock it again.
+  await stack.control('/control/emit_reset');
+  await expect(T(page, 'conn')).toHaveText('live');
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await c.getByTestId('recheck').click();
+  await expect.poll(() => gets).toBe(1);
+  await expect(c.getByTestId('card-status')).toContainText('Still pending');
+  await expect(c.getByTestId('approve')).toBeEnabled();
 });
 
 test('409 not_pending shows "already <state>" and removes the card', async ({ page, stack }) => {
@@ -181,21 +228,8 @@ test('409 arguments_mismatch re-fetches, re-renders the new arguments, holds App
   const a = await approval(stack);
   const c = card(page, a.id);
   await expect(c.getByTestId('approve')).toBeEnabled();
-  const NEW_SHA = 'f'.repeat(64);
-  // From now on the detail GET answers with changed arguments, one of them over 4 KiB.
-  let gets = 0;
-  await page.route(`**/api/approvals/${a.id}`, async (route) => {
-    gets += 1;
-    const meta = await (await route.fetch()).json();
-    meta.arguments_sha256 = NEW_SHA;
-    meta.arguments = { path: '/data/CHANGED', blob: 'B'.repeat(5000) };
-    await route.fulfill({ json: meta });
-  });
-  await stack.control('/control/fail_next', {
-    path: `/v1/approvals/${a.id}/decision`,
-    status: 409,
-    body: { code: 'arguments_mismatch', message: 'digest differs', field: 'arguments_sha256' },
-  });
+  // The arguments change upstream behind the card's back (no event is sent for that).
+  await stack.control('/control/set_arguments', { id: a.id, arguments: { path: '/data/CHANGED', blob: 'B'.repeat(5000) } });
   const posted = [];
   page.on('request', (r) => {
     if (r.method() === 'POST' && r.url().endsWith('/decision')) posted.push(r.postDataJSON());
@@ -203,7 +237,6 @@ test('409 arguments_mismatch re-fetches, re-renders the new arguments, holds App
   const clickedAt = Date.now();
   await c.getByTestId('approve').click();
   await expect(c.getByTestId('card-status')).toContainText('Arguments changed, review again');
-  await expect.poll(() => gets).toBe(1);
   await expect(c.getByTestId('args')).toContainText('/data/CHANGED');
   await expect(c.getByTestId('args')).not.toContainText('/data/old.csv');
   await expect(c.getByTestId('expand')).toHaveText('show all (5000 bytes)');
@@ -214,9 +247,12 @@ test('409 arguments_mismatch re-fetches, re-renders the new arguments, holds App
   await expect(c.getByTestId('approve')).toBeEnabled();
   expect(Date.now() - clickedAt).toBeGreaterThanOrEqual(1900);
   await c.getByTestId('approve').click();
-  await expect.poll(() => posted.length).toBe(2);
+  await expect(cards(page)).toHaveCount(0);
+  await expect(T(page, 'toasts')).toContainText('Approved: files__delete');
+  expect(posted).toHaveLength(2);
   expect(posted[0].arguments_sha256).toBe(a.arguments_sha256);
-  expect(posted[1]).toEqual({ decision: 'approve', arguments_sha256: NEW_SHA });
+  expect(posted[1].arguments_sha256).not.toBe(a.arguments_sha256);
+  expect(posted[1].decision).toBe('approve');
 });
 
 test('409 not_pending with state pending waits for the confirmation; a missing state does not print "undefined"', async ({ page, stack }) => {
@@ -246,35 +282,30 @@ test('409 not_pending with state pending waits for the confirmation; a missing s
   await expect(T(page, 'toasts')).not.toContainText('undefined');
 });
 
-test('numbers and members are shown exactly as sent', async ({ page, stack }) => {
+test('numbers and members are shown exactly as sent (fake -> UI -> browser)', async ({ page, stack }) => {
   await signIn(page, stack);
-  const a = await approval(stack);
-  const c = card(page, a.id);
-  await expect(c.getByTestId('approve')).toBeEnabled();
-  await c.getByTestId('approve').scrollIntoViewIfNeeded();
-  // A second card whose detail GET carries lexemes a JS parse would change.
-  const b = await approval(stack, { tool: 'exact' });
-  await page.route(`**/api/approvals/${b.id}`, async (route) => {
-    const meta = await (await route.fetch()).json();
-    meta.arguments = '@@ARGS@@';
-    const body = JSON.stringify(meta).replace(
-      '"@@ARGS@@"',
-      '{"big":9007199254740993,"price":1.10,"z":-0,"e":1E+2,"huge":1e999,"u":18446744073709551615,"2":"a","1":"b","1":"dup"}',
-    );
-    await route.fulfill({ status: 200, contentType: 'application/json', body });
+  const a = await stack.control('/control/create_approval', {
+    owner: 'alice',
+    tool: 'exact',
+    ttl_secs: 120,
+    arguments_raw:
+      '{"big":9007199254740993,"price":1.10,"z":-0,"e":1E+2,"u":18446744073709551615,"2":"a","1":"b","1":"dup"}',
   });
-  await page.reload();
-  const e = card(page, b.id);
-  const args = e.getByTestId('args');
+  const c = card(page, a.id);
+  const args = c.getByTestId('args');
   await expect(args).toContainText('"big": 9007199254740993');
   const text = await args.evaluate((n) => n.textContent);
-  for (const lexeme of ['9007199254740993', '1.10', '-0', '1E+2', '1e999', '18446744073709551615']) {
+  for (const lexeme of ['9007199254740993', '1.10', '-0', '1E+2', '18446744073709551615']) {
     expect(text).toContain(': ' + lexeme);
   }
   expect(text).not.toContain('9007199254740992');
   // Wire order, duplicates kept.
   expect(text.indexOf('"2"')).toBeLessThan(text.indexOf('"1"'));
   expect(text.match(/"1":/g)).toHaveLength(2);
+  // And it can be approved: the digest the UI sends is the one it was given.
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await c.getByTestId('approve').click();
+  await expect(cards(page)).toHaveCount(0);
 });
 
 test('a decision whose answer is lost says it may not have been recorded', async ({ page, stack }) => {
@@ -649,4 +680,36 @@ test('too many tabs: the refused stream shows a message and recovers when a slot
   } finally {
     for (const r of held) r.destroy();
   }
+});
+
+test('a failed re-list after a reset does not break the stream', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id)).toBeVisible();
+  await stack.control('/control/fail_next', { path: '/v1/approvals', status: 500 });
+  await stack.control('/control/emit_reset');
+  await expect(T(page, 'conn')).toHaveText('live');
+  await expect(card(page, a.id)).toBeVisible();
+});
+
+test('the empty message waits for the first snapshot', async ({ page, stack }) => {
+  await addUser(stack);
+  await stack.control('/control/set_stream_delay', { ms: 1500 });
+  await page.goto('/login');
+  await T(page, 'username').fill('alice');
+  await T(page, 'password').fill(PASSWORD);
+  await T(page, 'login-submit').click();
+  await expect(T(page, 'me')).toHaveText('alice');
+  await expect(T(page, 'empty')).toBeHidden();
+  await expect(T(page, 'conn')).toHaveText('live');
+  await expect(T(page, 'empty')).toBeVisible();
+});
+
+test('a failed logout keeps the user on the page with an error', async ({ page, stack }) => {
+  await signIn(page, stack);
+  await page.route('**/auth/logout', (route) => route.abort());
+  await T(page, 'logout').click();
+  await expect(T(page, 'notice')).toContainText('Could not sign out');
+  await expect(page).toHaveURL(/\/$/);
+  await expect(T(page, 'logout')).toBeEnabled();
 });
