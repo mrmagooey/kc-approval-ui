@@ -4,7 +4,7 @@
 
 - Tool-call rationale: shows the model's stated reason (`rationale`, string or null, absent on older cores) on pending
   cards and in history, labelled unverified and escaped like all other server text. A later event without the field keeps
-  a reason already shown; an explicit null clears it. `kca-fake` gains an optional `rationale` and `/control/emit_created`.
+  a reason already shown; an explicit null clears it. `kca-fake` gains an optional `rationale` and `/control/set_rationale`.
 
 First release.
 

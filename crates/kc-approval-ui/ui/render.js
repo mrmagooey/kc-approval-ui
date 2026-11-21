@@ -289,22 +289,20 @@
     }
   }
 
-  // Merges an incoming approval object over what a card already holds. Rule for every update
-  // path (list, snapshot, approval.created, detail GET): a member that is ABSENT from the
-  // incoming object means "this event does not say", so the held value stays (an older core
-  // never sends `rationale`, and a thinner event must not wipe what the detail already showed);
-  // a member that is present, including an explicit null, replaces the held value.
+  // Shallow-merges an incoming approval object over what a card already holds, for ALL fields
+  // (list, snapshot, approval.created, detail GET). A member absent from the incoming object
+  // means "this event does not say", so the held value stays (an older core never sends
+  // `rationale`, and a thinner event must not wipe what is shown); a member that is present,
+  // including an explicit null, replaces the held value.
   function mergeView(held, incoming) {
-    const out = { ...held };
-    for (const k of Object.keys(incoming || {})) out[k] = incoming[k];
-    return out;
+    return { ...held, ...(incoming || {}) };
   }
 
-  // The rationale as a string, or null when absent, null or not a string. It is untrusted model
+  // The rationale as a string, or null when absent, null, blank or not a string. It is untrusted model
   // text: callers still pass it through escapeInvisible and insert it as text only.
   function rationaleOf(view) {
     const r = view && view.rationale;
-    return typeof r === 'string' && r !== '' ? r : null;
+    return typeof r === 'string' && r.trim() !== '' ? r : null;
   }
 
   return {

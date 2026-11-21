@@ -147,18 +147,30 @@
   // The model's own statement of why it made the call. UNTRUSTED: a prompt-injected model can
   // lie here, so it is labelled unverified, set apart from system-supplied rows, escaped by S()
   // and inserted as text only. The arguments below remain the authority.
+  const RAT_CARD_MAX = 500; // core caps at 500; defence in depth
+  const RAT_HIST_MAX = 80;
+  const clip = (t, n) => {
+    const cps = Array.from(t);
+    return cps.length > n ? cps.slice(0, n).join('') + '\u2026' : t;
+  };
+
   function rationaleRow(card) {
     const text = R.rationaleOf(card.view);
     const dt = el('dt', 'rat-label', "Assistant's stated reason (unverified)");
     dt.id = 'ratlabel-' + card.id;
     const hint = el('small', 'rat-hint', 'Written by the assistant; check the arguments below.');
     hint.id = 'rathint-' + card.id;
-    const val = el('blockquote', text === null ? 'rat rat-none' : 'rat', text === null ? 'No reason given' : '\u201c' + S(text) + '\u201d');
+    const val = el('blockquote', text === null ? 'rat rat-none' : 'rat', text === null ? 'No reason given' : '\u201c' + S(clip(text, RAT_CARD_MAX)) + '\u201d');
     val.setAttribute('data-testid', 'rationale');
+    if (text !== null) {
+      // Bounded height, so a long text cannot push the arguments and buttons away; the box is
+      // focusable so keyboard users can scroll it.
+      val.tabIndex = 0;
+      val.setAttribute('role', 'region');
+      val.setAttribute('aria-labelledby', dt.id);
+      val.setAttribute('aria-describedby', hint.id);
+    }
     const dd = el('dd', 'rat-dd');
-    dd.setAttribute('role', 'group');
-    dd.setAttribute('aria-labelledby', dt.id);
-    dd.setAttribute('aria-describedby', hint.id);
     dd.append(val, hint);
     card.meta.append(dt, dd);
   }
@@ -768,9 +780,17 @@
     sub.textContent = bits.join(' - ');
     const text = R.rationaleOf(v);
     if (text !== null) {
-      const rat = el('span', 'rat-hist', '\u201c' + S(text) + '\u201d');
+      // Short: plain text. Long: a native disclosure (keyboard and touch friendly) whose summary
+      // is clipped and whose body shows the whole text.
+      const full = 'Unverified reason: \u201c' + S(text) + '\u201d';
+      let rat;
+      if (Array.from(text).length <= RAT_HIST_MAX) {
+        rat = el('span', 'rat-hist', full);
+      } else {
+        rat = el('details', 'rat-hist');
+        rat.append(el('summary', null, 'Unverified reason: \u201c' + S(clip(text, RAT_HIST_MAX)) + '\u201d'), el('p', 'rat-full', full));
+      }
       rat.setAttribute('data-testid', 'history-rationale');
-      rat.title = "Assistant's stated reason (unverified): " + S(text);
       li.append(left, badge, rat, sub);
     } else li.append(left, badge, sub);
     return li;

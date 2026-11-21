@@ -275,7 +275,13 @@ test('mergeView: absent keeps the held value, explicit null and strings replace 
 
 test('rationaleOf: only a non-empty string counts', () => {
   assert.equal(R.rationaleOf({ rationale: 'why' }), 'why');
-  for (const v of [{}, { rationale: null }, { rationale: '' }, { rationale: 5 }, { rationale: {} }, null, undefined]) {
+  for (const v of [{}, { rationale: null }, { rationale: '' }, { rationale: '  \t ' }, { rationale: 5 }, { rationale: {} }, null, undefined]) {
     assert.equal(R.rationaleOf(v), null);
   }
+});
+
+test('mergeView does not let a __proto__ member change the prototype', () => {
+  const out = R.mergeView({ a: 1 }, JSON.parse('{"__proto__": {"x": 1}}'));
+  assert.equal(Object.getPrototypeOf(out), Object.prototype);
+  assert.equal(out.x, undefined);
 });

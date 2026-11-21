@@ -1473,3 +1473,20 @@ async fn rationale_is_omitted_unless_given_and_null_is_explicit() {
     assert_eq!(st, 200);
     assert_eq!(b["rationale"], "to tidy up");
 }
+
+#[tokio::test]
+async fn set_rationale_changes_or_omits_it_and_answers_404_and_409() {
+    let (f, tok) = setup().await;
+    let (st, _) = ctl_raw(&f, "set_rationale", json!({"id": uuid::Uuid::new_v4()})).await;
+    assert_eq!(st, 404);
+    let (id, _) = create(&f, "alice", json!({}), 600).await;
+    ctl(&f, "set_rationale", json!({"id": id, "rationale": "x"})).await;
+    let (_, d) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
+    assert_eq!(d["rationale"], "x");
+    ctl(&f, "set_rationale", json!({"id": id})).await;
+    let (_, d) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
+    assert!(d.get("rationale").is_none());
+    ctl(&f, "resolve", json!({"id": id, "state": "denied", "resolution": "api"})).await;
+    let (st, _) = ctl_raw(&f, "set_rationale", json!({"id": id})).await;
+    assert_eq!(st, 409);
+}

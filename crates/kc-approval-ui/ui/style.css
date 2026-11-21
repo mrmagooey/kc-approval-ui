@@ -97,17 +97,20 @@ main { max-width: 860px; margin: 0 auto; padding: 16px; }
 .meta { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 10px 0; font-size: 0.9rem; }
 .meta dt { color: var(--muted); }
 .meta dd { margin: 0; overflow-wrap: anywhere; }
-.meta .rat-dd { font-size: 1rem; }
 .rat {
   margin: 0; padding: 6px 10px; background: var(--quote-bg); border-left: 4px solid var(--quote-bar);
   border-radius: 0 6px 6px 0; font-style: italic; overflow-wrap: anywhere;
+  max-height: 8em; overflow: auto;
 }
 .rat-none { background: none; border-left-color: var(--border); color: var(--muted); }
 .rat-hint { display: block; margin-top: 2px; color: var(--muted); font-size: 0.8rem; }
 .history .rat-hist {
   grid-column: 1 / -1; font-style: italic; border-left: 3px solid var(--quote-bar); padding-left: 8px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  font-size: 0.9rem; min-width: 0; overflow-wrap: anywhere;
 }
+.history details.rat-hist summary { cursor: pointer; min-height: 24px; }
+.history details.rat-hist:not([open]) summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.history .rat-full { margin: 4px 0 0; max-height: 10em; overflow: auto; }
 .reasons { margin: 8px 0; padding-left: 20px; font-size: 0.92rem; }
 .args-label { font-size: 0.85rem; color: var(--muted); margin-top: 10px; }
 .json {
