@@ -16,7 +16,10 @@ const need = (n) => {
 const T = (page, id) => page.getByTestId(id);
 
 // The exact message of structured_approvals.rs (GET_CALL): the fake LLM turns it into a call of http_get.
-const GET_CALL = 'CALL_TOOL:http_get:{"path":"/get"}';
+// The model's stated reason rides in the call (fake-llm passes the input through); core strips it before the tool and
+// exposes it as the approval's `rationale`.
+const REASON = 'to check the smoke path';
+const GET_CALL = `CALL_TOOL:http_get:{"path":"/get","kubeclaw_rationale":"${REASON}"}`;
 
 // The SSE body of POST /message: `data: <json>` events separated by blank lines.
 function sseEvents(body) {
@@ -90,6 +93,9 @@ test('a real tool call is approved in the UI and the turn completes', async ({ p
   await expect(card).toHaveCount(1, { timeout: 60_000 });
   await expect(card.getByTestId('tool')).toHaveText('http_get');
   await expect(card.getByTestId('args')).toContainText('"path": "/get"');
+  // The reason is shown, quoted, and is NOT among the arguments the tool will receive.
+  await expect(card.getByTestId('rationale')).toHaveText(`\u201c${REASON}\u201d`);
+  await expect(card.getByTestId('args')).not.toContainText('kubeclaw_rationale');
   await expect(card.getByTestId('meta')).toContainText('sha256:');
   await expect(card.getByTestId('countdown')).toContainText('expires in');
   await expect(card.getByTestId('approve')).toBeEnabled();

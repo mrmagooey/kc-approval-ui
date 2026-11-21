@@ -289,7 +289,33 @@
     }
   }
 
+  // Shallow-merges an incoming approval object over what a card already holds, for ALL fields
+  // (list, snapshot, approval.created, detail GET). A member absent from the incoming object
+  // means "this event does not say", so the held value stays (an older core never sends
+  // `rationale`, and a thinner event must not wipe what is shown); a member that is present,
+  // including an explicit null, replaces the held value.
+  function mergeView(held, incoming) {
+    return { ...held, ...(incoming || {}) };
+  }
+
+  // The rationale as a string, or null when absent, null, blank or not a string. It is untrusted model
+  // text: callers still pass it through escapeInvisible and insert it as text only.
+  function rationaleOf(view) {
+    const r = view && view.rationale;
+    return typeof r === 'string' && r.trim() !== '' ? r : null;
+  }
+
+  // Clips to at most `n` code points (never splitting a surrogate pair) and marks a clip with an
+  // ellipsis.
+  function clip(t, n) {
+    const cps = Array.from(t);
+    return cps.length > n ? cps.slice(0, n).join('') + '\u2026' : t;
+  }
+
   return {
+    clip,
+    mergeView,
+    rationaleOf,
     COLLAPSE_BYTES,
     MAX_DEPTH,
     MAX_NODES,

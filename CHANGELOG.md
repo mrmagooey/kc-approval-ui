@@ -2,6 +2,10 @@
 
 ## Unreleased / 0.1.0
 
+- Tool-call rationale: shows the model's stated reason (`rationale`, string or null, absent on older cores) on pending
+  cards and in history, labelled unverified and escaped like all other server text. A later event without the field keeps
+  a reason already shown; an explicit null clears it. `kca-fake` gains an optional `rationale` and `/control/set_rationale`.
+
 First release.
 
 - Backend-for-frontend `kc-approval-ui` (Rust, axum 0.7) with an embedded vanilla-JS UI: pending approvals live, full

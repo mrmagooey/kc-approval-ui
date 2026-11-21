@@ -144,12 +144,41 @@
     dl.append(el('dt', null, k), el('dd', null, v));
   }
 
+  // The model's own statement of why it made the call. UNTRUSTED: a prompt-injected model can
+  // lie here, so it is labelled unverified, set apart from system-supplied rows, escaped by S()
+  // and inserted as text only. The arguments below remain the authority.
+  const RAT_CARD_MAX = 500; // core caps at 500; defence in depth
+  const RAT_HIST_MAX = 80;
+  const clip = R.clip;
+
+  function rationaleRow(card) {
+    const text = R.rationaleOf(card.view);
+    const dt = el('dt', 'rat-label', "Assistant's stated reason (unverified)");
+    dt.id = 'ratlabel-' + card.id;
+    const hint = el('small', 'rat-hint', 'Written by the assistant; check the arguments below.');
+    hint.id = 'rathint-' + card.id;
+    const val = el('blockquote', text === null ? 'rat rat-none' : 'rat', text === null ? 'No reason given' : '\u201c' + S(clip(text, RAT_CARD_MAX)) + '\u201d');
+    val.setAttribute('data-testid', 'rationale');
+    if (text !== null) {
+      // Bounded height, so a long text cannot push the arguments and buttons away; the box is
+      // focusable so keyboard users can scroll it.
+      val.tabIndex = 0;
+      val.setAttribute('role', 'region');
+      val.setAttribute('aria-labelledby', dt.id);
+      val.setAttribute('aria-describedby', hint.id);
+    }
+    const dd = el('dd', 'rat-dd');
+    dd.append(val, hint);
+    card.meta.append(dt, dd);
+  }
+
   function renderMeta(card) {
     const v = card.view;
     card.title.textContent = S(v.tool);
     card.approve.setAttribute('aria-label', 'Approve ' + S(v.tool));
     card.deny.setAttribute('aria-label', 'Deny ' + S(v.tool));
     card.meta.replaceChildren();
+    rationaleRow(card);
     row(card.meta, 'Source', sourceText(v.source));
     row(card.meta, 'Conversation', S(v.conversation_ref));
     row(card.meta, 'Channel', S(v.channel_instance));
@@ -358,7 +387,7 @@
     if (!view || view.state !== 'pending') return;
     const have = app.cards.get(view.id);
     if (have) {
-      have.view = { ...have.view, ...view };
+      have.view = R.mergeView(have.view, view);
       renderMeta(have);
       // The arguments changed under the card: review the new ones.
       if (have.loaded && !have.inflight && view.arguments_sha256 && have.detail && view.arguments_sha256 !== have.detail.arguments_sha256) {
@@ -433,7 +462,7 @@
       } else {
         card.detail = p.meta;
         card.analysis = p.args;
-        card.view = { ...card.view, ...p.meta };
+        card.view = R.mergeView(card.view, p.meta);
         card.loaded = true;
         renderMeta(card);
         renderArgs(card);
@@ -746,7 +775,23 @@
     bits.push('requested ' + S(fmtTime(v.created_at)));
     bits.push(S(v.channel_instance) + ' / ' + S(v.conversation_ref));
     sub.textContent = bits.join(' - ');
-    li.append(left, badge, sub);
+    const text = R.rationaleOf(v);
+    if (text !== null) {
+      // Short: plain text. Long: a native disclosure (keyboard and touch friendly). The label
+      // is only in the summary; the clipped preview hides when open, and the body has the whole
+      // text.
+      let rat;
+      if (Array.from(text).length <= RAT_HIST_MAX) {
+        rat = el('span', 'rat-hist', 'Unverified reason: \u201c' + S(text) + '\u201d');
+      } else {
+        rat = el('details', 'rat-hist');
+        const sum = el('summary', null, 'Unverified reason');
+        sum.append(el('span', 'preview', ' \u201c' + S(clip(text, RAT_HIST_MAX)) + '\u201d'));
+        rat.append(sum, el('p', 'rat-full', '\u201c' + S(text) + '\u201d'));
+      }
+      rat.setAttribute('data-testid', 'history-rationale');
+      li.append(left, badge, rat, sub);
+    } else li.append(left, badge, sub);
     return li;
   }
 

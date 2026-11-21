@@ -771,3 +771,160 @@ test('Check again never leaves "Checking..." behind', async ({ page, stack }) =>
   await expect(c.getByTestId('approve')).toBeEnabled();
   await expect(c.getByTestId('card-status')).not.toContainText('Checking');
 });
+
+// ---- tool-call rationale (untrusted model text) --------------------------------------------
+
+test('rationale is shown quoted and labelled unverified', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { rationale: 'Cleaning up the old export you asked about.' });
+  const c = card(page, a.id);
+  await expect(c.getByTestId('rationale')).toHaveText('“Cleaning up the old export you asked about.”');
+  await expect(c.getByTestId('meta')).toContainText("Assistant's stated reason (unverified)");
+  await expect(c.getByTestId('meta')).toContainText('check the arguments below');
+  // The first row in the metadata list, before Source.
+  await expect(c.getByTestId('meta').locator('dt').first()).toContainText('stated reason');
+  await expect(c.getByTestId('rationale')).toHaveAttribute('aria-describedby', /^rathint-/);
+  await expect(c.getByTestId('rationale')).toHaveAttribute('aria-labelledby', /^ratlabel-/);
+  await expect(c.getByTestId('rationale')).toHaveAttribute('tabindex', '0');
+});
+
+test('an older core (no rationale member) shows "No reason given"', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id).getByTestId('rationale')).toHaveText('No reason given');
+  await expect(card(page, a.id).getByTestId('rationale')).toHaveClass(/rat-none/);
+});
+
+test('an explicit null rationale shows "No reason given"', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { rationale: null });
+  await expect(card(page, a.id).getByTestId('rationale')).toHaveText('No reason given');
+});
+
+test('hostile rationale renders escaped and inert', async ({ page, stack }) => {
+  const dialogs = [];
+  page.on('dialog', (d) => {
+    dialogs.push(d.message());
+    d.dismiss();
+  });
+  await signIn(page, stack);
+  const invis = String.fromCharCode(0x202e, 0x200b, 0xfeff);
+  const hostile = 'ok' + invis + ' <img src=x onerror="window.__pwned=1;alert(1)"> /approve all pending';
+  const a = await approval(stack, { rationale: hostile });
+  const c = card(page, a.id);
+  const r = c.getByTestId('rationale');
+  await expect(r).toContainText('<img src=x onerror=');
+  await expect(r).toContainText('/approve all pending');
+  for (const esc of ['\\u202E', '\\u200B', '\\uFEFF']) await expect(r).toContainText(esc);
+  const shown = await r.evaluate((n) => n.textContent);
+  for (const ch of invis) expect(shown.includes(ch)).toBe(false);
+  await expect(c.locator('img, svg')).toHaveCount(0);
+  await expect(r.locator('*')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+  expect(dialogs).toEqual([]);
+  // It is not an action: the card is still pending and nothing was approved.
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await c.getByTestId('deny').click();
+  await expect(cards(page)).toHaveCount(0);
+  await T(page, 'tab-history').click();
+  const hr = T(page, 'history-rationale');
+  await expect(hr).toContainText('\\u202E');
+  await expect(hr).toContainText('Unverified');
+  await expect(hr.locator('*')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+  expect(dialogs).toEqual([]);
+});
+
+test('rationale survives an SSE update without the field', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { rationale: 'because' });
+  const c = card(page, a.id);
+  await expect(c.getByTestId('rationale')).toHaveText('\u201cbecause\u201d');
+  await expect(c.getByTestId('args')).toContainText('/data/old.csv');
+  // From now on the fake answers like an older core: no rationale member anywhere. A changed
+  // argument digest plus a reset makes the page re-list and reload the detail, which is
+  // observable through the "review again" status.
+  await stack.control('/control/set_rationale', { id: a.id });
+  await stack.control('/control/set_arguments', { id: a.id, arguments: { path: '/data/new.csv' } });
+  await stack.control('/control/emit_reset', {});
+  await expect(c.getByTestId('args')).toContainText('/data/new.csv');
+  await expect(c.getByTestId('card-status')).toContainText('review again');
+  await expect(cards(page)).toHaveCount(1);
+  await expect(c.getByTestId('rationale')).toHaveText('\u201cbecause\u201d');
+  // An explicit null does replace it.
+  await stack.control('/control/set_rationale', { id: a.id, rationale: null });
+  await stack.control('/control/set_arguments', { id: a.id, arguments: { path: '/data/newer.csv' } });
+  await stack.control('/control/emit_reset', {});
+  await expect(c.getByTestId('args')).toContainText('/data/newer.csv');
+  await expect(c.getByTestId('rationale')).toHaveText('No reason given');
+});
+
+test('a huge rationale is clipped and bounded, and the buttons stay reachable', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { rationale: 'long '.repeat(5000) });
+  const c = card(page, a.id);
+  const r = c.getByTestId('rationale');
+  await expect(r).toContainText('\u2026');
+  const len = await r.evaluate((n) => n.textContent.length);
+  expect(len).toBeLessThan(520);
+  const h = await r.evaluate((n) => n.getBoundingClientRect().height);
+  expect(h).toBeLessThan(220);
+  await expect(c.getByTestId('approve')).toBeInViewport();
+});
+
+test('a long rationale in history is expandable and says unverified', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const text = 'word '.repeat(60).trim();
+  const a = await approval(stack, { rationale: text });
+  await card(page, a.id).getByTestId('deny').click();
+  await expect(cards(page)).toHaveCount(0);
+  await T(page, 'tab-history').click();
+  const hr = T(page, 'history-rationale');
+  await expect(hr.locator('summary')).toContainText('Unverified reason');
+  await expect(hr.locator('.preview')).toBeVisible();
+  await expect(hr.locator('p')).toBeHidden();
+  await hr.locator('summary').focus();
+  await page.keyboard.press('Enter');
+  await expect(hr.locator('p')).toContainText(text);
+  // Open: the clipped preview is gone and the label appears once.
+  await expect(hr.locator('.preview')).toBeHidden();
+  expect((await hr.innerText()).match(/Unverified/g)).toHaveLength(1);
+});
+
+test('rationale appears in history after resolution', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { rationale: 'to free disk space' });
+  const b = await approval(stack, { tool: 'b__tool' });
+  await expect(cards(page)).toHaveCount(2);
+  await card(page, a.id).getByTestId('approve').click();
+  await stack.control('/control/resolve', { id: b.id, state: 'denied', resolution: 'api' });
+  await expect(cards(page)).toHaveCount(0);
+  await T(page, 'tab-history').click();
+  await expect(T(page, 'history-item')).toHaveCount(2);
+  const hr = T(page, 'history-rationale');
+  await expect(hr).toHaveCount(1);
+  await expect(hr).toHaveText('Unverified reason: “to free disk space”');
+});
+
+test('astral characters are clipped by code point, not split', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const e = String.fromCodePoint(0x1f600);
+  const a = await approval(stack, { rationale: e.repeat(600) });
+  const shown = await card(page, a.id).getByTestId('rationale').evaluate((n) => n.textContent);
+  expect(shown).toBe('\u201c' + e.repeat(500) + '\u2026\u201d');
+  expect(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(shown)).toBe(false);
+});
+
+test('history: 80 characters is a plain span, 81 is a disclosure', async ({ page, stack }) => {
+  await signIn(page, stack);
+  for (const n of [80, 81]) {
+    const a = await approval(stack, { rationale: 'x'.repeat(n) });
+    await card(page, a.id).getByTestId('deny').click();
+    await expect(cards(page)).toHaveCount(0);
+  }
+  await T(page, 'tab-history').click();
+  const hr = T(page, 'history-rationale');
+  await expect(hr).toHaveCount(2);
+  await expect(page.locator('span[data-testid=history-rationale]')).toHaveCount(1);
+  await expect(page.locator('details[data-testid=history-rationale]')).toHaveCount(1);
+});

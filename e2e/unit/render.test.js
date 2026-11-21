@@ -262,3 +262,35 @@ test('parseApproval refuses any duplicate top-level member', () => {
   assert.equal(R.parseApproval('{"arguments_sha256":"a","arguments_sha256":"b","arguments":1}').ok, false);
   assert.equal(R.parseApproval('{"a":{"x":1,"x":2},"arguments":{"y":1,"y":2}}').ok, true, 'nested duplicates are shown, not refused');
 });
+
+test('mergeView: absent keeps the held value, explicit null and strings replace it', () => {
+  const held = { id: 'a', rationale: 'first', tool: 't' };
+  assert.equal(R.mergeView(held, { id: 'a', tool: 't2' }).rationale, 'first');
+  assert.equal(R.mergeView(held, { id: 'a', tool: 't2' }).tool, 't2');
+  assert.equal(R.mergeView(held, { rationale: null }).rationale, null);
+  assert.equal(R.mergeView(held, { rationale: 'second' }).rationale, 'second');
+  assert.equal(held.rationale, 'first', 'the held object is not mutated');
+  assert.deepEqual(R.mergeView({ a: 1 }, undefined), { a: 1 });
+});
+
+test('rationaleOf: only a non-empty string counts', () => {
+  assert.equal(R.rationaleOf({ rationale: 'why' }), 'why');
+  for (const v of [{}, { rationale: null }, { rationale: '' }, { rationale: '  \t ' }, { rationale: 5 }, { rationale: {} }, null, undefined]) {
+    assert.equal(R.rationaleOf(v), null);
+  }
+});
+
+test('mergeView does not let a __proto__ member change the prototype', () => {
+  const out = R.mergeView({ a: 1 }, JSON.parse('{"__proto__": {"x": 1}}'));
+  assert.equal(Object.getPrototypeOf(out), Object.prototype);
+  assert.equal(out.x, undefined);
+});
+
+test('clip counts code points, never splits a pair, and marks a clip', () => {
+  const e = '\u{1F600}';
+  assert.equal(R.clip(e.repeat(500), 500), e.repeat(500));
+  assert.equal(R.clip(e.repeat(501), 500), e.repeat(500) + '\u2026');
+  assert.equal(R.clip('a'.repeat(80), 80), 'a'.repeat(80));
+  assert.equal(R.clip('a'.repeat(81), 80), 'a'.repeat(80) + '\u2026');
+  assert.equal(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(R.clip(e.repeat(600), 500)), false);
+});
