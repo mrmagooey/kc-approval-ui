@@ -3,7 +3,8 @@
 //! | endpoint | body | answers |
 //! |---|---|---|
 //! | `POST /control/add_user` | `{username?, password?, sub?}`: `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>` | `{user_id, username}` |
-//! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, turn_id?, channel_instance?, conversation_ref?}`; `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
+//! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, rationale?, turn_id?, channel_instance?, conversation_ref?}`; `rationale` is a string or an explicit `null`, and is left out of every JSON when not given (an older core); `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
+//! | `POST /control/emit_created` | `{id, omit_rationale?: bool}`: re-sends `approval.created` for a pending approval (an update on the stream); with `omit_rationale` the event has no `rationale` member | `{}` (404 unknown, 409 not pending) |
 //! | `POST /control/set_arguments` | `{id, arguments?, arguments_raw?}`: replaces a pending approval's arguments (as `create_approval` takes them) and recomputes its digest; 404 unknown, 409 not pending, 400 invalid | `{arguments_sha256}` |
 //! | `POST /control/resolve` | `{id, state, resolution}`: state one of approved, denied, expired, cancelled; resolution one of channel, api, admin, timeout, turn_cancelled, record_failed, coordinator_restart (else 400) | `{}` (409 if not pending) |
 //! | `POST /control/expire_token` | `{token}` | `{}` |
@@ -42,6 +43,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/control/add_user", post(add_user))
         .route("/control/create_approval", post(create_approval))
+        .route("/control/emit_created", post(emit_created))
         .route("/control/set_arguments", post(set_arguments))
         .route("/control/resolve", post(resolve))
         .route("/control/expire_token", post(expire_token))
@@ -95,6 +97,11 @@ async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
     Json(json!({"user_id": id, "username": username})).into_response()
 }
 
+/// Tells an absent member (`None`) from an explicit `null` (`Some(None)`).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 struct CreateApproval {
     owner: String,
@@ -106,6 +113,8 @@ struct CreateApproval {
     reasons: Option<Value>,
     source: Option<Value>,
     rewritten_by: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    rationale: Option<Option<String>>,
     turn_id: Option<String>,
     channel_instance: Option<String>,
     conversation_ref: Option<String>,
@@ -134,6 +143,7 @@ async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response
             .reasons
             .unwrap_or_else(|| json!([{"kind": "requires_approval"}])),
         rewritten_by: b.rewritten_by,
+        rationale: b.rationale,
         arguments,
         arguments_raw: raw,
         digest: digest.clone(),
@@ -166,6 +176,29 @@ fn parse_arguments(
             ))),
         },
     }
+}
+
+#[derive(Deserialize)]
+struct EmitCreated {
+    id: Uuid,
+    #[serde(default)]
+    omit_rationale: bool,
+}
+
+async fn emit_created(State(s): S, Json(b): Json<EmitCreated>) -> Response {
+    let g = s.lock();
+    let Some(a) = g.approvals.iter().find(|a| a.id == b.id) else {
+        return fail(StatusCode::NOT_FOUND, "unknown approval");
+    };
+    if a.state != "pending" {
+        return fail(StatusCode::CONFLICT, "not pending");
+    }
+    let mut view = a.view(false);
+    if b.omit_rationale {
+        view.as_object_mut().map(|o| o.remove("rationale"));
+    }
+    let _ = s.events.send(Ev::Created { owner: a.owner, view });
+    ok()
 }
 
 #[derive(Deserialize)]

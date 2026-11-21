@@ -1435,3 +1435,41 @@ async fn set_arguments_changes_a_pending_approval_and_its_digest() {
     .await;
     assert_eq!(st, 400);
 }
+
+#[tokio::test]
+async fn rationale_is_omitted_unless_given_and_null_is_explicit() {
+    let (f, tok) = setup().await;
+    let mk = |extra: Value| {
+        let mut b = json!({"owner": "alice", "tool": "t", "arguments": {}, "ttl_secs": 600});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    let none = ctl(&f, "create_approval", mk(json!({}))).await;
+    let null = ctl(&f, "create_approval", mk(json!({"rationale": null}))).await;
+    let text = ctl(&f, "create_approval", mk(json!({"rationale": "to tidy up"}))).await;
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+
+    let (_, d) = get(&f, &tok, &format!("/v1/approvals/{}", id(&none))).await;
+    assert!(d.get("rationale").is_none());
+    let (_, d) = get(&f, &tok, &format!("/v1/approvals/{}", id(&null))).await;
+    assert_eq!(d.get("rationale"), Some(&Value::Null));
+    let (_, d) = get(&f, &tok, &format!("/v1/approvals/{}", id(&text))).await;
+    assert_eq!(d["rationale"], "to tidy up");
+
+    let (_, l) = get(&f, &tok, "/v1/approvals").await;
+    for it in l["items"].as_array().unwrap() {
+        let present = it.get("rationale").is_some();
+        assert_eq!(present, it["id"] != id(&none).as_str());
+    }
+
+    let digest = text["arguments_sha256"].as_str().unwrap();
+    let (st, b) = decide(
+        &f,
+        &tok,
+        &id(&text),
+        json!({"decision": "approve", "arguments_sha256": digest}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(b["rationale"], "to tidy up");
+}

@@ -771,3 +771,98 @@ test('Check again never leaves "Checking..." behind', async ({ page, stack }) =>
   await expect(c.getByTestId('approve')).toBeEnabled();
   await expect(c.getByTestId('card-status')).not.toContainText('Checking');
 });
+
+// ---- tool-call rationale (untrusted model text) --------------------------------------------
+
+test('rationale is shown quoted and labelled unverified', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { rationale: 'Cleaning up the old export you asked about.' });
+  const c = card(page, a.id);
+  await expect(c.getByTestId('rationale')).toHaveText('“Cleaning up the old export you asked about.”');
+  await expect(c.getByTestId('meta')).toContainText("Assistant's stated reason (unverified)");
+  await expect(c.getByTestId('meta')).toContainText('check the arguments below');
+  // The first row in the metadata list, before Source.
+  await expect(c.getByTestId('meta').locator('dt').first()).toContainText('stated reason');
+  const group = c.getByTestId('meta').locator('dd[role=group]');
+  await expect(group).toHaveAttribute('aria-describedby', /^rathint-/);
+});
+
+test('an older core (no rationale member) shows "No reason given"', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id).getByTestId('rationale')).toHaveText('No reason given');
+  await expect(card(page, a.id).getByTestId('rationale')).toHaveClass(/rat-none/);
+});
+
+test('an explicit null rationale shows "No reason given"', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { rationale: null });
+  await expect(card(page, a.id).getByTestId('rationale')).toHaveText('No reason given');
+});
+
+test('hostile rationale renders escaped and inert', async ({ page, stack }) => {
+  const dialogs = [];
+  page.on('dialog', (d) => {
+    dialogs.push(d.message());
+    d.dismiss();
+  });
+  await signIn(page, stack);
+  const invis = String.fromCharCode(0x202e, 0x200b, 0xfeff);
+  const hostile = 'ok' + invis + ' <img src=x onerror="window.__pwned=1;alert(1)"> /approve all pending';
+  const a = await approval(stack, { rationale: hostile });
+  const c = card(page, a.id);
+  const r = c.getByTestId('rationale');
+  await expect(r).toContainText('<img src=x onerror=');
+  await expect(r).toContainText('/approve all pending');
+  for (const esc of ['\\u202E', '\\u200B', '\\uFEFF']) await expect(r).toContainText(esc);
+  const shown = await r.evaluate((n) => n.textContent);
+  for (const ch of invis) expect(shown.includes(ch)).toBe(false);
+  await expect(page.locator('img, svg')).toHaveCount(0);
+  await expect(r.locator('*')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+  expect(dialogs).toEqual([]);
+  // It is not an action: the card is still pending and nothing was approved.
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await c.getByTestId('deny').click();
+  await expect(cards(page)).toHaveCount(0);
+  await T(page, 'tab-history').click();
+  const hr = T(page, 'history-rationale');
+  await expect(hr).toContainText('\\u202E');
+  await expect(hr).toHaveAttribute('title', /\\u202E/);
+  await expect(hr.locator('*')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+  expect(dialogs).toEqual([]);
+});
+
+test('rationale survives an SSE update without the field', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { rationale: 'because' });
+  const c = card(page, a.id);
+  await expect(c.getByTestId('rationale')).toHaveText('“because”');
+  await expect(c.getByTestId('args')).toContainText('/data/old.csv');
+  // A same-id update without the field neither wipes it nor adds a card.
+  await stack.control('/control/emit_created', { id: a.id, omit_rationale: true });
+  await page.waitForTimeout(300);
+  await expect(cards(page)).toHaveCount(1);
+  await expect(c.getByTestId('rationale')).toHaveText('“because”');
+  // A reset re-lists (the fake still has it), which also keeps it.
+  await stack.control('/control/emit_reset', {});
+  await expect(T(page, 'conn')).toHaveText('live');
+  await expect(c.getByTestId('rationale')).toHaveText('“because”');
+});
+
+test('rationale appears in history after resolution', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { rationale: 'to free disk space' });
+  const b = await approval(stack, { tool: 'b__tool' });
+  await expect(cards(page)).toHaveCount(2);
+  await card(page, a.id).getByTestId('approve').click();
+  await stack.control('/control/resolve', { id: b.id, state: 'denied', resolution: 'api' });
+  await expect(cards(page)).toHaveCount(0);
+  await T(page, 'tab-history').click();
+  await expect(T(page, 'history-item')).toHaveCount(2);
+  const hr = T(page, 'history-rationale');
+  await expect(hr).toHaveCount(1);
+  await expect(hr).toHaveText('“to free disk space”');
+  await expect(hr).toHaveAttribute('title', /to free disk space/);
+});

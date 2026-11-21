@@ -98,6 +98,9 @@ pub struct Approval {
     pub source: Value,
     pub reasons: Value,
     pub rewritten_by: Option<String>,
+    /// The model's stated reason. `None` omits the member (an older core); `Some(None)` is an
+    /// explicit `null`.
+    pub rationale: Option<Option<String>>,
     pub arguments: Value,
     /// Verbatim JSON text of the arguments, served as the `arguments` member of the single GET
     /// when set (number lexemes, member order and duplicate keys survive).
@@ -127,6 +130,9 @@ impl Approval {
             "channel_instance": self.channel_instance, "conversation_ref": self.conversation_ref,
             "created_at": self.created_at, "expires_at": self.expires_at, "decided_at": self.decided_at,
         });
+        if let Some(r) = &self.rationale {
+            v["rationale"] = json!(r);
+        }
         if with_arguments && self.state == "pending" {
             v["arguments"] = self.arguments.clone();
         }

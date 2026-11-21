@@ -144,12 +144,32 @@
     dl.append(el('dt', null, k), el('dd', null, v));
   }
 
+  // The model's own statement of why it made the call. UNTRUSTED: a prompt-injected model can
+  // lie here, so it is labelled unverified, set apart from system-supplied rows, escaped by S()
+  // and inserted as text only. The arguments below remain the authority.
+  function rationaleRow(card) {
+    const text = R.rationaleOf(card.view);
+    const dt = el('dt', 'rat-label', "Assistant's stated reason (unverified)");
+    dt.id = 'ratlabel-' + card.id;
+    const hint = el('small', 'rat-hint', 'Written by the assistant; check the arguments below.');
+    hint.id = 'rathint-' + card.id;
+    const val = el('blockquote', text === null ? 'rat rat-none' : 'rat', text === null ? 'No reason given' : '\u201c' + S(text) + '\u201d');
+    val.setAttribute('data-testid', 'rationale');
+    const dd = el('dd', 'rat-dd');
+    dd.setAttribute('role', 'group');
+    dd.setAttribute('aria-labelledby', dt.id);
+    dd.setAttribute('aria-describedby', hint.id);
+    dd.append(val, hint);
+    card.meta.append(dt, dd);
+  }
+
   function renderMeta(card) {
     const v = card.view;
     card.title.textContent = S(v.tool);
     card.approve.setAttribute('aria-label', 'Approve ' + S(v.tool));
     card.deny.setAttribute('aria-label', 'Deny ' + S(v.tool));
     card.meta.replaceChildren();
+    rationaleRow(card);
     row(card.meta, 'Source', sourceText(v.source));
     row(card.meta, 'Conversation', S(v.conversation_ref));
     row(card.meta, 'Channel', S(v.channel_instance));
@@ -358,7 +378,7 @@
     if (!view || view.state !== 'pending') return;
     const have = app.cards.get(view.id);
     if (have) {
-      have.view = { ...have.view, ...view };
+      have.view = R.mergeView(have.view, view);
       renderMeta(have);
       // The arguments changed under the card: review the new ones.
       if (have.loaded && !have.inflight && view.arguments_sha256 && have.detail && view.arguments_sha256 !== have.detail.arguments_sha256) {
@@ -433,7 +453,7 @@
       } else {
         card.detail = p.meta;
         card.analysis = p.args;
-        card.view = { ...card.view, ...p.meta };
+        card.view = R.mergeView(card.view, p.meta);
         card.loaded = true;
         renderMeta(card);
         renderArgs(card);
@@ -746,7 +766,13 @@
     bits.push('requested ' + S(fmtTime(v.created_at)));
     bits.push(S(v.channel_instance) + ' / ' + S(v.conversation_ref));
     sub.textContent = bits.join(' - ');
-    li.append(left, badge, sub);
+    const text = R.rationaleOf(v);
+    if (text !== null) {
+      const rat = el('span', 'rat-hist', '\u201c' + S(text) + '\u201d');
+      rat.setAttribute('data-testid', 'history-rationale');
+      rat.title = "Assistant's stated reason (unverified): " + S(text);
+      li.append(left, badge, rat, sub);
+    } else li.append(left, badge, sub);
     return li;
   }
 

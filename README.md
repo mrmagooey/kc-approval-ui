@@ -8,6 +8,11 @@ listener (port 9002). People see their pending approvals live, with the full arg
 click, and can browse a history of resolved approvals. Design: `docs/superpowers/specs/2026-11-20-approval-ui-design.md`.
 Targets kubeclaw-core `main` 41f3d5ba or later (`docs/ADMIN-API.md`, "User approvals").
 
+Each approval shows the assistant's own stated reason for the call when the core provides one (the `rationale` field,
+present only with cores that have the tool-call rationale feature; older cores still work and the card says "No reason
+given"). It is model-written text and **unverified**: a prompt-injected model can lie in it. The UI labels it as such,
+escapes it like all other text, and keeps the arguments as the thing to review.
+
 ## Who can sign in ("approved users")
 
 An approved user is any account that KubeClaw's `POST /authenticate` admits. Pending and disabled accounts, including
