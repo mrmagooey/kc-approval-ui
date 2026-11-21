@@ -285,3 +285,12 @@ test('mergeView does not let a __proto__ member change the prototype', () => {
   assert.equal(Object.getPrototypeOf(out), Object.prototype);
   assert.equal(out.x, undefined);
 });
+
+test('clip counts code points, never splits a pair, and marks a clip', () => {
+  const e = '\u{1F600}';
+  assert.equal(R.clip(e.repeat(500), 500), e.repeat(500));
+  assert.equal(R.clip(e.repeat(501), 500), e.repeat(500) + '\u2026');
+  assert.equal(R.clip('a'.repeat(80), 80), 'a'.repeat(80));
+  assert.equal(R.clip('a'.repeat(81), 80), 'a'.repeat(80) + '\u2026');
+  assert.equal(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(R.clip(e.repeat(600), 500)), false);
+});

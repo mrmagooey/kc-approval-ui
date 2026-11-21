@@ -881,10 +881,14 @@ test('a long rationale in history is expandable and says unverified', async ({ p
   await T(page, 'tab-history').click();
   const hr = T(page, 'history-rationale');
   await expect(hr.locator('summary')).toContainText('Unverified reason');
+  await expect(hr.locator('.preview')).toBeVisible();
   await expect(hr.locator('p')).toBeHidden();
   await hr.locator('summary').focus();
   await page.keyboard.press('Enter');
   await expect(hr.locator('p')).toContainText(text);
+  // Open: the clipped preview is gone and the label appears once.
+  await expect(hr.locator('.preview')).toBeHidden();
+  expect((await hr.innerText()).match(/Unverified/g)).toHaveLength(1);
 });
 
 test('rationale appears in history after resolution', async ({ page, stack }) => {
@@ -900,4 +904,27 @@ test('rationale appears in history after resolution', async ({ page, stack }) =>
   const hr = T(page, 'history-rationale');
   await expect(hr).toHaveCount(1);
   await expect(hr).toHaveText('Unverified reason: “to free disk space”');
+});
+
+test('astral characters are clipped by code point, not split', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const e = String.fromCodePoint(0x1f600);
+  const a = await approval(stack, { rationale: e.repeat(600) });
+  const shown = await card(page, a.id).getByTestId('rationale').evaluate((n) => n.textContent);
+  expect(shown).toBe('\u201c' + e.repeat(500) + '\u2026\u201d');
+  expect(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(shown)).toBe(false);
+});
+
+test('history: 80 characters is a plain span, 81 is a disclosure', async ({ page, stack }) => {
+  await signIn(page, stack);
+  for (const n of [80, 81]) {
+    const a = await approval(stack, { rationale: 'x'.repeat(n) });
+    await card(page, a.id).getByTestId('deny').click();
+    await expect(cards(page)).toHaveCount(0);
+  }
+  await T(page, 'tab-history').click();
+  const hr = T(page, 'history-rationale');
+  await expect(hr).toHaveCount(2);
+  await expect(page.locator('span[data-testid=history-rationale]')).toHaveCount(1);
+  await expect(page.locator('details[data-testid=history-rationale]')).toHaveCount(1);
 });

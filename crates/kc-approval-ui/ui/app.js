@@ -149,10 +149,7 @@
   // and inserted as text only. The arguments below remain the authority.
   const RAT_CARD_MAX = 500; // core caps at 500; defence in depth
   const RAT_HIST_MAX = 80;
-  const clip = (t, n) => {
-    const cps = Array.from(t);
-    return cps.length > n ? cps.slice(0, n).join('') + '\u2026' : t;
-  };
+  const clip = R.clip;
 
   function rationaleRow(card) {
     const text = R.rationaleOf(card.view);
@@ -780,15 +777,17 @@
     sub.textContent = bits.join(' - ');
     const text = R.rationaleOf(v);
     if (text !== null) {
-      // Short: plain text. Long: a native disclosure (keyboard and touch friendly) whose summary
-      // is clipped and whose body shows the whole text.
-      const full = 'Unverified reason: \u201c' + S(text) + '\u201d';
+      // Short: plain text. Long: a native disclosure (keyboard and touch friendly). The label
+      // is only in the summary; the clipped preview hides when open, and the body has the whole
+      // text.
       let rat;
       if (Array.from(text).length <= RAT_HIST_MAX) {
-        rat = el('span', 'rat-hist', full);
+        rat = el('span', 'rat-hist', 'Unverified reason: \u201c' + S(text) + '\u201d');
       } else {
         rat = el('details', 'rat-hist');
-        rat.append(el('summary', null, 'Unverified reason: \u201c' + S(clip(text, RAT_HIST_MAX)) + '\u201d'), el('p', 'rat-full', full));
+        const sum = el('summary', null, 'Unverified reason');
+        sum.append(el('span', 'preview', ' \u201c' + S(clip(text, RAT_HIST_MAX)) + '\u201d'));
+        rat.append(sum, el('p', 'rat-full', '\u201c' + S(text) + '\u201d'));
       }
       rat.setAttribute('data-testid', 'history-rationale');
       li.append(left, badge, rat, sub);

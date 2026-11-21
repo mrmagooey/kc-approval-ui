@@ -305,7 +305,15 @@
     return typeof r === 'string' && r.trim() !== '' ? r : null;
   }
 
+  // Clips to at most `n` code points (never splitting a surrogate pair) and marks a clip with an
+  // ellipsis.
+  function clip(t, n) {
+    const cps = Array.from(t);
+    return cps.length > n ? cps.slice(0, n).join('') + '\u2026' : t;
+  }
+
   return {
+    clip,
     mergeView,
     rationaleOf,
     COLLAPSE_BYTES,

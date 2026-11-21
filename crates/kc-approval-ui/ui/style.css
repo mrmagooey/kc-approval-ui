@@ -110,6 +110,7 @@ main { max-width: 860px; margin: 0 auto; padding: 16px; }
 }
 .history details.rat-hist summary { cursor: pointer; min-height: 24px; }
 .history details.rat-hist:not([open]) summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.history details.rat-hist[open] .preview { display: none; }
 .history .rat-full { margin: 4px 0 0; max-height: 10em; overflow: auto; }
 .reasons { margin: 8px 0; padding-left: 20px; font-size: 0.92rem; }
 .args-label { font-size: 0.85rem; color: var(--muted); margin-top: 10px; }
