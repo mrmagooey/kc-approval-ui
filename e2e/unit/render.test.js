@@ -305,6 +305,34 @@ test('sourceText labels an agent source without a profile', () => {
   assert.equal(R.sourceText({ kind: 'agent', profile: '' }), 'subagent');
 });
 
+test('sourceText lists the files passed to a subagent', () => {
+  const f = (name, mime) => ({ name, mime: mime || 'text/plain', size: 1 });
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: [f('a.txt')] }), 'subagent p with 1 file: a.txt');
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: [f('a.txt'), f(null, 'image/png')] }), 'subagent p with 2 files: a.txt, image/png');
+});
+
+test('sourceText without attachments is unchanged', () => {
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p' }), 'subagent p');
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: [] }), 'subagent p');
+});
+
+test('sourceText shows at most three file names then an ellipsis', () => {
+  const l = ['a', 'b', 'c', 'd', 'e'].map((n) => ({ name: n, mime: 'x/y', size: 1 }));
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: l }), 'subagent p with 5 files: a, b, c, \u2026');
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: l.slice(0, 3) }), 'subagent p with 3 files: a, b, c');
+});
+
+test('sourceText escapes invisible characters in file names', () => {
+  const out = R.sourceText({ kind: 'agent', profile: 'p', attachments: [{ name: 'a\u202Eb\u200B.txt', mime: 'x/y', size: 1 }] });
+  assert.equal(out, 'subagent p with 1 file: a\\u202Eb\\u200B.txt');
+});
+
+test('sourceText ignores a malformed attachments value', () => {
+  for (const bad of ['x.txt', 5, {}, null, [null, 3, 'x']]) {
+    assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: bad }), 'subagent p');
+  }
+});
+
 test('sourceText keeps the capability, registry and generic fallbacks', () => {
   assert.equal(R.sourceText({ kind: 'capability', capability: 'rag' }), 'capability rag');
   assert.equal(R.sourceText({ kind: 'registry' }), 'registry tool');
@@ -313,4 +341,17 @@ test('sourceText keeps the capability, registry and generic fallbacks', () => {
   assert.equal(R.sourceText({ kind: 'capability', capability: 'files' }), 'capability files');
   assert.equal(R.sourceText({}), 'unknown');
   assert.equal(R.sourceText(null), 'unknown');
+});
+
+test('sourceText bounds the attachments it scans', () => {
+  const big = Array.from({ length: 5000 }, () => ({ name: 'x', mime: 'a/b', size: 1 }));
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: big }), 'subagent p with 1000 files: x, x, x, \u2026');
+  // Non-objects before the cap do not count, and the first three labels still come from the objects.
+  const mixed = [null, 1, 'z', { name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }];
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: mixed }), 'subagent p with 4 files: a, b, c, \u2026');
+});
+
+test('an attachment with no string name and no string mime is labelled file', () => {
+  const att = [{ size: 1 }, { name: 5, mime: null }, { name: '', mime: '' }];
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: att }), 'subagent p with 3 files: file, file, file');
 });
