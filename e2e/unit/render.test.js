@@ -305,6 +305,34 @@ test('sourceText labels an agent source without a profile', () => {
   assert.equal(R.sourceText({ kind: 'agent', profile: '' }), 'subagent');
 });
 
+test('sourceText lists the files passed to a subagent', () => {
+  const f = (name, mime) => ({ name, mime: mime || 'text/plain', size: 1 });
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: [f('a.txt')] }), 'subagent p with 1 file: a.txt');
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: [f('a.txt'), f(null, 'image/png')] }), 'subagent p with 2 files: a.txt, image/png');
+});
+
+test('sourceText without attachments is unchanged', () => {
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p' }), 'subagent p');
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: [] }), 'subagent p');
+});
+
+test('sourceText shows at most three file names then an ellipsis', () => {
+  const l = ['a', 'b', 'c', 'd', 'e'].map((n) => ({ name: n, mime: 'x/y', size: 1 }));
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: l }), 'subagent p with 5 files: a, b, c, \u2026');
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: l.slice(0, 3) }), 'subagent p with 3 files: a, b, c');
+});
+
+test('sourceText escapes invisible characters in file names', () => {
+  const out = R.sourceText({ kind: 'agent', profile: 'p', attachments: [{ name: 'a\u202Eb\u200B.txt', mime: 'x/y', size: 1 }] });
+  assert.equal(out, 'subagent p with 1 file: a\\u202Eb\\u200B.txt');
+});
+
+test('sourceText ignores a malformed attachments value', () => {
+  for (const bad of ['x.txt', 5, {}, null, [null, 3, 'x']]) {
+    assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: bad }), 'subagent p');
+  }
+});
+
 test('sourceText keeps the capability, registry and generic fallbacks', () => {
   assert.equal(R.sourceText({ kind: 'capability', capability: 'rag' }), 'capability rag');
   assert.equal(R.sourceText({ kind: 'registry' }), 'registry tool');

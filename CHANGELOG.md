@@ -2,6 +2,9 @@
 
 ## Unreleased / 0.1.0
 
+- Subagent approvals show the files passed to the run: a `source` of kind `agent` with `attachments`
+  (`[{name, mime, size}]`) is labelled "subagent <profile> with N file(s): a, b, c, …" (at most 3 names, the mime when a
+  file has no name, all escaped). A missing or malformed `attachments` is ignored, so older cores keep the plain label.
 - Subagent approvals: a `source` of kind `agent` (a `run_agent` / `start_agent` call that a guard asked on) is labelled
   "subagent <profile>" (profile escaped; just "subagent" when absent). Unknown kinds keep the generic label.
   `sourceText` moved into `render.js` so it is unit tested.

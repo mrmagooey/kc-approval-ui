@@ -312,6 +312,19 @@
     return cps.length > n ? cps.slice(0, n).join('') + '\u2026' : t;
   }
 
+  // " with N file(s): a, b, c, …" for the files passed to a subagent: at most 3 names (the mime when an item has no
+  // name), each escaped like every other field. A non-array, an empty array or items that are not objects add nothing.
+  function attachmentsText(list) {
+    if (!Array.isArray(list)) return '';
+    const items = list.filter((a) => a && typeof a === 'object');
+    if (items.length === 0) return '';
+    const labels = items.slice(0, 3).map((a) => {
+      const label = typeof a.name === 'string' && a.name ? a.name : typeof a.mime === 'string' ? a.mime : '';
+      return escapeInvisible(label);
+    });
+    return ' with ' + items.length + (items.length === 1 ? ' file: ' : ' files: ') + labels.join(', ') + (items.length > 3 ? ', \u2026' : '');
+  }
+
   // The one-line label for an approval's `source` object. The kind is an open string on the wire: an unknown kind is
   // shown escaped, and anything that is not an object with a kind reads "unknown".
   function sourceText(src) {
@@ -321,7 +334,8 @@
       }
       if (src.kind === 'registry') return 'registry tool';
       if (src.kind === 'agent') {
-        return src.profile ? 'subagent ' + escapeInvisible(String(src.profile)) : 'subagent';
+        const base = src.profile ? 'subagent ' + escapeInvisible(String(src.profile)) : 'subagent';
+        return base + attachmentsText(src.attachments);
       }
       if (src.kind) return escapeInvisible(String(src.kind));
     }
