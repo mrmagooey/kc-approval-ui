@@ -2,6 +2,9 @@
 
 ## Unreleased / 0.1.0
 
+- Subagent approvals: a `source` of kind `agent` (a `run_agent` / `start_agent` call that a guard asked on) is labelled
+  "subagent <profile>" (profile escaped; just "subagent" when absent). Unknown kinds keep the generic label.
+  `sourceText` moved into `render.js` so it is unit tested.
 - Tool-call rationale: shows the model's stated reason (`rationale`, string or null, absent on older cores) on pending
   cards and in history, labelled unverified and escaped like all other server text. A later event without the field keeps
   a reason already shown; an explicit null clears it. `kca-fake` gains an optional `rationale` and `/control/set_rationale`.

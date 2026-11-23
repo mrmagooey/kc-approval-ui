@@ -312,7 +312,22 @@
     return cps.length > n ? cps.slice(0, n).join('') + '\u2026' : t;
   }
 
+  // The one-line label for an approval's `source` object. The kind is an open string on the wire: an unknown kind is
+  // shown escaped, and anything that is not an object with a kind reads "unknown".
+  function sourceText(src) {
+    if (src && typeof src === 'object') {
+      if (src.kind === 'capability') return 'capability ' + escapeInvisible(String(src.capability));
+      if (src.kind === 'registry') return 'registry tool';
+      if (src.kind === 'agent') {
+        return src.profile ? 'subagent ' + escapeInvisible(String(src.profile)) : 'subagent';
+      }
+      if (src.kind) return escapeInvisible(String(src.kind));
+    }
+    return 'unknown';
+  }
+
   return {
+    sourceText,
     clip,
     mergeView,
     rationaleOf,

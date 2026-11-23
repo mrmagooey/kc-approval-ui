@@ -115,15 +115,6 @@
 
   // ---- cards --------------------------------------------------------------------------------
 
-  function sourceText(src) {
-    if (src && typeof src === 'object') {
-      if (src.kind === 'capability') return 'capability ' + S(src.capability);
-      if (src.kind === 'registry') return 'registry tool';
-      if (src.kind) return S(src.kind);
-    }
-    return 'unknown';
-  }
-
   function reasonText(r) {
     if (!r || typeof r !== 'object') return S(r);
     switch (r.kind) {
@@ -179,7 +170,7 @@
     card.deny.setAttribute('aria-label', 'Deny ' + S(v.tool));
     card.meta.replaceChildren();
     rationaleRow(card);
-    row(card.meta, 'Source', sourceText(v.source));
+    row(card.meta, 'Source', R.sourceText(v.source));
     row(card.meta, 'Conversation', S(v.conversation_ref));
     row(card.meta, 'Channel', S(v.channel_instance));
     row(card.meta, 'Requested', S(fmtTime(v.created_at)));

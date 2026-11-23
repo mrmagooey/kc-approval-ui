@@ -294,3 +294,21 @@ test('clip counts code points, never splits a pair, and marks a clip', () => {
   assert.equal(R.clip('a'.repeat(81), 80), 'a'.repeat(80) + '\u2026');
   assert.equal(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(R.clip(e.repeat(600), 500)), false);
 });
+
+test('sourceText labels an agent source with its profile, escaped', () => {
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'researcher' }), 'subagent researcher');
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'a‮b' }), 'subagent a\\u202Eb');
+});
+
+test('sourceText labels an agent source without a profile', () => {
+  assert.equal(R.sourceText({ kind: 'agent' }), 'subagent');
+  assert.equal(R.sourceText({ kind: 'agent', profile: '' }), 'subagent');
+});
+
+test('sourceText keeps the capability, registry and generic fallbacks', () => {
+  assert.equal(R.sourceText({ kind: 'capability', capability: 'rag' }), 'capability rag');
+  assert.equal(R.sourceText({ kind: 'registry' }), 'registry tool');
+  assert.equal(R.sourceText({ kind: 'future​kind' }), 'future\\u200Bkind');
+  assert.equal(R.sourceText({}), 'unknown');
+  assert.equal(R.sourceText(null), 'unknown');
+});
