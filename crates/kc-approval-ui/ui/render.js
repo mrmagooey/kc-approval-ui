@@ -316,13 +316,20 @@
   // name), each escaped like every other field. A non-array, an empty array or items that are not objects add nothing.
   function attachmentsText(list) {
     if (!Array.isArray(list)) return '';
-    const items = list.filter((a) => a && typeof a === 'object');
-    if (items.length === 0) return '';
-    const labels = items.slice(0, 3).map((a) => {
-      const label = typeof a.name === 'string' && a.name ? a.name : typeof a.mime === 'string' ? a.mime : '';
-      return escapeInvisible(label);
-    });
-    return ' with ' + items.length + (items.length === 1 ? ' file: ' : ' files: ') + labels.join(', ') + (items.length > 3 ? ', \u2026' : '');
+    // One pass over at most 1000 entries (a hostile source cannot make this scan or allocate unboundedly): count the
+    // objects and keep only the first 3 labels. A label with no string name and no string mime is 'file'.
+    let count = 0;
+    const labels = [];
+    for (const a of list.slice(0, 1000)) {
+      if (!a || typeof a !== 'object') continue;
+      count++;
+      if (labels.length < 3) {
+        const label = typeof a.name === 'string' && a.name ? a.name : typeof a.mime === 'string' && a.mime ? a.mime : 'file';
+        labels.push(escapeInvisible(label));
+      }
+    }
+    if (count === 0) return '';
+    return ' with ' + count + (count === 1 ? ' file: ' : ' files: ') + labels.join(', ') + (count > 3 ? ', \u2026' : '');
   }
 
   // The one-line label for an approval's `source` object. The kind is an open string on the wire: an unknown kind is

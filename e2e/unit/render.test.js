@@ -342,3 +342,16 @@ test('sourceText keeps the capability, registry and generic fallbacks', () => {
   assert.equal(R.sourceText({}), 'unknown');
   assert.equal(R.sourceText(null), 'unknown');
 });
+
+test('sourceText bounds the attachments it scans', () => {
+  const big = Array.from({ length: 5000 }, () => ({ name: 'x', mime: 'a/b', size: 1 }));
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: big }), 'subagent p with 1000 files: x, x, x, \u2026');
+  // Non-objects before the cap do not count, and the first three labels still come from the objects.
+  const mixed = [null, 1, 'z', { name: 'a' }, { name: 'b' }, { name: 'c' }, { name: 'd' }];
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: mixed }), 'subagent p with 4 files: a, b, c, \u2026');
+});
+
+test('an attachment with no string name and no string mime is labelled file', () => {
+  const att = [{ size: 1 }, { name: 5, mime: null }, { name: '', mime: '' }];
+  assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: att }), 'subagent p with 3 files: file, file, file');
+});
