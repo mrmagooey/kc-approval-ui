@@ -171,6 +171,8 @@
     card.meta.replaceChildren();
     rationaleRow(card);
     row(card.meta, 'Source', R.sourceText(v.source));
+    const runLine = R.runText(v);
+    if (runLine) row(card.meta, 'Run', runLine);
     row(card.meta, 'Conversation', S(v.conversation_ref));
     row(card.meta, 'Channel', S(v.channel_instance));
     row(card.meta, 'Requested', S(fmtTime(v.created_at)));
