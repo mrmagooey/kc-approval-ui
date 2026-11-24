@@ -349,8 +349,21 @@
     return 'unknown';
   }
 
+  // The label for the subagent run an approval was asked inside (`agent_run: {id, profile, mode}`), or '' when the
+  // request is not from a run. Untrusted strings are escaped; an unknown mode is shown escaped; a parked request
+  // (the run is waiting for the decision) says so.
+  function runText(view) {
+    const run = view && view.agent_run;
+    if (!run || typeof run !== 'object') return '';
+    const profile = typeof run.profile === 'string' && run.profile ? ' ' + escapeInvisible(run.profile) : '';
+    const mode = typeof run.mode === 'string' && run.mode ? ' (' + escapeInvisible(run.mode) + ')' : '';
+    const text = 'inside subagent run' + profile + mode;
+    return view.parked === true ? text + '; the run is waiting for this decision' : text;
+  }
+
   return {
     sourceText,
+    runText,
     clip,
     mergeView,
     rationaleOf,

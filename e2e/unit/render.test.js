@@ -355,3 +355,21 @@ test('an attachment with no string name and no string mime is labelled file', ()
   const att = [{ size: 1 }, { name: 5, mime: null }, { name: '', mime: '' }];
   assert.equal(R.sourceText({ kind: 'agent', profile: 'p', attachments: att }), 'subagent p with 3 files: file, file, file');
 });
+
+test('runText labels an approval asked inside a subagent run, escaped', () => {
+  const run = (mode) => ({ agent_run: { id: 'r1', profile: 'researcher', mode } });
+  assert.equal(R.runText(run('background')), 'inside subagent run researcher (background)');
+  assert.equal(R.runText(run('foreground')), 'inside subagent run researcher (foreground)');
+  assert.equal(R.runText({ agent_run: { profile: 'a‮b', mode: 'back​ground' } }), 'inside subagent run a\\u202Eb (back\\u200Bground)');
+});
+
+test('runText says a parked request is waiting for the decision', () => {
+  const v = { agent_run: { id: 'r1', profile: 'p', mode: 'background' }, parked: true };
+  assert.equal(R.runText(v), 'inside subagent run p (background); the run is waiting for this decision');
+  assert.equal(R.runText({ ...v, parked: false }), 'inside subagent run p (background)');
+});
+
+test('runText is empty without a run and tolerates malformed values', () => {
+  for (const v of [{}, null, undefined, { agent_run: null }, { agent_run: 'x' }, { parked: true }]) assert.equal(R.runText(v), '');
+  assert.equal(R.runText({ agent_run: {} }), 'inside subagent run');
+});

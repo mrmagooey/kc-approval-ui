@@ -117,6 +117,22 @@ test('approve removes the card and the decision is recorded', async ({ page, sta
   await expect(T(page, 'history-state')).toHaveText('approved');
 });
 
+test('history rows show the run label of a request asked inside a subagent run', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const run = await approval(stack, { tool: 'mail__send', agent_run: { id: 'run-1', profile: 'researcher', mode: 'background' }, parked: true });
+  await approval(stack, { tool: 'files__delete' });
+  await card(page, run.id).getByTestId('approve').click();
+  await expect(cards(page)).toHaveCount(1);
+  await cards(page).first().getByTestId('deny').click();
+  await expect(cards(page)).toHaveCount(0);
+  await T(page, 'tab-history').click();
+  await expect(T(page, 'history-item')).toHaveCount(2);
+  const labelled = T(page, 'history-item').filter({ hasText: 'mail__send' });
+  await expect(labelled).toContainText('inside subagent run researcher (background)');
+  await expect(labelled).not.toContainText('waiting for this decision');
+  await expect(T(page, 'history-item').filter({ hasText: 'files__delete' })).not.toContainText('inside subagent run');
+});
+
 test('deny removes the card', async ({ page, stack }) => {
   await signIn(page, stack);
   const a = await approval(stack);
