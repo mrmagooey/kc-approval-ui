@@ -3,7 +3,7 @@
 //! | endpoint | body | answers |
 //! |---|---|---|
 //! | `POST /control/add_user` | `{username?, password?, sub?}`: `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>` | `{user_id, username}` |
-//! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, rationale?, turn_id?, channel_instance?, conversation_ref?}`; `rationale` is a string or an explicit `null`, and is left out of every JSON when not given (an older core); `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
+//! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, rationale?, turn_id?, channel_instance?, conversation_ref?, agent_run?, parked?}`; `agent_run` is `{id, profile, mode}` and, with `parked`, is served as `agent_run` and `parked` (left out when absent, like a turn's own call); `rationale` is a string or an explicit `null`, and is left out of every JSON when not given (an older core); `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
 //! | `POST /control/set_rationale` | `{id, rationale?}`: replaces a pending approval's rationale as `create_approval` takes it (a string, an explicit `null`, or absent to omit the member from every later JSON, like an older core); 404 unknown, 409 not pending. Events are not sent; follow with `emit_reset` to make clients re-list | `{}` |
 //! | `POST /control/set_arguments` | `{id, arguments?, arguments_raw?}`: replaces a pending approval's arguments (as `create_approval` takes them) and recomputes its digest; 404 unknown, 409 not pending, 400 invalid | `{arguments_sha256}` |
 //! | `POST /control/resolve` | `{id, state, resolution}`: state one of approved, denied, expired, cancelled; resolution one of channel, api, admin, timeout, turn_cancelled, record_failed, coordinator_restart (else 400) | `{}` (409 if not pending) |
@@ -118,6 +118,9 @@ struct CreateApproval {
     turn_id: Option<String>,
     channel_instance: Option<String>,
     conversation_ref: Option<String>,
+    agent_run: Option<Value>,
+    #[serde(default)]
+    parked: bool,
 }
 
 async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response {
@@ -154,6 +157,8 @@ async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response
         expires_at: now + ttl,
         decided_at: None,
         deciding: false,
+        agent_run: b.agent_run,
+        parked: b.parked,
     };
     let (id, view) = (a.id, a.view(false));
     g.approvals.push(a);

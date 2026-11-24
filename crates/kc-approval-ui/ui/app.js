@@ -764,6 +764,9 @@
     const sub = el('span', 'sub');
     const bits = [];
     if (v.resolution) bits.push('by ' + S(v.resolution));
+    // The run label as on the card; a decided request is no longer waited on, so the "waiting" suffix of a parked one is left off.
+    const runLine = R.runText({ agent_run: v.agent_run });
+    if (runLine) bits.push(runLine);
     if (v.decided_at) bits.push('decided ' + S(fmtTime(v.decided_at)));
     bits.push('requested ' + S(fmtTime(v.created_at)));
     bits.push(S(v.channel_instance) + ' / ' + S(v.conversation_ref));

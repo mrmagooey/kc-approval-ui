@@ -114,6 +114,9 @@ pub struct Approval {
     pub decided_at: Option<DateTime<Utc>>,
     /// A delayed decision is in flight: still `pending`, but no other decision may start.
     pub deciding: bool,
+    /// `{id, profile, mode}` of the subagent run the request was asked inside; `None` omits the member (a turn's own call).
+    pub agent_run: Option<Value>,
+    pub parked: bool,
 }
 
 impl Approval {
@@ -132,6 +135,10 @@ impl Approval {
         });
         if let Some(r) = &self.rationale {
             v["rationale"] = json!(r);
+        }
+        if let Some(run) = &self.agent_run {
+            v["agent_run"] = run.clone();
+            v["parked"] = json!(self.parked);
         }
         if with_arguments && self.state == "pending" {
             v["arguments"] = self.arguments.clone();
