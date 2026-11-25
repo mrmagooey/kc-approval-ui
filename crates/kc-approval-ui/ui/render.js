@@ -378,6 +378,7 @@
   }
 
   // The approval id of a `#approval=<id>` fragment, or null. Only [A-Za-z0-9_-]{1,128} is accepted.
+  // login.js repeats this regex (login.html loads only login.js): keep the two in sync; a unit test checks it.
   function deepLinkId(hash) {
     const m = /^#approval=([A-Za-z0-9_-]{1,128})$/.exec(typeof hash === 'string' ? hash : '');
     return m ? m[1] : null;

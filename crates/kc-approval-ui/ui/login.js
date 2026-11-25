@@ -9,6 +9,7 @@
     try {
       const saved = sessionStorage.getItem('kca.deeplink');
       sessionStorage.removeItem('kca.deeplink');
+      // Must stay in sync with deepLinkId in render.js (checked by a unit test).
       const m = /^#approval=[A-Za-z0-9_-]{1,128}$/.exec(saved || '');
       if (m) frag = m[0];
     } catch (_) {

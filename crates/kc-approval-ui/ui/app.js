@@ -18,6 +18,8 @@
     conn: 'connecting',
     es: null,
     leaving: false,
+    linkedHash: '', // the `#approval=` hash being handled, so one hash runs once
+    linkedTimer: 0,
     ready: false, // a snapshot or list has arrived
     loggingOut: false,
     probing: false,
@@ -43,7 +45,7 @@
     app.leaving = true;
     if (app.es) app.es.close();
     // Signing out ends the stream too; that is not an expiry.
-    // Keep a deep link across the sign-in.
+    // Keep a deep link across the sign-in. (login.js restores it; its regex must stay in sync with R.deepLinkId.)
     const link = R.deepLinkId(location.hash);
     if (link) {
       try {
@@ -580,39 +582,57 @@
     handleDeepLink();
   }
 
-  // `#approval=<id>`: once, after the first list render. Scrolls to and highlights the card; an id that is not listed is
-  // fetched once. Never refetched on later events.
+  // `#approval=<id>`: handled once per hash value, after the first list render and on `hashchange`. Scrolls to and
+  // highlights the card; an id that is not listed is fetched once. Never refetched on later events.
+  const LINK_MS = 10000;
+
+  function setLinkNotice(text) {
+    const n = $('deeplink-notice');
+    n.textContent = text || '';
+    n.hidden = !text;
+  }
+
   function showLinked(id) {
     const card = app.cards.get(id);
     if (!card) return false;
     for (const c of document.querySelectorAll('.card.linked')) c.classList.remove('linked');
-    card.root.classList.add('linked');
-    card.root.scrollIntoView({ block: 'center' });
+    clearTimeout(app.linkedTimer);
+    const root = card.root;
+    root.classList.add('linked');
+    app.linkedTimer = setTimeout(() => root.classList.remove('linked'), LINK_MS);
+    root.tabIndex = -1;
+    root.scrollIntoView({ block: 'center' });
+    root.focus({ preventScroll: true });
     return true;
   }
 
   function handleDeepLink() {
-    if (app.deeplinkDone) return;
-    app.deeplinkDone = true;
-    const id = R.deepLinkId(location.hash);
-    if (!id) return;
+    const hash = location.hash;
+    if (hash === app.linkedHash) return;
+    const raw = R.deepLinkId(hash);
+    if (!raw) return;
+    app.linkedHash = hash;
+    setLinkNotice('');
     const clear = () => {
+      if (app.linkedHash !== hash) return;
+      app.linkedHash = '';
       try {
         history.replaceState(null, '', location.pathname + location.search);
       } catch (_) {
         /* ignore */
       }
     };
-    if (showLinked(id)) return clear();
-    api('/api/approvals/' + encodeURIComponent(id)).then((r) => {
-      if (app.leaving) return;
+    // The server canonicalizes ids (case, hyphens); compare with its form.
+    if (showLinked(raw.toLowerCase())) return clear();
+    api('/api/approvals/' + encodeURIComponent(raw)).then((r) => {
+      if (app.leaving || app.linkedHash !== hash) return;
       clear();
-      if (r.status === 200 && r.body && r.body.state === 'pending' && r.body.id === id) {
+      if (r.status === 200 && r.body && r.body.state === 'pending' && typeof r.body.id === 'string') {
         upsert(r.body);
-        showLinked(id);
-      } else if (r.status === 200 && r.body && r.body.state) setNotice('That request was already decided.');
-      else if (r.status === 404) setNotice('That request was not found.');
-      else setNotice('That request could not be loaded.');
+        if (!showLinked(r.body.id)) setLinkNotice('That request could not be loaded.');
+      } else if (r.status === 200 && r.body && r.body.state) setLinkNotice('That request was already decided.');
+      else if (r.status === 404) setLinkNotice('That request was not found.');
+      else setLinkNotice('That request could not be loaded.');
     });
   }
 
@@ -882,6 +902,9 @@
     app.expiresAt = r.body.session_expires_at;
     $('me').textContent = S(app.me);
     $('session-end').textContent = 'session ends ' + fmtClock(app.expiresAt);
+    window.addEventListener('hashchange', () => {
+      if (app.ready) handleDeepLink();
+    });
     $('logout').addEventListener('click', logout);
     $('tab-pending').addEventListener('click', () => showView('pending'));
     $('tab-history').addEventListener('click', () => showView('history'));

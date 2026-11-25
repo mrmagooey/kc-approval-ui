@@ -394,3 +394,20 @@ test('deepLinkId accepts only #approval=<[A-Za-z0-9_-]{1,128}>', () => {
     assert.equal(R.deepLinkId(v), null, String(v));
   }
 });
+
+test('login.js and render.js agree on the deep link regex', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = path.join(__dirname, '../../crates/kc-approval-ui/ui');
+  const lit = (file) => {
+    const m = /\/\^#approval=(\([^/]*\)|[^/]*)\$\//.exec(fs.readFileSync(path.join(dir, file), 'utf8'));
+    assert.ok(m, file + ' has the regex');
+    return new RegExp('^#approval=' + m[1].replace(/^\(|\)$/g, '') + '$');
+  };
+  const re = lit('login.js');
+  assert.equal(lit('render.js').source, re.source);
+  for (const v of ['#approval=abc-123_X', '#approval=' + 'a'.repeat(128), '', '#approval=', '#approval=' + 'a'.repeat(129),
+    '#approval=a/b', '#approval=a b', '#approval=abc\n', '#other=abc']) {
+    assert.equal(re.test(v), R.deepLinkId(v) !== null, JSON.stringify(v));
+  }
+});

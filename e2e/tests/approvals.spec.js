@@ -977,9 +977,43 @@ test('a deep link to a listed card highlights it', async ({ page, stack }) => {
   await T(page, 'login-submit').click();
   await expect(card(page, b.id)).toBeVisible();
   await page.goto('/#approval=' + a.id);
-  await page.reload(); // a hash-only navigation does not load the page again
+  await expect(card(page, a.id)).toHaveClass(/linked/);
+  await expect(card(page, a.id)).toBeInViewport();
+  await expect(card(page, b.id)).not.toHaveClass(/linked/);
+  expect(await page.evaluate(() => location.hash)).toBe('');
+});
+
+test('a deep link in an open tab works on hashchange', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  const b = await approval(stack, { tool: 'mail__send' });
+  await expect(card(page, a.id)).toBeVisible();
+  await expect(card(page, b.id)).toBeVisible();
+  await page.evaluate((id) => { location.hash = '#approval=' + id; }, b.id);
+  await expect(card(page, b.id)).toHaveClass(/linked/);
+  await expect(card(page, a.id)).not.toHaveClass(/linked/);
+  await page.evaluate((id) => { location.hash = '#approval=' + id; }, a.id);
   await expect(card(page, a.id)).toHaveClass(/linked/);
   await expect(card(page, b.id)).not.toHaveClass(/linked/);
+});
+
+test('a deep link id in upper case highlights a pending card', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id)).toBeVisible();
+  await page.evaluate((id) => { location.hash = '#approval=' + id.toUpperCase(); }, a.id);
+  await expect(card(page, a.id)).toHaveClass(/linked/);
+  await expect(T(page, 'deeplink-notice')).toBeHidden();
+});
+
+test('an invalid deep link does nothing', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id)).toBeVisible();
+  await page.evaluate(() => { location.hash = '#approval=a/b'; });
+  await page.waitForTimeout(300);
+  await expect(T(page, 'deeplink-notice')).toBeHidden();
+  await expect(page.locator('.card.linked')).toHaveCount(0);
 });
 
 test('a deep link to a decided request says so', async ({ page, stack }) => {
@@ -987,16 +1021,18 @@ test('a deep link to a decided request says so', async ({ page, stack }) => {
   const a = await approval(stack);
   await stack.control('/control/resolve', { id: a.id, state: 'denied', resolution: 'channel' });
   await page.goto('/#approval=' + a.id);
-  await page.reload(); // a hash-only navigation does not load the page again
-  await expect(T(page, 'notice')).toHaveText('That request was already decided.');
+  await expect(T(page, 'deeplink-notice')).toHaveText('That request was already decided.');
   await expect(cards(page)).toHaveCount(0);
 });
 
-test('a deep link to an unknown request says so', async ({ page, stack }) => {
+test('a deep link to an unknown request says so, and the message survives an SSE reset', async ({ page, stack }) => {
   await signIn(page, stack);
-  await page.goto('/#approval=00000000-0000-4000-8000-000000000000');
-  await page.reload();
-  await expect(T(page, 'notice')).toHaveText('That request was not found.');
+  await expect(T(page, 'conn')).toHaveText('live');
+  await page.evaluate(() => { location.hash = '#approval=00000000-0000-4000-8000-000000000000'; });
+  await expect(T(page, 'deeplink-notice')).toHaveText('That request was not found.');
+  await stack.control('/control/emit_reset');
+  await expect(T(page, 'conn')).toHaveText('live');
+  await expect(T(page, 'deeplink-notice')).toHaveText('That request was not found.');
 });
 
 test('a deep link survives the login redirect', async ({ page, stack }) => {
@@ -1009,4 +1045,5 @@ test('a deep link survives the login redirect', async ({ page, stack }) => {
   await T(page, 'password').fill(PASSWORD);
   await T(page, 'login-submit').click();
   await expect(card(page, a.id)).toHaveClass(/linked/);
+  expect(await page.evaluate(() => sessionStorage.getItem('kca.deeplink'))).toBeNull();
 });
