@@ -43,6 +43,15 @@
     app.leaving = true;
     if (app.es) app.es.close();
     // Signing out ends the stream too; that is not an expiry.
+    // Keep a deep link across the sign-in.
+    const link = R.deepLinkId(location.hash);
+    if (link) {
+      try {
+        sessionStorage.setItem('kca.deeplink', '#approval=' + link);
+      } catch (_) {
+        /* storage unavailable: the link is lost, nothing else */
+      }
+    }
     location.replace(expired && !app.loggingOut ? '/login?reason=expired' : '/login');
   }
 
@@ -168,6 +177,7 @@
     card.title.textContent = S(v.tool);
     card.approve.setAttribute('aria-label', 'Approve ' + S(v.tool));
     card.deny.setAttribute('aria-label', 'Deny ' + S(v.tool));
+    card.announced.hidden = v.announced !== true;
     card.meta.replaceChildren();
     rationaleRow(card);
     row(card.meta, 'Source', R.sourceText(v.source));
@@ -285,6 +295,9 @@
     const countdown = el('span', 'countdown');
     countdown.setAttribute('data-testid', 'countdown');
     head.append(title, countdown);
+    const announced = el('p', 'announced', 'Announced in the conversation');
+    announced.setAttribute('data-testid', 'announced');
+    announced.hidden = true;
     const meta = el('dl', 'meta');
     meta.setAttribute('data-testid', 'meta');
     const reasons = el('ul', 'reasons');
@@ -319,7 +332,7 @@
     const status = el('p', 'card-status');
     status.setAttribute('data-testid', 'card-status');
     status.setAttribute('role', 'status');
-    root.append(head, meta, reasons, label, args, hint, actions, status);
+    root.append(head, announced, meta, reasons, label, args, hint, actions, status);
 
     const card = {
       id: view.id,
@@ -327,6 +340,7 @@
       root,
       title,
       countdown,
+      announced,
       meta,
       reasons,
       args,
@@ -563,6 +577,43 @@
     for (const id of plan.remove) removeCard(id, null);
     for (const v of plan.upsert) upsert(v);
     title();
+    handleDeepLink();
+  }
+
+  // `#approval=<id>`: once, after the first list render. Scrolls to and highlights the card; an id that is not listed is
+  // fetched once. Never refetched on later events.
+  function showLinked(id) {
+    const card = app.cards.get(id);
+    if (!card) return false;
+    for (const c of document.querySelectorAll('.card.linked')) c.classList.remove('linked');
+    card.root.classList.add('linked');
+    card.root.scrollIntoView({ block: 'center' });
+    return true;
+  }
+
+  function handleDeepLink() {
+    if (app.deeplinkDone) return;
+    app.deeplinkDone = true;
+    const id = R.deepLinkId(location.hash);
+    if (!id) return;
+    const clear = () => {
+      try {
+        history.replaceState(null, '', location.pathname + location.search);
+      } catch (_) {
+        /* ignore */
+      }
+    };
+    if (showLinked(id)) return clear();
+    api('/api/approvals/' + encodeURIComponent(id)).then((r) => {
+      if (app.leaving) return;
+      clear();
+      if (r.status === 200 && r.body && r.body.state === 'pending' && r.body.id === id) {
+        upsert(r.body);
+        showLinked(id);
+      } else if (r.status === 200 && r.body && r.body.state) setNotice('That request was already decided.');
+      else if (r.status === 404) setNotice('That request was not found.');
+      else setNotice('That request could not be loaded.');
+    });
   }
 
   // After a reset: re-list with backoff until it works; a snapshot (authoritative) cancels it.
@@ -763,7 +814,8 @@
     badge.setAttribute('data-testid', 'history-state');
     const sub = el('span', 'sub');
     const bits = [];
-    if (v.resolution) bits.push('by ' + S(v.resolution));
+    const decidedBy = R.resolutionText(v.resolution);
+    if (decidedBy) bits.push(decidedBy);
     // The run label as on the card; a decided request is no longer waited on, so the "waiting" suffix of a parked one is left off.
     const runLine = R.runText({ agent_run: v.agent_run });
     if (runLine) bits.push(runLine);

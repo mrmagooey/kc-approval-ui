@@ -944,3 +944,69 @@ test('history: 80 characters is a plain span, 81 is a disclosure', async ({ page
   await expect(page.locator('span[data-testid=history-rationale]')).toHaveCount(1);
   await expect(page.locator('details[data-testid=history-rationale]')).toHaveCount(1);
 });
+
+test('an announced request says so, an unannounced one does not', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { announced: true });
+  const b = await approval(stack, { tool: 'mail__send' });
+  await expect(card(page, a.id)).toBeVisible();
+  await expect(card(page, b.id)).toBeVisible();
+  await expect(card(page, a.id).getByTestId('announced')).toHaveText('Announced in the conversation');
+  await expect(card(page, b.id).getByTestId('announced')).toBeHidden();
+});
+
+test('history says how a request was decided', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { tool: 'files__delete' });
+  const b = await approval(stack, { tool: 'mail__send' });
+  await stack.control('/control/resolve', { id: a.id, state: 'denied', resolution: 'channel' });
+  await stack.control('/control/resolve', { id: b.id, state: 'approved', resolution: 'admin' });
+  await T(page, 'tab-history').click();
+  await expect(T(page, 'history-item')).toHaveCount(2);
+  await expect(T(page, 'history-item').filter({ hasText: 'files__delete' })).toContainText('decided in the channel');
+  await expect(T(page, 'history-item').filter({ hasText: 'mail__send' })).toContainText('decided by an operator');
+});
+
+test('a deep link to a listed card highlights it', async ({ page, stack }) => {
+  await addUser(stack);
+  const a = await approval(stack);
+  const b = await approval(stack, { tool: 'mail__send' });
+  await page.goto('/login');
+  await T(page, 'username').fill('alice');
+  await T(page, 'password').fill(PASSWORD);
+  await T(page, 'login-submit').click();
+  await expect(card(page, b.id)).toBeVisible();
+  await page.goto('/#approval=' + a.id);
+  await page.reload(); // a hash-only navigation does not load the page again
+  await expect(card(page, a.id)).toHaveClass(/linked/);
+  await expect(card(page, b.id)).not.toHaveClass(/linked/);
+});
+
+test('a deep link to a decided request says so', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await stack.control('/control/resolve', { id: a.id, state: 'denied', resolution: 'channel' });
+  await page.goto('/#approval=' + a.id);
+  await page.reload(); // a hash-only navigation does not load the page again
+  await expect(T(page, 'notice')).toHaveText('That request was already decided.');
+  await expect(cards(page)).toHaveCount(0);
+});
+
+test('a deep link to an unknown request says so', async ({ page, stack }) => {
+  await signIn(page, stack);
+  await page.goto('/#approval=00000000-0000-4000-8000-000000000000');
+  await page.reload();
+  await expect(T(page, 'notice')).toHaveText('That request was not found.');
+});
+
+test('a deep link survives the login redirect', async ({ page, stack }) => {
+  await addUser(stack);
+  const a = await approval(stack);
+  await approval(stack, { tool: 'mail__send' });
+  await page.goto('/#approval=' + a.id);
+  await expect(page).toHaveURL(/\/login$/);
+  await T(page, 'username').fill('alice');
+  await T(page, 'password').fill(PASSWORD);
+  await T(page, 'login-submit').click();
+  await expect(card(page, a.id)).toHaveClass(/linked/);
+});

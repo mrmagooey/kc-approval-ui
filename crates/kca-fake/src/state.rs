@@ -117,6 +117,8 @@ pub struct Approval {
     /// `{id, profile, mode}` of the subagent run the request was asked inside; `None` omits the member (a turn's own call).
     pub agent_run: Option<Value>,
     pub parked: bool,
+    /// The notice was delivered to the conversation.
+    pub announced: bool,
 }
 
 impl Approval {
@@ -132,6 +134,7 @@ impl Approval {
             "arguments_sha256": self.digest, "turn_id": self.turn_id,
             "channel_instance": self.channel_instance, "conversation_ref": self.conversation_ref,
             "created_at": self.created_at, "expires_at": self.expires_at, "decided_at": self.decided_at,
+            "announced": self.announced,
         });
         if let Some(r) = &self.rationale {
             v["rationale"] = json!(r);

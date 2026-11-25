@@ -13,6 +13,9 @@ present only with cores that have the tool-call rationale feature; older cores s
 given"). It is model-written text and **unverified**: a prompt-injected model can lie in it. The UI labels it as such,
 escapes it like all other text, and keeps the arguments as the thing to review.
 
+A request the core announced in the run's conversation (`announced: true`) is labelled on its card, and the link in that
+notice, `<UI URL>/#approval=<id>`, opens the UI at that card (also across sign-in).
+
 ## Who can sign in ("approved users")
 
 An approved user is any account that KubeClaw's `POST /authenticate` admits. Pending and disabled accounts, including

@@ -1441,12 +1441,19 @@ async fn rationale_is_omitted_unless_given_and_null_is_explicit() {
     let (f, tok) = setup().await;
     let mk = |extra: Value| {
         let mut b = json!({"owner": "alice", "tool": "t", "arguments": {}, "ttl_secs": 600});
-        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         b
     };
     let none = ctl(&f, "create_approval", mk(json!({}))).await;
     let null = ctl(&f, "create_approval", mk(json!({"rationale": null}))).await;
-    let text = ctl(&f, "create_approval", mk(json!({"rationale": "to tidy up"}))).await;
+    let text = ctl(
+        &f,
+        "create_approval",
+        mk(json!({"rationale": "to tidy up"})),
+    )
+    .await;
     let id = |v: &Value| v["id"].as_str().unwrap().to_string();
 
     let (_, d) = get(&f, &tok, &format!("/v1/approvals/{}", id(&none))).await;
@@ -1486,7 +1493,43 @@ async fn set_rationale_changes_or_omits_it_and_answers_404_and_409() {
     ctl(&f, "set_rationale", json!({"id": id})).await;
     let (_, d) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
     assert!(d.get("rationale").is_none());
-    ctl(&f, "resolve", json!({"id": id, "state": "denied", "resolution": "api"})).await;
+    ctl(
+        &f,
+        "resolve",
+        json!({"id": id, "state": "denied", "resolution": "api"}),
+    )
+    .await;
     let (st, _) = ctl_raw(&f, "set_rationale", json!({"id": id})).await;
     assert_eq!(st, 409);
+}
+
+#[tokio::test]
+async fn announced_defaults_false_is_settable_at_create_and_later() {
+    let (f, tok) = setup().await;
+    let (id, _) = create(&f, "alice", json!({}), 600).await;
+    let (_, d) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
+    assert_eq!(d["announced"], false);
+    let (st, _) = ctl_raw(
+        &f,
+        "set_announced",
+        json!({"id": uuid::Uuid::new_v4(), "announced": true}),
+    )
+    .await;
+    assert_eq!(st, 404);
+    ctl(&f, "set_announced", json!({"id": id, "announced": true})).await;
+    let (_, d) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
+    assert_eq!(d["announced"], true);
+    let v = ctl(
+        &f,
+        "create_approval",
+        json!({"owner": "alice", "tool": "t", "announced": true}),
+    )
+    .await;
+    let (_, d) = get(
+        &f,
+        &tok,
+        &format!("/v1/approvals/{}", v["id"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(d["announced"], true);
 }

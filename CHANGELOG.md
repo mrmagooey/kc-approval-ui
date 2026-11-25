@@ -2,6 +2,13 @@
 
 ## Unreleased / 0.1.0
 
+- Parked approval announcements: a pending card whose request was announced in the conversation (`announced: true`)
+  says "Announced in the conversation". History shows how a request was decided (`resolution`): "decided in the channel",
+  "decided in the approval UI", "decided by an operator", "expired", "cancelled"; any other value stays "by <value>"
+  (escaped). A link `/#approval=<id>` scrolls to and highlights that card; an id that is not listed is fetched once and
+  shown if still pending, otherwise "That request was already decided." / "That request was not found.". The fragment
+  survives the sign-in redirect (kept in `sessionStorage`). `kca-fake` gains `announced` (on `create_approval` and
+  `/control/set_announced`).
 - Subagent approvals show the files passed to the run: a `source` of kind `agent` with `attachments`
   (`[{name, mime, size}]`) is labelled "subagent <profile> with N file(s): a, b, c, …" (at most 3 names, the mime when a
   file has no name, all escaped). A missing or malformed `attachments` is ignored, so older cores keep the plain label.
