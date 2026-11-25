@@ -610,7 +610,11 @@
     const hash = location.hash;
     if (hash === app.linkedHash) return;
     const raw = R.deepLinkId(hash);
-    if (!raw) return;
+    if (!raw) {
+      // Not a link (any more): drop an in-flight fetch for a previous link.
+      app.linkedHash = '';
+      return;
+    }
     app.linkedHash = hash;
     setLinkNotice('');
     const clear = () => {

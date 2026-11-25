@@ -1016,6 +1016,30 @@ test('an invalid deep link does nothing', async ({ page, stack }) => {
   await expect(page.locator('.card.linked')).toHaveCount(0);
 });
 
+test('a stale deep link fetch is dropped when the hash stops being a link', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id)).toBeVisible();
+  const id = '00000000-0000-4000-8000-000000000001';
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let seen = false;
+  await page.route('**/api/approvals/' + id, async (route) => {
+    seen = true;
+    await gate;
+    await route.continue();
+  });
+  await page.evaluate((i) => { location.hash = '#approval=' + i; }, id);
+  await expect.poll(() => seen).toBe(true);
+  await page.evaluate(() => { location.hash = '#approval=a/b'; });
+  const done = page.waitForResponse((r) => r.url().endsWith('/api/approvals/' + id));
+  release();
+  await done;
+  await page.waitForTimeout(300);
+  await expect(T(page, 'deeplink-notice')).toBeHidden();
+  await expect(page.locator('.card.linked')).toHaveCount(0);
+});
+
 test('a deep link to a decided request says so', async ({ page, stack }) => {
   await signIn(page, stack);
   const a = await approval(stack);
@@ -1030,7 +1054,9 @@ test('a deep link to an unknown request says so, and the message survives an SSE
   await expect(T(page, 'conn')).toHaveText('live');
   await page.evaluate(() => { location.hash = '#approval=00000000-0000-4000-8000-000000000000'; });
   await expect(T(page, 'deeplink-notice')).toHaveText('That request was not found.');
+  const relist = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/approvals' && r.request().method() === 'GET');
   await stack.control('/control/emit_reset');
+  await relist; // the reset was processed
   await expect(T(page, 'conn')).toHaveText('live');
   await expect(T(page, 'deeplink-notice')).toHaveText('That request was not found.');
 });
