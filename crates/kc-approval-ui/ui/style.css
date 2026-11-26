@@ -155,3 +155,7 @@ main { max-width: 860px; margin: 0 auto; padding: 16px; }
   .history li { grid-template-columns: 1fr; }
   .toasts { left: 12px; right: 12px; max-width: none; }
 }
+
+.announced { margin: 4px 0 0; color: var(--muted); font-size: 0.85rem; }
+.announced[hidden] { display: none; }
+.card.linked { outline: 2px solid var(--accent); outline-offset: 2px; }

@@ -373,3 +373,41 @@ test('runText is empty without a run and tolerates malformed values', () => {
   for (const v of [{}, null, undefined, { agent_run: null }, { agent_run: 'x' }, { parked: true }]) assert.equal(R.runText(v), '');
   assert.equal(R.runText({ agent_run: {} }), 'inside subagent run');
 });
+
+test('resolutionText labels known resolutions and escapes unknown ones', () => {
+  assert.equal(R.resolutionText('channel'), 'decided in the channel');
+  assert.equal(R.resolutionText('api'), 'decided in the approval UI');
+  assert.equal(R.resolutionText('admin'), 'decided by an operator');
+  assert.equal(R.resolutionText('timeout'), 'expired');
+  assert.equal(R.resolutionText('turn_cancelled'), 'cancelled');
+  assert.equal(R.resolutionText('record_failed'), 'by record_failed');
+  assert.equal(R.resolutionText('a‮b'), 'by a\\u202Eb');
+  assert.equal(R.resolutionText('toString'), 'by toString');
+  for (const v of [null, undefined, '', 5, {}]) assert.equal(R.resolutionText(v), '');
+});
+
+test('deepLinkId accepts only #approval=<[A-Za-z0-9_-]{1,128}>', () => {
+  assert.equal(R.deepLinkId('#approval=abc-123_X'), 'abc-123_X');
+  assert.equal(R.deepLinkId('#approval=' + 'a'.repeat(128)), 'a'.repeat(128));
+  for (const v of ['', '#', '#approval=', '#approval=' + 'a'.repeat(129), '#approval=a b', '#approval=a/b', '#approval=a&b=c',
+    '#approval=a%20b', '#approval=<x>', '#other=abc', 'approval=abc', '#approval=abc\n', null, undefined, 5]) {
+    assert.equal(R.deepLinkId(v), null, String(v));
+  }
+});
+
+test('login.js and render.js agree on the deep link regex', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = path.join(__dirname, '../../crates/kc-approval-ui/ui');
+  const lit = (file) => {
+    const m = /\/\^#approval=(\([^/]*\)|[^/]*)\$\//.exec(fs.readFileSync(path.join(dir, file), 'utf8'));
+    assert.ok(m, file + ' has the regex');
+    return new RegExp('^#approval=' + m[1].replace(/^\(|\)$/g, '') + '$');
+  };
+  const re = lit('login.js');
+  assert.equal(lit('render.js').source, re.source);
+  for (const v of ['#approval=abc-123_X', '#approval=' + 'a'.repeat(128), '', '#approval=', '#approval=' + 'a'.repeat(129),
+    '#approval=a/b', '#approval=a b', '#approval=abc\n', '#other=abc']) {
+    assert.equal(re.test(v), R.deepLinkId(v) !== null, JSON.stringify(v));
+  }
+});

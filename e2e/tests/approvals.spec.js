@@ -944,3 +944,132 @@ test('history: 80 characters is a plain span, 81 is a disclosure', async ({ page
   await expect(page.locator('span[data-testid=history-rationale]')).toHaveCount(1);
   await expect(page.locator('details[data-testid=history-rationale]')).toHaveCount(1);
 });
+
+test('an announced request says so, an unannounced one does not', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { announced: true });
+  const b = await approval(stack, { tool: 'mail__send' });
+  await expect(card(page, a.id)).toBeVisible();
+  await expect(card(page, b.id)).toBeVisible();
+  await expect(card(page, a.id).getByTestId('announced')).toHaveText('Announced in the conversation');
+  await expect(card(page, b.id).getByTestId('announced')).toBeHidden();
+});
+
+test('history says how a request was decided', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { tool: 'files__delete' });
+  const b = await approval(stack, { tool: 'mail__send' });
+  await stack.control('/control/resolve', { id: a.id, state: 'denied', resolution: 'channel' });
+  await stack.control('/control/resolve', { id: b.id, state: 'approved', resolution: 'admin' });
+  await T(page, 'tab-history').click();
+  await expect(T(page, 'history-item')).toHaveCount(2);
+  await expect(T(page, 'history-item').filter({ hasText: 'files__delete' })).toContainText('decided in the channel');
+  await expect(T(page, 'history-item').filter({ hasText: 'mail__send' })).toContainText('decided by an operator');
+});
+
+test('a deep link to a listed card highlights it', async ({ page, stack }) => {
+  await addUser(stack);
+  const a = await approval(stack);
+  const b = await approval(stack, { tool: 'mail__send' });
+  await page.goto('/login');
+  await T(page, 'username').fill('alice');
+  await T(page, 'password').fill(PASSWORD);
+  await T(page, 'login-submit').click();
+  await expect(card(page, b.id)).toBeVisible();
+  await page.goto('/#approval=' + a.id);
+  await expect(card(page, a.id)).toHaveClass(/linked/);
+  await expect(card(page, a.id)).toBeInViewport();
+  await expect(card(page, b.id)).not.toHaveClass(/linked/);
+  expect(await page.evaluate(() => location.hash)).toBe('');
+});
+
+test('a deep link in an open tab works on hashchange', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  const b = await approval(stack, { tool: 'mail__send' });
+  await expect(card(page, a.id)).toBeVisible();
+  await expect(card(page, b.id)).toBeVisible();
+  await page.evaluate((id) => { location.hash = '#approval=' + id; }, b.id);
+  await expect(card(page, b.id)).toHaveClass(/linked/);
+  await expect(card(page, a.id)).not.toHaveClass(/linked/);
+  await page.evaluate((id) => { location.hash = '#approval=' + id; }, a.id);
+  await expect(card(page, a.id)).toHaveClass(/linked/);
+  await expect(card(page, b.id)).not.toHaveClass(/linked/);
+});
+
+test('a deep link id in upper case highlights a pending card', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id)).toBeVisible();
+  await page.evaluate((id) => { location.hash = '#approval=' + id.toUpperCase(); }, a.id);
+  await expect(card(page, a.id)).toHaveClass(/linked/);
+  await expect(T(page, 'deeplink-notice')).toBeHidden();
+});
+
+test('an invalid deep link does nothing', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id)).toBeVisible();
+  await page.evaluate(() => { location.hash = '#approval=a/b'; });
+  await page.waitForTimeout(300);
+  await expect(T(page, 'deeplink-notice')).toBeHidden();
+  await expect(page.locator('.card.linked')).toHaveCount(0);
+});
+
+test('a stale deep link fetch is dropped when the hash stops being a link', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id)).toBeVisible();
+  const id = '00000000-0000-4000-8000-000000000001';
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let seen = false;
+  await page.route('**/api/approvals/' + id, async (route) => {
+    seen = true;
+    await gate;
+    await route.continue();
+  });
+  await page.evaluate((i) => { location.hash = '#approval=' + i; }, id);
+  await expect.poll(() => seen).toBe(true);
+  await page.evaluate(() => { location.hash = '#approval=a/b'; });
+  const done = page.waitForResponse((r) => r.url().endsWith('/api/approvals/' + id));
+  release();
+  await done;
+  await page.waitForTimeout(300);
+  await expect(T(page, 'deeplink-notice')).toBeHidden();
+  await expect(page.locator('.card.linked')).toHaveCount(0);
+});
+
+test('a deep link to a decided request says so', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await stack.control('/control/resolve', { id: a.id, state: 'denied', resolution: 'channel' });
+  await page.goto('/#approval=' + a.id);
+  await expect(T(page, 'deeplink-notice')).toHaveText('That request was already decided.');
+  await expect(cards(page)).toHaveCount(0);
+});
+
+test('a deep link to an unknown request says so, and the message survives an SSE reset', async ({ page, stack }) => {
+  await signIn(page, stack);
+  await expect(T(page, 'conn')).toHaveText('live');
+  await page.evaluate(() => { location.hash = '#approval=00000000-0000-4000-8000-000000000000'; });
+  await expect(T(page, 'deeplink-notice')).toHaveText('That request was not found.');
+  const relist = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/approvals' && r.request().method() === 'GET');
+  await stack.control('/control/emit_reset');
+  await relist; // the reset was processed
+  await expect(T(page, 'conn')).toHaveText('live');
+  await expect(T(page, 'deeplink-notice')).toHaveText('That request was not found.');
+});
+
+test('a deep link survives the login redirect', async ({ page, stack }) => {
+  await addUser(stack);
+  const a = await approval(stack);
+  await approval(stack, { tool: 'mail__send' });
+  await page.goto('/#approval=' + a.id);
+  await expect(page).toHaveURL(/\/login$/);
+  await T(page, 'username').fill('alice');
+  await T(page, 'password').fill(PASSWORD);
+  await T(page, 'login-submit').click();
+  await expect(card(page, a.id)).toHaveClass(/linked/);
+  expect(await page.evaluate(() => sessionStorage.getItem('kca.deeplink'))).toBeNull();
+});

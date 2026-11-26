@@ -3,6 +3,21 @@
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
 
+  // Where to go after signing in: '/', plus a `#approval=<id>` fragment kept by the app across the redirect.
+  function landing() {
+    let frag = '';
+    try {
+      const saved = sessionStorage.getItem('kca.deeplink');
+      sessionStorage.removeItem('kca.deeplink');
+      // Must stay in sync with deepLinkId in render.js (checked by a unit test).
+      const m = /^#approval=[A-Za-z0-9_-]{1,128}$/.exec(saved || '');
+      if (m) frag = m[0];
+    } catch (_) {
+      /* storage unavailable */
+    }
+    return '/' + frag;
+  }
+
   function showError(text) {
     const e = $('login-error');
     e.textContent = text;
@@ -19,7 +34,7 @@
     try {
       const me = await fetch('/api/me', { credentials: 'same-origin' });
       if (me.status === 200 && params.get('reason') !== 'expired') {
-        location.replace('/');
+        location.replace(landing());
         return;
       }
     } catch (_) {
@@ -55,7 +70,7 @@
         body: JSON.stringify({ username: $('username').value, password: $('password').value }),
       });
       if (r.status === 204) {
-        location.replace('/');
+        location.replace(landing());
         return;
       }
       let body = null;
