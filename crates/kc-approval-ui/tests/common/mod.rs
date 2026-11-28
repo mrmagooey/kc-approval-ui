@@ -162,6 +162,30 @@ impl Env {
         v["user_id"].as_str().unwrap().parse().unwrap()
     }
 
+    /// `add_user` with extra control members merged in (`tools_grant`, `volumes_admin`, ...).
+    pub async fn add_user_with(&self, name: &str, pw: &str, extra: Value) -> Uuid {
+        let mut body = json!({"username": name, "password": pw});
+        if let (Some(b), Some(x)) = (body.as_object_mut(), extra.as_object()) {
+            for (k, v) in x {
+                b.insert(k.clone(), v.clone());
+            }
+        }
+        let v = self.ctl("add_user", body).await;
+        v["user_id"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// The fake's `{gets, lists, puts, deletes}` counters.
+    pub async fn tools_stats(&self) -> Value {
+        self.http
+            .get(format!("{}/control/tools_stats", self.fake.control))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
     /// Logs in and returns the `name=value` cookie and the session id.
     pub async fn login(&self, user: &str, pw: &str) -> (String, SessionId) {
         let r = self
