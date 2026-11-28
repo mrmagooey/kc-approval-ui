@@ -61,14 +61,27 @@
     return notes;
   }
 
-  // Walks the wire-faithful tree iteratively: the first duplicate member name and the first number lexeme that would
-  // not survive JSON.parse and JSON.stringify (non-finite, or an integer beyond +-(2^53 - 1)).
+  // serde_json's default recursion limit, which core's JSON extractor uses: deeper drafts are refused here.
+  const MAX_DEPTH = 128;
+
+  // Walks the wire-faithful tree iteratively: nesting beyond MAX_DEPTH, the first duplicate member name and the first
+  // number lexeme that would not survive JSON.parse and JSON.stringify (non-finite, or an integer beyond +-(2^53 - 1)).
+  // A fractional lexeme that loses precision (1.00000000000000000001) is NOT refused: it parses to the same f64 the BFF
+  // and core store, so the diff shows exactly what is saved. That relies on the save path sending JSON.stringify of the
+  // parsed manifest, never the raw draft text.
   function scanRaw(tree) {
     let dup = null;
     let bad = null;
     const todo = [tree];
+    const depth = new Map([[tree, 1]]);
     while (todo.length) {
       const n = todo.pop();
+      if (n.k === 'obj' || n.k === 'arr') {
+        const d = depth.get(n);
+        if (d > MAX_DEPTH) return { deep: true, dup: null, bad: null };
+        for (const c of n.k === 'obj' ? n.entries.map((e) => e.value) : n.items) depth.set(c, d + 1);
+        depth.delete(n);
+      }
       if (n.k === 'obj') {
         const seen = new Set();
         for (const e of n.entries) {
@@ -83,7 +96,7 @@
         if (!Number.isFinite(x) || (/^-?\d+$/.test(n.lex) && Math.abs(Number(BigInt(n.lex))) > Number.MAX_SAFE_INTEGER)) bad = n.lex;
       }
     }
-    return { dup, bad };
+    return { deep: false, dup, bad };
   }
 
   function parseDraft(text, mode) {
@@ -94,7 +107,8 @@
       return { ok: false, error: 'Not valid JSON: ' + (e && e.message ? e.message : String(e)) };
     }
     if (!isObj(manifest)) return { ok: false, error: 'The manifest must be a JSON object.' };
-    const { dup, bad } = scanRaw(render.rawParse(text));
+    const { deep, dup, bad } = scanRaw(render.rawParse(text));
+    if (deep) return { ok: false, error: 'Too deeply nested (max ' + MAX_DEPTH + ' levels)' };
     if (dup !== null) return { ok: false, error: 'Duplicate key "' + dup + '". Remove one.' };
     if (bad !== null) return { ok: false, error: 'Number out of range: ' + bad };
     if (typeof manifest.name !== 'string') return { ok: false, error: 'The manifest needs a "name" (a string).' };
