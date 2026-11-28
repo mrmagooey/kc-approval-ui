@@ -10,7 +10,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use kc_approval_ui::config::Config;
-use kc_approval_ui::http::{router, AppState};
+use kc_approval_ui::http::{router, router_with_timeout, AppState};
 use kc_approval_ui::hub::HubConfig;
 use kc_approval_ui::session::SessionId;
 use kc_approval_ui::upstream::{SseEvent, SseParser};
@@ -42,6 +42,8 @@ pub struct Opts {
     pub hub: HubConfig,
     /// Point the app at this coordinator URL instead of the fake.
     pub admin_url: Option<String>,
+    /// Serve through `router_with_timeout` with this request timeout.
+    pub request_timeout: Option<Duration>,
 }
 
 impl Default for Opts {
@@ -50,6 +52,7 @@ impl Default for Opts {
             ttl: Duration::from_secs(3600),
             hub: fast_hub(),
             admin_url: None,
+            request_timeout: None,
         }
     }
 }
@@ -75,7 +78,11 @@ pub async fn env(o: Opts) -> Env {
     })
     .unwrap();
     let state = AppState::with_options(Arc::new(config), o.ttl, o.hub).unwrap();
-    let app = router(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+    let app = match o.request_timeout {
+        Some(t) => router_with_timeout(state.clone(), t),
+        None => router(state.clone()),
+    }
+    .into_make_service_with_connect_info::<SocketAddr>();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -104,6 +111,20 @@ impl Env {
     pub fn post(&self, path: &str, cookie: &str) -> RequestBuilder {
         self.http
             .post(self.url(path))
+            .header("origin", &self.origin)
+            .header("cookie", cookie)
+    }
+
+    pub fn put(&self, path: &str, cookie: &str) -> RequestBuilder {
+        self.http
+            .put(self.url(path))
+            .header("origin", &self.origin)
+            .header("cookie", cookie)
+    }
+
+    pub fn delete(&self, path: &str, cookie: &str) -> RequestBuilder {
+        self.http
+            .delete(self.url(path))
             .header("origin", &self.origin)
             .header("cookie", cookie)
     }

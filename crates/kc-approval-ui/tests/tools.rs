@@ -298,3 +298,764 @@ async fn unauthenticated_tools_requests_are_401() {
         assert_eq!(r.status(), 401, "{p}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The write side: compare-then-write PUT and DELETE.
+// ---------------------------------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+async fn stats(e: &Env) -> (u64, u64, u64) {
+    let s = e.tools_stats().await;
+    (
+        s["gets"].as_u64().unwrap(),
+        s["puts"].as_u64().unwrap(),
+        s["deletes"].as_u64().unwrap(),
+    )
+}
+
+async fn put_json(e: &Env, c: &str, name: &str, body: Value) -> (u16, Value) {
+    let r = e
+        .put(&format!("/api/tools/{name}"), c)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+async fn del(e: &Env, c: &str, name: &str, etag: &str) -> (u16, Value) {
+    let r = e
+        .delete(&format!("/api/tools/{name}?etag={etag}"), c)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+async fn etag(e: &Env, c: &str, name: &str) -> String {
+    json_get(e, c, &format!("/api/tools/{name}")).await.1["etag"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn code_of(v: &Value) -> &str {
+    v["code"].as_str().unwrap_or("")
+}
+
+#[tokio::test]
+async fn create_with_null_etag_is_201_with_manifest_etag_and_warnings() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    let (st, v) = put_json(
+        &e,
+        &c,
+        "alpha",
+        json!({"manifest": manifest("alpha"), "etag": null}),
+    )
+    .await;
+    assert_eq!(st, 201);
+    assert_eq!(v["manifest"]["name"], "alpha");
+    assert_eq!(v["warnings"], json!([]));
+    assert_eq!(v["etag"], etag(&e, &c, "alpha").await);
+    assert_eq!(stats(&e).await.1, 1);
+}
+
+#[tokio::test]
+async fn creating_an_existing_name_is_409_exists_and_never_puts() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let (st, v) = put_json(
+        &e,
+        &c,
+        "alpha",
+        json!({"manifest": manifest("alpha"), "etag": null}),
+    )
+    .await;
+    assert_eq!((st, code_of(&v)), (409, "exists"));
+    assert_eq!(v["message"], "a tool named alpha already exists");
+    assert_eq!(stats(&e).await, (1, 0, 0));
+}
+
+#[tokio::test]
+async fn edit_with_the_matching_etag_is_200_and_a_new_etag() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let old = etag(&e, &c, "alpha").await;
+    let mut m = manifest("alpha");
+    m["description"] = json!("edited");
+    let (st, v) = put_json(&e, &c, "alpha", json!({"manifest": m, "etag": old})).await;
+    assert_eq!(st, 200);
+    assert_eq!(v["manifest"]["description"], "edited");
+    assert_ne!(v["etag"], json!(old));
+    assert_eq!(v["etag"], etag(&e, &c, "alpha").await);
+}
+
+#[tokio::test]
+async fn edit_conflict_and_gone_never_write() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let old = etag(&e, &c, "alpha").await;
+    e.ctl(
+        "tools_mutate",
+        json!({"name": "alpha", "patch": {"description": "behind"}}),
+    )
+    .await;
+    let (st, v) = put_json(
+        &e,
+        &c,
+        "alpha",
+        json!({"manifest": manifest("alpha"), "etag": old}),
+    )
+    .await;
+    assert_eq!((st, code_of(&v)), (409, "edit_conflict"));
+    assert_eq!(v["message"], "the tool was changed by someone else");
+    assert_eq!(stats(&e).await.1, 0);
+
+    let cur = etag(&e, &c, "alpha").await;
+    e.ctl("tools_remove", json!({"name": "alpha"})).await;
+    let (st, v) = put_json(
+        &e,
+        &c,
+        "alpha",
+        json!({"manifest": manifest("alpha"), "etag": cur}),
+    )
+    .await;
+    assert_eq!((st, code_of(&v)), (409, "gone"));
+    assert_eq!(v["message"], "that tool no longer exists");
+    assert_eq!(stats(&e).await.1, 0);
+
+    // An absent etag member never reaches upstream.
+    let before = stats(&e).await;
+    let (st, v) = put_json(&e, &c, "alpha", json!({"manifest": manifest("alpha")})).await;
+    assert_eq!(
+        (st, code_of(&v), v["field"].as_str()),
+        (400, "bad_request", Some("etag"))
+    );
+    assert_eq!(stats(&e).await, before);
+}
+
+#[tokio::test]
+async fn etag_is_hash_of_upstream_bytes() {
+    let e = env(Opts::default()).await;
+    let (c, sid) = user(&e, "alice", "admin").await;
+    // Stored in an order and with whitespace-bearing strings unlike the fake's GET form.
+    let mut m = serde_json::Map::new();
+    for k in [
+        "timeout_seconds",
+        "needs_workspace",
+        "name",
+        "image",
+        "description",
+    ] {
+        m.insert(k.into(), manifest("alpha")[k].clone());
+    }
+    m.insert("credentials".into(), json!([]));
+    m.insert("args_json_schema".into(), json!({"type": "object"}));
+    seed(&e, vec![Value::Object(m)]).await;
+    let raw = direct_bytes(&e, &token_of(&e, &sid), "alpha").await;
+    let want = hex(&raw);
+    assert_eq!(etag(&e, &c, "alpha").await, want);
+    let (st, v) = put_json(
+        &e,
+        &c,
+        "alpha",
+        json!({"manifest": manifest("alpha"), "etag": want}),
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+}
+
+/// A coordinator stub whose GET is pretty-printed, so the BFF's own re-serialisation differs from
+/// core's bytes. Counts PUTs.
+async fn pretty_stub(puts: Arc<AtomicUsize>) -> String {
+    let body = "{\n  \"name\": \"x\",\n  \"image\": \"i\"\n}\n";
+    let app = axum::Router::new()
+        .route(
+            "/authenticate",
+            post(|| async { axum::Json(json!({"token": "t"})) }),
+        )
+        .route(
+            "/admin/whoami",
+            get(|| async {
+                axum::Json(json!({"user_id": uuid::Uuid::new_v4(), "username": "alice"}))
+            }),
+        )
+        .route(
+            "/admin/registry/tools/x",
+            get(move || async move { ([("content-type", "application/json")], body) }).put(
+                move || {
+                    let p = puts.clone();
+                    async move {
+                        p.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(json!({"name": "x", "image": "i"}))
+                    }
+                },
+            ),
+        );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn an_etag_of_the_bffs_own_reserialisation_is_edit_conflict() {
+    let puts = Arc::new(AtomicUsize::new(0));
+    let e = env(Opts {
+        admin_url: Some(pretty_stub(puts.clone()).await),
+        ..Opts::default()
+    })
+    .await;
+    let (c, _) = e.login("alice", "pw").await;
+    let (_, v) = json_get(&e, &c, "/api/tools/x").await;
+    let theirs = v["etag"].as_str().unwrap().to_string();
+    let own = hex(serde_json::to_string(&v["manifest"]).unwrap().as_bytes());
+    assert_eq!(
+        theirs,
+        hex("{\n  \"name\": \"x\",\n  \"image\": \"i\"\n}\n".as_bytes())
+    );
+    assert_ne!(theirs, own);
+    let m = json!({"name": "x", "image": "i"});
+    let (st, v) = put_json(&e, &c, "x", json!({"manifest": m, "etag": own})).await;
+    assert_eq!((st, code_of(&v)), (409, "edit_conflict"));
+    assert_eq!(puts.load(Ordering::SeqCst), 0);
+    let (st, _) = put_json(&e, &c, "x", json!({"manifest": m, "etag": theirs})).await;
+    assert_eq!(st, 200);
+    assert_eq!(puts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn warnings_ride_outside_the_manifest() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    let mut m = manifest("alpha");
+    m["requires_approval"] = json!(true);
+    m["parallel_safe"] = json!(true);
+    let (st, v) = put_json(&e, &c, "alpha", json!({"manifest": m, "etag": null})).await;
+    assert_eq!(st, 201);
+    assert_eq!(
+        v["warnings"],
+        json!(["parallel_safe has no effect while requires_approval is true (approval-gated calls run alone)"])
+    );
+    assert!(v["manifest"].get("warnings").is_none());
+    assert_eq!(v["manifest"]["parallel_safe"], true);
+}
+
+#[tokio::test]
+async fn name_mismatch_is_400_before_any_upstream_request() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    let mut no_name = manifest("alpha");
+    no_name.as_object_mut().unwrap().remove("name");
+    for m in [manifest("beta"), no_name] {
+        let (st, v) = put_json(&e, &c, "alpha", json!({"manifest": m, "etag": null})).await;
+        assert_eq!(
+            (st, code_of(&v), v["field"].as_str()),
+            (400, "name_mismatch", Some("name"))
+        );
+    }
+    assert_eq!(stats(&e).await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn an_invalid_name_is_404_before_the_body_is_read() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    let r = e
+        .put("/api/tools/Bad", &c)
+        .body("garbage, not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(code_of(&r.json::<Value>().await.unwrap()), "not_found");
+    let r = e
+        .delete("/api/tools/Bad?etag=nope", &c)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404);
+    assert_eq!(stats(&e).await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn an_undecodable_name_segment_is_json_404_on_every_method() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    for req in [
+        e.get("/api/tools/%FF", &c),
+        e.put("/api/tools/%FF", &c).body("{}"),
+        e.delete("/api/tools/%FF?etag=x", &c),
+    ] {
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), 404);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(
+            (code_of(&v), v["message"].as_str()),
+            ("not_found", Some("no such tool"))
+        );
+    }
+    assert_eq!(stats(&e).await, (0, 0, 0));
+    // The session is still checked first.
+    let r = e.http.get(e.url("/api/tools/%FF")).send().await.unwrap();
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn core_400_passes_through_with_message_and_field() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    let mut tag_only = manifest("alpha");
+    tag_only["image"] = json!("registry.invalid/alpha:latest");
+    let mut unknown = manifest("alpha");
+    unknown["bogus"] = json!(1);
+    for (name, m, field) in [
+        ("alpha", tag_only, "image"),
+        ("alpha", unknown, "bogus"),
+        ("kubeclaw_x", manifest("kubeclaw_x"), "name"),
+    ] {
+        let (st, v) = put_json(&e, &c, name, json!({"manifest": m, "etag": null})).await;
+        assert_eq!((st, code_of(&v)), (400, "bad_request"), "{v}");
+        assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
+        assert!(v["field"].is_string(), "{field}: {v}");
+    }
+    let mut tag_only = manifest("alpha");
+    tag_only["image"] = json!("registry.invalid/alpha:latest");
+    let (_, v) = put_json(&e, &c, "alpha", json!({"manifest": tag_only, "etag": null})).await;
+    assert_eq!(v["field"], "image");
+}
+
+#[tokio::test]
+async fn delete_with_the_matching_etag_is_204_and_empty() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let et = etag(&e, &c, "alpha").await;
+    let r = e
+        .delete(&format!("/api/tools/alpha?etag={et}"), &c)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    assert!(r.bytes().await.unwrap().is_empty());
+    assert_eq!(json_get(&e, &c, "/api/tools/alpha").await.0, 404);
+}
+
+#[tokio::test]
+async fn delete_with_a_stale_etag_is_409_edit_conflict_and_the_tool_survives() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let et = etag(&e, &c, "alpha").await;
+    e.ctl(
+        "tools_mutate",
+        json!({"name": "alpha", "patch": {"description": "behind"}}),
+    )
+    .await;
+    let (st, v) = del(&e, &c, "alpha", &et).await;
+    assert_eq!((st, code_of(&v)), (409, "edit_conflict"));
+    assert_eq!(stats(&e).await.2, 0);
+    assert_eq!(json_get(&e, &c, "/api/tools/alpha").await.0, 200);
+}
+
+#[tokio::test]
+async fn delete_of_a_tool_removed_behind_is_409_gone() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let et = etag(&e, &c, "alpha").await;
+    e.ctl("tools_remove", json!({"name": "alpha"})).await;
+    let (st, v) = del(&e, &c, "alpha", &et).await;
+    assert_eq!((st, code_of(&v)), (409, "gone"));
+    assert_eq!(stats(&e).await.2, 0);
+}
+
+#[tokio::test]
+async fn delete_etag_missing_repeated_or_malformed_is_400_without_upstream() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let et = etag(&e, &c, "alpha").await;
+    let before = stats(&e).await;
+    let upper = et.to_uppercase();
+    for q in [
+        String::new(),
+        "?etag=".into(),
+        "?x=1".into(),
+        format!("?etag={et}&etag={et}"),
+        format!("?etag={}", &et[..63]),
+        format!("?etag={upper}"),
+    ] {
+        let r = e
+            .delete(&format!("/api/tools/alpha{q}"), &c)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "{q}");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(
+            (code_of(&v), v["field"].as_str()),
+            ("bad_request", Some("etag"))
+        );
+    }
+    assert_eq!(stats(&e).await, before);
+}
+
+#[tokio::test]
+async fn delete_of_a_referenced_tool_is_409_conflict_with_cores_message() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    e.ctl(
+        "tools_set_referenced",
+        json!({"name": "alpha", "referenced": true}),
+    )
+    .await;
+    let et = etag(&e, &c, "alpha").await;
+    let (st, v) = del(&e, &c, "alpha", &et).await;
+    assert_eq!((st, code_of(&v)), (409, "conflict"));
+    assert_eq!(
+        v["message"],
+        "the tool is still referenced and cannot be deleted"
+    );
+    assert_eq!(json_get(&e, &c, "/api/tools/alpha").await.0, 200);
+}
+
+#[tokio::test]
+async fn delete_404_in_the_gap_passes_through() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let et = etag(&e, &c, "alpha").await;
+    e.ctl(
+        "fail_next",
+        json!({"path": "/admin/registry/tools/alpha", "method": "DELETE", "status": 404, "code": "not_found"}),
+    )
+    .await;
+    let (st, v) = del(&e, &c, "alpha", &et).await;
+    assert_eq!((st, code_of(&v)), (404, "not_found"));
+}
+
+#[tokio::test]
+async fn read_user_cannot_write() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "reader", "read").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let (st, v) = put_json(
+        &e,
+        &c,
+        "beta",
+        json!({"manifest": manifest("beta"), "etag": null}),
+    )
+    .await;
+    assert_eq!((st, code_of(&v)), (403, "forbidden"));
+    let et = etag(&e, &c, "alpha").await;
+    let (st, v) = del(&e, &c, "alpha", &et).await;
+    assert_eq!((st, code_of(&v)), (403, "forbidden"));
+    let s = e.tools_stats().await;
+    assert_eq!(
+        (s["puts"].as_u64(), s["deletes"].as_u64()),
+        (Some(0), Some(0))
+    );
+
+    // An admin without volumes_admin widening volumes gets core's refusal text.
+    let (ca, _) = user(&e, "admin", "admin").await;
+    let mut m = manifest("gamma");
+    m["volumes"] = json!([{"class": "data", "path": "/d"}]);
+    let (st, v) = put_json(&e, &ca, "gamma", json!({"manifest": m, "etag": null})).await;
+    assert_eq!((st, code_of(&v)), (403, "forbidden"));
+    assert_eq!(
+        v["message"],
+        "this operation requires the `admin admin:volumes` permission"
+    );
+}
+
+fn padded(name: &str, total: usize) -> Vec<u8> {
+    let mut m = manifest(name);
+    m["description"] = json!("");
+    let base = json!({"manifest": m, "etag": null}).to_string().len();
+    m["description"] = json!("d".repeat(total - base));
+    let b = json!({"manifest": m, "etag": null})
+        .to_string()
+        .into_bytes();
+    assert_eq!(b.len(), total);
+    b
+}
+
+fn chunked(b: Vec<u8>) -> reqwest::Body {
+    let chunks: Vec<Result<Vec<u8>, std::io::Error>> =
+        b.chunks(8192).map(|c| Ok(c.to_vec())).collect();
+    reqwest::Body::wrap_stream(futures::stream::iter(chunks))
+}
+
+#[tokio::test]
+async fn put_limits_one_mib_only_here() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    const MIB: usize = 1024 * 1024;
+    let r = e
+        .put("/api/tools/small", &c)
+        .header("content-type", "application/json")
+        .body(padded("small", 100 * 1024))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let r = e
+        .put("/api/tools/exact", &c)
+        .header("content-type", "application/json")
+        .body(padded("exact", MIB))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let r = e
+        .put("/api/tools/over", &c)
+        .body(padded("over", MIB + 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    let r = e
+        .put("/api/tools/overc", &c)
+        .body(chunked(padded("overc", MIB + 1)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    let r = e
+        .put("/api/tools/exactc", &c)
+        .body(chunked(padded("exactc", MIB)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    assert_eq!(stats(&e).await.1, 3);
+
+    // Nothing else is widened.
+    let big = vec![b'x'; 16 * 1024 + 1];
+    let r = e
+        .post(
+            &format!("/api/approvals/{}/decision", uuid::Uuid::new_v4()),
+            &c,
+        )
+        .body(big.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    let r = e.post("/auth/login", "").body(big).send().await.unwrap();
+    assert_eq!(r.status(), 413);
+    let et = etag(&e, &c, "small").await;
+    let r = e
+        .delete(&format!("/api/tools/small?etag={et}"), &c)
+        .body(vec![b'x'; 17 * 1024])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 413);
+    assert_eq!(stats(&e).await.2, 0);
+}
+
+#[tokio::test]
+async fn declared_oversize_is_413_before_session() {
+    let e = env(Opts::default()).await;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // No cookie, a declared 2 MiB body that is never sent: the layer answers 413 (Resolution R1).
+    let mut sock = tokio::net::TcpStream::connect(e.addr).await.unwrap();
+    let head = format!(
+        "PUT /api/tools/x HTTP/1.1\r\nHost: {}\r\nOrigin: {}\r\nContent-Length: 2097152\r\n\r\n",
+        e.addr, e.origin
+    );
+    sock.write_all(head.as_bytes()).await.unwrap();
+    let mut buf = vec![0u8; 12];
+    tokio::time::timeout(WAIT, sock.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"HTTP/1.1 413");
+}
+
+#[tokio::test]
+async fn put_and_delete_origin_matrix() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let et = etag(&e, &c, "alpha").await;
+    let before = stats(&e).await;
+    for with_cookie in [true, false] {
+        for method in ["PUT", "DELETE"] {
+            let url = e.url(&format!("/api/tools/alpha?etag={et}"));
+            let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+            let mk = || {
+                let mut r = e
+                    .http
+                    .request(m.clone(), &url)
+                    .body(json!({"manifest": manifest("alpha"), "etag": et}).to_string());
+                if with_cookie {
+                    r = r.header("cookie", &c);
+                }
+                r
+            };
+            let variants = [
+                mk(),
+                mk().header("origin", "null"),
+                mk().header("origin", "http://evil.example"),
+                mk().header("origin", &e.origin)
+                    .header("sec-fetch-site", "cross-site"),
+                mk().header("origin", &e.origin)
+                    .header("origin", "http://evil.example"),
+            ];
+            for r in variants {
+                let r = r.send().await.unwrap();
+                assert_eq!(r.status(), 403, "{method} cookie={with_cookie}");
+                let v: Value = r.json().await.unwrap();
+                assert_eq!(code_of(&v), "origin_mismatch");
+            }
+        }
+    }
+    assert_eq!(stats(&e).await, before);
+    // The right Origin passes.
+    let (st, _) = put_json(
+        &e,
+        &c,
+        "alpha",
+        json!({"manifest": manifest("alpha"), "etag": et}),
+    )
+    .await;
+    assert_eq!(st, 200);
+}
+
+#[tokio::test]
+async fn upstream_401_ends_the_session_on_compare_put_and_delete() {
+    let e = env(Opts::default()).await;
+    user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let path = "/admin/registry/tools/alpha";
+    let mut m = manifest("alpha");
+    m["description"] = json!("changed");
+
+    for method in ["GET", "PUT", "DELETE"] {
+        let (c, _) = e.login("alice", "pw").await;
+        let et = etag(&e, &c, "alpha").await;
+        e.ctl(
+            "fail_next",
+            json!({"path": path, "method": method, "status": 401}),
+        )
+        .await;
+        let (st, v) = if method == "DELETE" {
+            del(&e, &c, "alpha", &et).await
+        } else {
+            put_json(&e, &c, "alpha", json!({"manifest": m, "etag": et})).await
+        };
+        assert_eq!((st, code_of(&v)), (401, "session_expired"), "{method}");
+        assert_eq!(e.get("/api/me", &c).send().await.unwrap().status(), 401);
+        // Nothing was written.
+        let (c2, _) = e.login("alice", "pw").await;
+        assert_eq!(
+            json_get(&e, &c2, "/api/tools/alpha").await.1["manifest"]["description"],
+            "the alpha tool",
+            "{method}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn follow_up_get_failure_gives_null_etag() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let et = etag(&e, &c, "alpha").await;
+    e.ctl(
+        "fail_next",
+        json!({"path": "/admin/registry/tools/alpha", "method": "GET", "skip": 1, "status": 500}),
+    )
+    .await;
+    let mut m = manifest("alpha");
+    m["description"] = json!("written");
+    let (st, v) = put_json(&e, &c, "alpha", json!({"manifest": m, "etag": et})).await;
+    assert_eq!(st, 200);
+    assert!(v["etag"].is_null());
+    assert_eq!(v["manifest"]["description"], "written");
+    assert_eq!(
+        json_get(&e, &c, "/api/tools/alpha").await.1["manifest"]["description"],
+        "written"
+    );
+}
+
+#[tokio::test]
+async fn follow_up_401_answers_200_with_null_etag_and_ends_the_session() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let et = etag(&e, &c, "alpha").await;
+    e.ctl(
+        "fail_next",
+        json!({"path": "/admin/registry/tools/alpha", "method": "GET", "skip": 1, "status": 401}),
+    )
+    .await;
+    let (st, v) = put_json(
+        &e,
+        &c,
+        "alpha",
+        json!({"manifest": manifest("alpha"), "etag": et}),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(v["etag"].is_null());
+    assert_eq!(e.get("/api/me", &c).send().await.unwrap().status(), 401);
+}
+
+#[tokio::test]
+async fn a_stalled_put_is_408_request_timeout() {
+    let e = env(Opts {
+        request_timeout: Some(Duration::from_millis(300)),
+        ..Opts::default()
+    })
+    .await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    e.ctl("tools_set_put_delay", json!({"ms": 1500})).await;
+    let (st, v) = put_json(
+        &e,
+        &c,
+        "alpha",
+        json!({"manifest": manifest("alpha"), "etag": null}),
+    )
+    .await;
+    assert_eq!((st, code_of(&v)), (408, "request_timeout"));
+}
+
+#[tokio::test]
+async fn detail_maps_an_upstream_5xx_and_an_unreachable_upstream() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "read").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    e.ctl(
+        "fail_next",
+        json!({"path": "/admin/registry/tools/alpha", "method": "GET", "status": 503, "code": "unavailable"}),
+    )
+    .await;
+    let (st, v) = json_get(&e, &c, "/api/tools/alpha").await;
+    assert_eq!((st, code_of(&v)), (503, "unavailable"));
+
+    let dead = env(Opts {
+        admin_url: Some("http://127.0.0.1:1".into()),
+        ..Opts::default()
+    })
+    .await;
+    let (id, _) = dead.state.sessions.create(
+        uuid::Uuid::new_v4(),
+        "alice",
+        kc_approval_ui::secret::SecretString::new("t"),
+    );
+    let cookie = format!("kca_session={}", id.as_str());
+    let (st, v) = json_get(&dead, &cookie, "/api/tools/alpha").await;
+    assert_eq!((st, code_of(&v)), (502, "upstream_unavailable"));
+}

@@ -36,6 +36,9 @@ const ACT_TOOL: &str = "CANARY-ACT-TOOL-71e2";
 const ACT_ARGS: &str = "CANARY-ACT-ARGS-0b94";
 const ACT_RESULT: &str = "CANARY-ACT-RESULT-c3d8";
 const ACT_QUERY: &str = "CANARY-ACT-QUERY-52fa";
+const TOOLS_DESC: &str = "CANARY-TOOLS-DESC-8e31";
+const TOOLS_SCHEMA: &str = "CANARY-TOOLS-SCHEMA-4d7a";
+const TOOLS_WARN: &str = "CANARY-TOOLS-WARN-6b02";
 const ERROR_BODY: &str = "CANARY-UPSTREAM-ERROR-3c8f";
 
 #[tokio::test]
@@ -194,6 +197,72 @@ async fn secrets_and_arguments_never_reach_the_logs() {
     atab.expect("tool.finished").await;
     drop(atab);
 
+    // The tools page: a full create, edit, re-pin and delete flow with canaries in a description,
+    // a schema property name and (through the fake's warning) a warning text.
+    let tools_cookie = {
+        e.add_user_with("tooler", PASSWORD, json!({"tools_grant": "admin"}))
+            .await;
+        e.login("tooler", PASSWORD).await.0
+    };
+    let digest = "a".repeat(64);
+    let tool = |desc: &str| {
+        json!({
+            "name": "canary_tool",
+            "image": format!("registry.invalid/canary@sha256:{digest}"),
+            "description": desc,
+            "args_json_schema": {"type": "object", "properties": {TOOLS_SCHEMA: {"type": "string", "description": TOOLS_WARN}}},
+            "credentials": [],
+            "timeout_seconds": 30,
+            "needs_workspace": false,
+            "requires_approval": true,
+            "parallel_safe": true,
+        })
+    };
+    let r = e
+        .put("/api/tools/canary_tool", &tools_cookie)
+        .json(&json!({"manifest": tool(TOOLS_DESC), "etag": null}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let created: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(created["warnings"].as_array().unwrap().len(), 1);
+    let warning = created["warnings"][0].as_str().unwrap().to_string();
+    let etag1 = created["etag"].as_str().unwrap().to_string();
+    let r = e
+        .put("/api/tools/canary_tool", &tools_cookie)
+        .json(&json!({"manifest": tool(&format!("{TOOLS_DESC} edited")), "etag": etag1}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let etag2 = r.json::<serde_json::Value>().await.unwrap()["etag"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = e
+        .get("/api/tools?evil=CANARY-TOOLS-QUERY-1f0c", &tools_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = e
+        .get("/api/tools/canary_tool", &tools_cookie)
+        .send()
+        .await
+        .unwrap();
+    let repinned = r.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(repinned["etag"], etag2);
+    let r = e
+        .delete(
+            &format!("/api/tools/canary_tool?etag={etag2}"),
+            &tools_cookie,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+
     assert_eq!(
         e.post("/auth/logout", &cookie)
             .send()
@@ -217,6 +286,13 @@ async fn secrets_and_arguments_never_reach_the_logs() {
         ("activity arguments", ACT_ARGS),
         ("activity result", ACT_RESULT),
         ("activity query value", ACT_QUERY),
+        ("tools description", TOOLS_DESC),
+        ("tools schema property", TOOLS_SCHEMA),
+        ("tools warning", TOOLS_WARN),
+        ("tools query value", "CANARY-TOOLS-QUERY-1f0c"),
+        ("tools warning text", warning.as_str()),
+        ("tools etag", etag1.as_str()),
+        ("tools etag", etag2.as_str()),
     ] {
         assert!(!logs.contains(secret), "the {what} appears in the logs");
     }
@@ -233,6 +309,11 @@ async fn secrets_and_arguments_never_reach_the_logs() {
         "method=GET path=/api/activity/turns status=200",
         "method=GET path=/api/activity/events status=200",
         "method=POST path=/auth/logout status=204",
+        "method=PUT path=/api/tools/canary_tool status=201",
+        "method=PUT path=/api/tools/canary_tool status=200",
+        "method=GET path=/api/tools status=200",
+        "method=GET path=/api/tools/canary_tool status=200",
+        "method=DELETE path=/api/tools/canary_tool status=204",
     ] {
         assert!(logs.contains(line), "missing access line: {line}");
     }
