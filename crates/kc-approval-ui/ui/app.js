@@ -887,6 +887,8 @@
   // The hash drives the Activity tab; `#approval=<id>` shows Pending and is handled by handleDeepLink.
   function route() {
     const hash = location.hash;
+    // Whatever the new route is, a fetch still in flight for a previous approval link must become a no-op.
+    if (!R.deepLinkId(hash)) app.linkedHash = '';
     const act = R.activityLinkId(hash);
     if (act) {
       showView('activity');

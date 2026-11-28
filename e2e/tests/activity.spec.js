@@ -303,6 +303,37 @@ test('unknown_turn_is_not_found_with_link', async ({ page, stack }) => {
   await expect(T(page, 'activity-list')).toBeVisible();
 });
 
+test('stale_approval_fetch_is_dropped_when_navigating_to_a_turn', async ({ page, stack }) => {
+  const id = await turn(stack);
+  await call(stack, id, 'http_get', 'c1');
+  await signIn(page, stack);
+  const ap = uuid();
+  let release;
+  const gate = new Promise((r) => {
+    release = r;
+  });
+  let seen = false;
+  await page.route('**/api/approvals/' + ap, async (route) => {
+    seen = true;
+    await gate;
+    await route.continue();
+  });
+  await page.evaluate((i) => {
+    location.hash = '#approval=' + i;
+  }, ap);
+  await expect.poll(() => seen).toBe(true);
+  await openTurn(page, id);
+  await expect(rowText(page, 'Network: http_get')).toBeVisible();
+  const done = page.waitForResponse((r) => r.url().endsWith('/api/approvals/' + ap));
+  release();
+  await done;
+  await sleep(300);
+  expect(await page.evaluate(() => location.hash)).toBe('#turn=' + id);
+  await expect(T(page, 'turn-view')).toBeVisible();
+  await expect(rowText(page, 'Network: http_get')).toBeVisible();
+  await expect(T(page, 'deeplink-notice')).toBeHidden();
+});
+
 // ---- the turn view and the map ----------------------------------------------------------------
 
 const station = (page, id) => page.locator(`svg g[data-station="${id}"]`);
