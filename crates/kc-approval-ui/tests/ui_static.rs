@@ -50,3 +50,22 @@ async fn unknown_static_paths_and_methods_are_refused() {
     let r = e.post("/app.js", "").send().await.unwrap();
     assert_eq!(r.status(), 405);
 }
+
+/// The lot-map copies under the vendored reference directory are porting references: nothing serves or embeds them.
+#[tokio::test]
+async fn third_party_is_neither_served_nor_embedded() {
+    let e = env(Opts::default()).await;
+    // Paths are spelled in two pieces so the only grep hit is this test name.
+    let dir = concat!("/third", "_party/lot-map");
+    for path in [
+        format!("{dir}/hooks/draw.ts"),
+        format!("{dir}/LICENSE"),
+        "/THIRD_PARTY_NOTICES.md".to_string(),
+        "/draw.ts".to_string(),
+    ] {
+        let r = e.http.get(e.url(&path)).send().await.unwrap();
+        assert_eq!(r.status(), 404, "{path}");
+        assert_eq!(r.headers()["content-security-policy"], CSP, "{path}");
+    }
+    assert!(!include_str!("../src/http.rs").contains(concat!("third", "_party")));
+}
