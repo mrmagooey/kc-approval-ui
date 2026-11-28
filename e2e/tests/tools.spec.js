@@ -599,6 +599,7 @@ test('create shows the skeleton and lists every set sensitive field', async ({ p
   await T(page, 'tool-ack').check();
   await T(page, 'tool-save').click();
   await expect(T(page, 'toast')).toHaveText('Created newtool.');
+  expect((await stats(stack)).puts).toBe(1);
   await expect(T(page, 'tool-heading')).toHaveText('newtool');
   expect(new URL(page.url()).hash).toBe('#tool=newtool');
   await T(page, 'tools-all').click();
@@ -773,22 +774,51 @@ test('warnings after a save are listed until dismissed', async ({ page, stack })
   await expect(w).toHaveCount(0);
 });
 
-test('hostile warning text stays inert', async ({ page, stack }) => {
-  const evil = '</script><img src=x onerror=alert(1)>‮';
+test('hostile warning text is clipped, capped and inert', async ({ page, stack }) => {
+  const evil = '</script><img src=x onerror=alert(1)>\u202E\u0000end';
+  const long = 'L'.repeat(900);
+  const warnings = [evil, long, 7, null, ...Array.from({ length: 30 }, (_, i) => 'w' + i)];
+  await stack.control('/control/tools_set_warnings', { warnings });
   await seed(stack, [tool('alpha')]);
   await admin(page, stack);
   await editAndReview(page, 'alpha', (m) => {
-    m.description = evil;
-    m.requires_approval = true;
-    m.parallel_safe = true;
+    m.description = 'changed';
   });
   await T(page, 'tool-ack').check();
   await T(page, 'tool-save').click();
-  await expect(T(page, 'tool-warnings')).toBeVisible();
-  await expect(T(page, 'tool-json')).toContainText(evil.replace('‮', '\\u202E'));
+  const items = T(page, 'tool-warnings').locator('li');
+  // The BFF keeps strings only and at most 20.
+  await expect(items).toHaveCount(20);
+  await expect(items.nth(0)).toContainText('</script><img src=x onerror=alert(1)>');
+  await expect(items.nth(0)).toContainText('\\u202E');
+  await expect(items.nth(0)).toContainText('\\u0000');
+  const second = await items.nth(1).textContent();
+  expect(second.length).toBeLessThanOrEqual(501);
+  expect(second.startsWith('LLLL')).toBe(true);
+  await expect(items.nth(2)).toHaveText('w0');
   await expect(page.locator('#tools-view img')).toHaveCount(0);
   await expect(page.locator('#tools-view script')).toHaveCount(0);
-  expect((await storedOne(stack, 'alpha')).description).toBe(evil);
+  const raw = await T(page, 'tool-warnings').textContent();
+  expect(raw).not.toContain('\u202E');
+});
+
+test('a delete whose outcome is unknown says so, and plain unavailable says nothing was deleted', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  let body = '{"code":"upstream_outcome_unknown","message":"x"}';
+  await page.route('**/api/tools/alpha?*', (route) => {
+    if (route.request().method() !== 'DELETE') return route.continue();
+    return route.fulfill({ status: 502, contentType: 'application/json', body });
+  });
+  await openDetail(page, 'alpha');
+  await T(page, 'tool-delete').click();
+  await T(page, 'tool-delete-input').fill('alpha');
+  await T(page, 'tool-delete-confirm').click();
+  await expect(T(page, 'tool-banner')).toContainText('kubeclaw did not answer in time. The tool may or may not have been deleted; reload the tool to check.');
+  body = '{"code":"upstream_unavailable","message":"x"}';
+  await T(page, 'tool-delete-confirm').click();
+  await expect(T(page, 'tool-banner')).toContainText('kubeclaw is unavailable. Nothing was deleted.');
+  expect((await stored(stack)).map((t) => t.name)).toContain('alpha');
 });
 
 test('a draft over one MiB shows the 413 message', async ({ page, stack }) => {
@@ -817,6 +847,7 @@ test('an unknown outcome reads may or may not have been saved', async ({ page, s
     if (route.request().method() !== 'PUT') return route.continue();
     if (mode === 'abort') return route.abort();
     if (mode === '408') return route.fulfill({ status: 408, contentType: 'application/json', body: '{"code":"request_timeout","message":"slow"}' });
+    if (mode === 'unknown') return route.fulfill({ status: 502, contentType: 'application/json', body: '{"code":"upstream_outcome_unknown","message":"may or may not"}' });
     if (mode === '502') return route.fulfill({ status: 502, contentType: 'application/json', body: '{"code":"upstream_unavailable","message":"down"}' });
     return route.fulfill({ status: 403, contentType: 'application/json', body: '{"code":"origin_mismatch","message":"bad origin"}' });
   });
@@ -829,6 +860,9 @@ test('an unknown outcome reads may or may not have been saved', async ({ page, s
   await T(page, 'tool-save').click();
   await expect(err).toHaveText(unknown);
   mode = '408';
+  await T(page, 'tool-save').click();
+  await expect(err).toHaveText(unknown);
+  mode = 'unknown';
   await T(page, 'tool-save').click();
   await expect(err).toHaveText(unknown);
   mode = '502';

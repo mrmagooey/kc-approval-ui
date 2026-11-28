@@ -337,13 +337,17 @@ async fn put_tool(
             &Value::Object(parsed.manifest),
         )
         .await;
+    // From here the request may have reached core: a failure is "unknown outcome", never "nothing was saved".
     let (status, ubytes) = match r {
         Ok(x) => x,
-        Err(_) => return ApiError::upstream_unavailable().into_response(),
+        Err(_) => return ApiError::upstream_outcome_unknown().into_response(),
     };
     if status == StatusCode::UNAUTHORIZED {
         st.sessions.remove(&s.id);
         return ApiError::session_expired().into_response();
+    }
+    if status.is_server_error() {
+        return ApiError::upstream_outcome_unknown().into_response();
     }
     if !status.is_success() {
         return ApiError::from_upstream(status, &ubytes).into_response();
@@ -352,7 +356,7 @@ async fn put_tool(
         .then(|| serde_json::from_slice::<Value>(&ubytes).ok())
         .flatten()
     else {
-        return ApiError::upstream_unavailable().into_response();
+        return ApiError::upstream_outcome_unknown().into_response();
     };
     let warnings = sanitize_warnings(obj.remove("warnings").as_ref());
     let etag = match load(&st, &s, &name).await {
@@ -395,11 +399,14 @@ async fn delete_tool(
         .delete(&s.session.token, &format!("/admin/registry/tools/{name}"))
         .await
     {
-        Err(_) => ApiError::upstream_unavailable().into_response(),
+        Err(_) => ApiError::upstream_outcome_unknown().into_response(),
         Ok((StatusCode::NO_CONTENT, _)) => StatusCode::NO_CONTENT.into_response(),
         Ok((StatusCode::UNAUTHORIZED, _)) => {
             st.sessions.remove(&s.id);
             ApiError::session_expired().into_response()
+        }
+        Ok((status, _)) if status.is_server_error() => {
+            ApiError::upstream_outcome_unknown().into_response()
         }
         Ok((status, b)) => ApiError::from_upstream(status, &b).into_response(),
     }

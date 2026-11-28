@@ -27,6 +27,7 @@
 //! | `POST /control/tools_remove` | `{name}`: removes the stored tool; 404 unknown | `{}` |
 //! | `POST /control/tools_set_get_delay` | `{ms}`: a tools list or detail `GET` sleeps this long after the grant check and the stats, before it reads the store (default 0) | `{}` |
 //! | `POST /control/tools_set_put_delay` | `{ms}`: a tools `PUT` sleeps this long after the grant check and the stats, before it is processed (default 0) | `{}` |
+//! | `POST /control/tools_set_warnings` | `{warnings?: [..]}`: every successful tools `PUT` answers exactly this `warnings` member (any JSON values, no clipping, so hostile or oversized text can be tested); absent or `null` restores the default | `{}` |
 //! | `POST /control/set_oidc_disabled` | `{disabled: bool}`: `type: oidc` then answers 501 `admin_oidc_disabled` | `{}` |
 //! | `POST /control/set_login_throttle` | `{after_failures, retry_after_secs}`: after that many consecutive failed logins for a username, `/authenticate` answers 429 `login_throttled` + `Retry-After` until the window passes; a success clears the count; `after_failures: 0` turns it off | `{}` |
 //! | `POST /control/emit_reset` | `{}`: every open stream sends `reset` and closes | `{}` |
@@ -101,6 +102,10 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route(
             "/control/tools_set_put_delay",
             post(crate::tools::set_put_delay),
+        )
+        .route(
+            "/control/tools_set_warnings",
+            post(crate::tools::set_warnings),
         )
         .route("/control/set_oidc_disabled", post(set_oidc_disabled))
         .route("/control/set_login_throttle", post(set_login_throttle))

@@ -969,3 +969,20 @@ async fn nested_members_are_normalised_like_cores_structs() {
         Value::Null
     );
 }
+
+#[tokio::test]
+async fn set_warnings_replaces_the_put_warnings_verbatim_until_cleared() {
+    let (f, t) = with_user("admin", false).await;
+    ctl(
+        &f,
+        "tools_set_warnings",
+        json!({"warnings": ["a", 5, null]}),
+    )
+    .await;
+    let (st, v) = put(&f, &t, "a", manifest("a")).await;
+    assert_eq!(st, 201);
+    assert_eq!(v["warnings"], json!(["a", 5, null]));
+    ctl(&f, "tools_set_warnings", json!({})).await;
+    let (_, v) = put(&f, &t, "a", manifest("a")).await;
+    assert!(v.get("warnings").is_none());
+}

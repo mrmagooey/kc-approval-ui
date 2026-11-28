@@ -563,7 +563,7 @@
       return shown(msg);
     }
     if (s === 413) return COPY.tooBig;
-    if (s === 408 || s === 0) return verb === 'save' ? COPY.unknownSave : COPY.unknownDelete;
+    if (code === 'upstream_outcome_unknown' || s === 408 || s === 0) return verb === 'save' ? COPY.unknownSave : COPY.unknownDelete;
     if (s === 502) return verb === 'save' ? COPY.downSave : COPY.downDelete;
     if (s === 429) return 'Too many requests. Wait a moment and try again.';
     if (msg.trim() !== '') return shown(msg) + (typeof r.body.field === 'string' && r.body.field ? ' (field: ' + S(r.body.field) + ')' : '');

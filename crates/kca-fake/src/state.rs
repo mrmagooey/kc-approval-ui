@@ -307,6 +307,8 @@ pub struct Inner {
     /// A `PUT` sleeps this long (after the grant check and the stats) before it is processed.
     pub tools_put_delay: Duration,
     pub tools_get_delay: Duration,
+    /// When set, every successful tools `PUT` answers exactly this `warnings` member (any JSON values).
+    pub tools_warnings: Option<Vec<serde_json::Value>>,
 }
 
 pub struct Shared {
@@ -363,6 +365,7 @@ impl Shared {
                 bare_403: false,
                 tools_put_delay: Duration::ZERO,
                 tools_get_delay: Duration::ZERO,
+                tools_warnings: None,
             }),
             events: broadcast::channel(EVENT_CAPACITY).0,
             activity_events: broadcast::channel(EVENT_CAPACITY).0,

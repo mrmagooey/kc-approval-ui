@@ -401,6 +401,9 @@ pub async fn put(
     if both {
         out["warnings"] = json!([WARN_PARALLEL_APPROVAL]);
     }
+    if let Some(w) = &g.tools_warnings {
+        out["warnings"] = Value::Array(w.clone());
+    }
     (
         if created {
             StatusCode::CREATED
@@ -718,5 +721,16 @@ pub async fn set_get_delay(State(s): S, Json(b): Json<Ms>) -> Response {
 
 pub async fn set_put_delay(State(s): S, Json(b): Json<Ms>) -> Response {
     s.lock().tools_put_delay = Duration::from_millis(b.ms);
+    ok()
+}
+
+#[derive(Deserialize)]
+pub struct Warnings {
+    #[serde(default)]
+    warnings: Option<Vec<Value>>,
+}
+
+pub async fn set_warnings(State(s): S, Json(b): Json<Warnings>) -> Response {
+    s.lock().tools_warnings = b.warnings;
     ok()
 }

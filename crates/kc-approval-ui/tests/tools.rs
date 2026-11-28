@@ -1059,3 +1059,85 @@ async fn detail_maps_an_upstream_5xx_and_an_unreachable_upstream() {
     let (st, v) = json_get(&dead, &cookie, "/api/tools/alpha").await;
     assert_eq!((st, code_of(&v)), (502, "upstream_unavailable"));
 }
+
+/// A coordinator stub whose GET is a fixed manifest and whose PUT and DELETE misbehave in the way `mode` names:
+/// "garbage" (200 with a body that is not an object), "broken" (200 whose body stream fails mid-way, so the read
+/// errors after the request was sent) or "503" (a core 5xx).
+async fn write_stub(mode: &'static str) -> String {
+    use axum::response::IntoResponse;
+    let handler = move || async move {
+        match mode {
+            "garbage" => ([("content-type", "application/json")], "not json").into_response(),
+            "503" => (
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                axum::Json(json!({"code": "unavailable", "message": "busy"})),
+            )
+                .into_response(),
+            _ => {
+                let s = futures::stream::iter(vec![
+                    Ok(bytes::Bytes::from_static(b"{\"na")),
+                    Err(std::io::Error::other("cut")),
+                ]);
+                axum::http::Response::builder()
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from_stream(s))
+                    .unwrap()
+            }
+        }
+    };
+    let app = axum::Router::new()
+        .route(
+            "/authenticate",
+            post(|| async { axum::Json(json!({"token": "t"})) }),
+        )
+        .route(
+            "/admin/whoami",
+            get(|| async {
+                axum::Json(json!({"user_id": uuid::Uuid::new_v4(), "username": "alice"}))
+            }),
+        )
+        .route(
+            "/admin/registry/tools/x",
+            get(|| async {
+                (
+                    [("content-type", "application/json")],
+                    "{\"name\":\"x\",\"image\":\"i\"}",
+                )
+            })
+            .put(handler)
+            .delete(handler),
+        );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_write_that_fails_after_it_was_sent_is_outcome_unknown_not_unavailable() {
+    for mode in ["garbage", "broken", "503"] {
+        let e = env(Opts {
+            admin_url: Some(write_stub(mode).await),
+            ..Opts::default()
+        })
+        .await;
+        let (c, _) = e.login("alice", "pw").await;
+        let tag = hex(b"{\"name\":\"x\",\"image\":\"i\"}");
+        let m = json!({"name": "x", "image": "i"});
+        let (st, v) = put_json(&e, &c, "x", json!({"manifest": m, "etag": tag})).await;
+        assert_eq!(
+            (st, code_of(&v)),
+            (502, "upstream_outcome_unknown"),
+            "put {mode}"
+        );
+        assert!(v["message"].as_str().unwrap().contains("may or may not"));
+        if mode != "garbage" {
+            let (st, v) = del(&e, &c, "x", &tag).await;
+            assert_eq!(
+                (st, code_of(&v)),
+                (502, "upstream_outcome_unknown"),
+                "delete {mode}"
+            );
+        }
+    }
+}
