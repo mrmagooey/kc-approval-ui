@@ -70,7 +70,9 @@
       context: undefined,
       model: str(turn.model) || undefined,
       tokens: { in: 0, out: 0 },
-      dropped: turn.dropped === true,
+      // Core's summary carries the count of dropped events (a number); a boolean is accepted too.
+      dropped: typeof turn.dropped === 'number' ? turn.dropped > 0 : turn.dropped === true,
+      endSeen: false,
       evicted: false,
       trimmed: false,
       outcome: null,
@@ -380,6 +382,7 @@
     'turn.ended'(b, ctx) {
       const ev = ctx.ev;
       const outcome = str(ev.outcome) || '';
+      b.endSeen = true;
       b.outcome = outcome || null;
       const endedAt = timeOf(ev.ended_at);
       b.endedAt = endedAt !== null ? endedAt : ctx.at;
@@ -459,7 +462,8 @@
     if (board.epoch !== null && id.epoch !== board.epoch) return 'epoch';
     const last = board.lastId === null ? null : parseId(board.lastId);
     if (last && id.seq <= last.seq) return 'duplicate';
-    if (board.turn && board.turn.state === 'ended' && !acceptedAfterEnd(board, ev)) return 'duplicate';
+    // Only events that come after turn.ended itself are limited: a GET of an ended turn replays the whole history.
+    if (board.endSeen && !acceptedAfterEnd(board, ev)) return 'duplicate';
     board.epoch = id.epoch;
     board.lastId = ev.id;
     const at = timeOf(ev.at);

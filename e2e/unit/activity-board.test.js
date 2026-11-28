@@ -699,3 +699,28 @@ test('needsLive: running turns, and ended turns with work still open', () => {
   assert.equal(B.needsLive(ended([ev('tool.started', { call_id: 'c1', tool: 'rag__q' }, 1), ev('tool.finished', { call_id: 'c1', tool: 'rag__q', ok: true }, 2)])), false);
   assert.equal(B.needsLive(ended([])), false);
 });
+
+test('a GET of an ended turn replays its whole history: the end guard starts at turn.ended itself', () => {
+  const s = summary({ state: 'ended', outcome: 'completed', ended_at: '2026-11-27T10:00:09.000Z' });
+  const events = [
+    ev('turn.started', { turn: summary() }, 1),
+    ev('tool.started', { call_id: 'c1', tool: 'http_get' }, 2),
+    ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: true }, 3),
+    ev('turn.ended', { outcome: 'completed', ended_at: '2026-11-27T10:00:09.000Z' }, 4),
+  ];
+  const b = B.createBoard(s);
+  assert.equal(B.ingest(b, events).status, 'ok');
+  assert.equal(byId(b, 'c1').status, 'ok');
+  assert.equal(b.counts.network, 1);
+  assert.ok(byId(b, 'turn:end'));
+  // After the end, other kinds are still refused.
+  assert.equal(B.apply(b, ev('tool.started', { call_id: 'c2', tool: 'http_get' }, 5)), 'duplicate');
+  assert.equal(byId(b, 'c2'), undefined);
+});
+
+test('the summary dropped count (a number) marks the board dropped', () => {
+  assert.equal(B.createBoard(summary({ dropped: 0 })).dropped, false);
+  assert.equal(B.createBoard(summary({ dropped: 3 })).dropped, true);
+  assert.equal(B.createBoard(summary({ dropped: true })).dropped, true);
+  assert.equal(B.createBoard(summary({ dropped: false })).dropped, false);
+});
