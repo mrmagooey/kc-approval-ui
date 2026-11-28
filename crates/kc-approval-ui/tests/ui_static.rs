@@ -47,6 +47,7 @@ async fn pages_and_assets_are_served_without_a_session_with_types_and_csp() {
             "text/javascript; charset=utf-8",
             "KCAToolsDiff",
         ),
+        ("/tools.js", "text/javascript; charset=utf-8", "KCATools"),
         (
             "/style.css",
             "text/css; charset=utf-8",

@@ -40,6 +40,7 @@ const ACTIVITY_FEED_JS: &str = include_str!("../ui/activity-feed.js");
 const ACTIVITY_MAP_JS: &str = include_str!("../ui/activity-map.js");
 const ACTIVITY_JS: &str = include_str!("../ui/activity.js");
 const TOOLS_DIFF_JS: &str = include_str!("../ui/tools-diff.js");
+const TOOLS_JS: &str = include_str!("../ui/tools.js");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 
 #[derive(Clone)]
@@ -237,6 +238,7 @@ pub(crate) fn build(
         )
         .route("/activity.js", get(|| async { asset(JS, ACTIVITY_JS) }))
         .route("/tools-diff.js", get(|| async { asset(JS, TOOLS_DIFF_JS) }))
+        .route("/tools.js", get(|| async { asset(JS, TOOLS_JS) }))
         .route(
             "/style.css",
             get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }),
@@ -317,6 +319,7 @@ mod tests {
             ("/activity-map.js", JS),
             ("/activity.js", JS),
             ("/tools-diff.js", JS),
+            ("/tools.js", JS),
             ("/style.css", "text/css; charset=utf-8"),
             ("/", "text/html; charset=utf-8"),
             ("/login", "text/html; charset=utf-8"),
@@ -352,7 +355,7 @@ mod tests {
         }
     }
 
-    fn served_js() -> [&'static str; 10] {
+    fn served_js() -> [&'static str; 11] {
         [
             APP_JS,
             LOGIN_JS,
@@ -364,6 +367,7 @@ mod tests {
             ACTIVITY_MAP_JS,
             ACTIVITY_JS,
             TOOLS_DIFF_JS,
+            TOOLS_JS,
         ]
     }
 
@@ -374,7 +378,12 @@ mod tests {
             let head: String = js.chars().take(400).collect();
             assert!(head.contains(HEADER), "port lacks the header");
         }
-        for js in [ACTIVITY_BOARD_JS, ACTIVITY_STATIONS_JS, TOOLS_DIFF_JS] {
+        for js in [
+            ACTIVITY_BOARD_JS,
+            ACTIVITY_STATIONS_JS,
+            TOOLS_DIFF_JS,
+            TOOLS_JS,
+        ] {
             let head: String = js.chars().take(400).collect();
             assert!(!head.contains(HEADER), "original file claims to be a port");
         }
@@ -390,6 +399,7 @@ mod tests {
             "/activity-map.js",
             "/activity.js",
             "/tools-diff.js",
+            "/tools.js",
             "/app.js",
         ];
         let mut at = INDEX_HTML.find("src=\"/render.js\"").expect("render.js");

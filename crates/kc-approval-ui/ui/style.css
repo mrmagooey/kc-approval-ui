@@ -260,3 +260,23 @@ main { max-width: 860px; margin: 0 auto; padding: 16px; }
 .am-fill-trail { fill: var(--am-trail); }
 .am-stroke-trail { stroke: var(--am-trail); }
 .am-node, .am-under, .am-crew { fill-opacity: 1; }
+
+/* The Tools tab. */
+.tools-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px 12px; margin: 0 0 12px; }
+.tools-head h2, #tools-detail-view h2 { margin: 0; font-size: 1.15rem; overflow-wrap: anywhere; }
+.tools-heading:focus { outline: 2px solid var(--focus); outline-offset: 2px; }
+.tool-list { list-style: none; padding: 0; margin: 0 0 12px; }
+.tool-row { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin-bottom: 8px; display: grid; gap: 4px; overflow-wrap: anywhere; min-width: 0; }
+.tool-row-head { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.tool-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 600; }
+a.tool-name { color: var(--accent); }
+.tool-image { color: var(--muted); font-size: 0.85rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.tool-badges { display: flex; flex-wrap: wrap; gap: 4px 8px; }
+.tool-badge { text-transform: none; font-size: 0.8rem; font-weight: 600; padding: 0 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--code-bg); }
+.tool-json { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 28em; overflow: auto; margin: 12px 0; padding: 8px; background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; font: 0.85rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.tool-json:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.tool-actions { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin: 12px 0; }
+#tools-view { min-width: 0; }
+@media (max-width: 600px) {
+  .tool-row { padding: 10px; }
+}
