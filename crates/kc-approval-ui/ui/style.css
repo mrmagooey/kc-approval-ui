@@ -259,3 +259,4 @@ main { max-width: 860px; margin: 0 auto; padding: 16px; }
 .am-stroke-raised { stroke: var(--am-raised); }
 .am-fill-trail { fill: var(--am-trail); }
 .am-stroke-trail { stroke: var(--am-trail); }
+.am-node, .am-under, .am-crew { fill-opacity: 1; }

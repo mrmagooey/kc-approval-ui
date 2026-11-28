@@ -470,6 +470,18 @@
     return 'applied';
   }
 
+  // Whether the page still wants live events for this board: the turn runs, or it ended with work still open (a task
+  // without a settle, an approval waiting, a tool call closed as "no result recorded"), which core may still report.
+  function needsLive(board) {
+    if (!isObj(board) || !isObj(board.turn) || board.turn.state !== 'ended') return true;
+    return (Array.isArray(board.entries) ? board.entries : []).some(
+      (e) =>
+        (e.kind === 'task' && e.status === 'open') ||
+        (e.kind === 'approval' && e.status === 'wait') ||
+        (e.kind === 'tool' && (e.status === 'run' || (typeof e.label === 'string' && e.label.endsWith(NO_RESULT)))),
+    );
+  }
+
   function reduce(board, ev) {
     const copy = structuredClone(board);
     apply(copy, ev);
@@ -620,5 +632,5 @@
     };
   }
 
-  return { createBoard, apply, reduce, ingest, parseId, newerThan, applyListEvent, groupTurns, makeSkew, MAX_ENTRIES };
+  return { createBoard, apply, reduce, needsLive, ingest, parseId, newerThan, applyListEvent, groupTurns, makeSkew, MAX_ENTRIES };
 });

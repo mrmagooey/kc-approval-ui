@@ -679,3 +679,23 @@ test('other_kinds_after_turn_ended_do_not_change_the_board', () => {
   B.apply(b, ev('tool.finished', { call_id: 'c1', tool: 'rag__q', ok: true }, 8));
   assert.equal(byId(b, 'c1').label, 'rag__q');
 });
+
+test('needsLive: running turns, and ended turns with work still open', () => {
+  const mk = (evs, state = 'running') => {
+    const b = B.createBoard(summary({ state }));
+    B.ingest(b, evs);
+    return b;
+  };
+  assert.equal(B.needsLive(mk([ev('model.started', { model_call: 1 }, 1)])), true);
+  const ended = (extra) => mk([...extra, ev('turn.ended', { outcome: 'completed' }, 9)]).turn && (() => {
+    const b = mk(extra);
+    B.apply(b, ev('turn.ended', { outcome: 'completed', ended_at: '2026-11-27T10:00:09.000Z' }, 20));
+    b.turn.state = 'ended';
+    return b;
+  })();
+  assert.equal(B.needsLive(ended([ev('task.started', { task_id: 'k1', source: 'agent', tool: 'kubeclaw/run_agent' }, 1)])), true);
+  assert.equal(B.needsLive(ended([ev('approval.pending', { approval_id: 'ap1', tool: 'x__y' }, 1)])), true);
+  assert.equal(B.needsLive(ended([ev('tool.started', { call_id: 'c1', tool: 'rag__q' }, 1)])), true);
+  assert.equal(B.needsLive(ended([ev('tool.started', { call_id: 'c1', tool: 'rag__q' }, 1), ev('tool.finished', { call_id: 'c1', tool: 'rag__q', ok: true }, 2)])), false);
+  assert.equal(B.needsLive(ended([])), false);
+});

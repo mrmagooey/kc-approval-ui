@@ -456,6 +456,7 @@
       es: null, pollT: 0, retryT: 0, runT: 0, drawT: 0, lastDraw: 0, board: null, buf: [], ready: false, loading: false, again: false,
       epochRetry: 0, skew: B.makeSkew(), shown: F.LIST_ROWS, open: null, ageRows: [], related: null, refs: {},
       knownEnded: st.ended.has(id),
+      streamed: false,
     };
     st.cur = v;
     showPanel('turn');
@@ -464,7 +465,7 @@
     buildTurnShell(v);
 
     v.gone = () => turnGone(v);
-    v.stopPoll = () => !!(v.board && v.board.turn && v.board.turn.state === 'ended');
+    v.stopPoll = () => !!v.board && !B.needsLive(v.board);
     v.sync = (poll) => loadBoard(v, poll);
     v.restart = () => begin(v);
     v.retryStream = () => {
@@ -519,7 +520,8 @@
     stopStream(v);
     v.ready = false;
     v.buf = [];
-    // Open the stream first and buffer, then GET: no gap and no duplicate. A turn already known to have ended opens none.
+    v.gaveUp = false;
+    // Open the stream first and buffer, then GET: no gap and no duplicate. A turn known to have ended with nothing open waits for the GET (loadBoard opens a stream if work is open).
     if (!v.knownEnded) {
       const ctl = openTurnStream(v);
       await new Promise((resolve) => {
@@ -563,7 +565,7 @@
     if (typeof d.turn_id === 'string' && d.turn_id.toLowerCase() !== v.id) return;
     if (typeof d.kind !== 'string') d.kind = name;
     if (!v.ready) {
-      if (v.buf.length < MAX_BUFFER) v.buf.push(d);
+      if (!v.gaveUp && v.buf.length < MAX_BUFFER) v.buf.push(d);
       return;
     }
     liveApply(v, d);
@@ -607,10 +609,14 @@
     const b = r.body;
     if (r.status !== 200 || !b || typeof b !== 'object' || !b.turn || typeof b.turn !== 'object') {
       note(v, 'down', COPY.down);
+      // Give up buffering: the retry starts from a new GET, so events held meanwhile would only pile up.
+      v.buf = [];
+      v.gaveUp = true;
       if (!poll) v.ready = !!v.board;
       return 'down';
     }
     note(v, 'down', '');
+    v.gaveUp = false;
     const events = Array.isArray(b.events) ? b.events : [];
     const board = B.createBoard(b.turn);
     const res = B.ingest(board, events);
@@ -643,12 +649,18 @@
     v.board = board;
     v.ready = true;
     if (!epoch) v.epochRetry = 0;
-    if (board.turn.state === 'ended') {
-      // An ended turn uses the GET only: no stream, no polling.
-      v.knownEnded = true;
+    v.knownEnded = !B.needsLive(board);
+    if (v.knownEnded || board.evicted) {
+      // Nothing more to wait for (an ended turn with no open work, or an evicted one): no stream, no polling.
       if (v.es) stopStream(v);
       if (v.polling) leavePolling(v);
       setConn('');
+    } else if (!v.es && !v.polling && !poll) {
+      // An ended turn with open work still gets task.settled, approval.resolved and tool.finished: GET first, then
+      // the stream, then a second GET merges what arrived in between.
+      openTurnStream(v);
+      v.ready = false;
+      return loadBoard(v, false);
     }
     markDirty(v);
     if (!poll) fetchRelated(v);
