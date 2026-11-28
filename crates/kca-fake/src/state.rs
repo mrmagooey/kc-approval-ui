@@ -306,6 +306,7 @@ pub struct Inner {
     pub bare_403: bool,
     /// A `PUT` sleeps this long (after the grant check and the stats) before it is processed.
     pub tools_put_delay: Duration,
+    pub tools_get_delay: Duration,
 }
 
 pub struct Shared {
@@ -361,6 +362,7 @@ impl Shared {
                 tools_stats: ToolsStats::default(),
                 bare_403: false,
                 tools_put_delay: Duration::ZERO,
+                tools_get_delay: Duration::ZERO,
             }),
             events: broadcast::channel(EVENT_CAPACITY).0,
             activity_events: broadcast::channel(EVENT_CAPACITY).0,

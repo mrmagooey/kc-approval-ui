@@ -25,6 +25,7 @@
 //! | `GET /control/tools_stats` | | `{gets, lists, puts, deletes}` requests that passed the grant check, per route kind (a 403 does not count; a PUT counts whether or not validation then fails) |
 //! | `POST /control/tools_mutate` | `{name, patch}`: shallow merge of the patch members into the stored manifest, a `null` member removes it; 404 unknown | `{}` |
 //! | `POST /control/tools_remove` | `{name}`: removes the stored tool; 404 unknown | `{}` |
+//! | `POST /control/tools_set_get_delay` | `{ms}`: a tools list or detail `GET` sleeps this long after the grant check and the stats, before it reads the store (default 0) | `{}` |
 //! | `POST /control/tools_set_put_delay` | `{ms}`: a tools `PUT` sleeps this long after the grant check and the stats, before it is processed (default 0) | `{}` |
 //! | `POST /control/set_oidc_disabled` | `{disabled: bool}`: `type: oidc` then answers 501 `admin_oidc_disabled` | `{}` |
 //! | `POST /control/set_login_throttle` | `{after_failures, retry_after_secs}`: after that many consecutive failed logins for a username, `/authenticate` answers 429 `login_throttled` + `Retry-After` until the window passes; a success clears the count; `after_failures: 0` turns it off | `{}` |
@@ -93,6 +94,10 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/control/tools_stats", get(crate::tools::stats))
         .route("/control/tools_mutate", post(crate::tools::mutate))
         .route("/control/tools_remove", post(crate::tools::remove))
+        .route(
+            "/control/tools_set_get_delay",
+            post(crate::tools::set_get_delay),
+        )
         .route(
             "/control/tools_set_put_delay",
             post(crate::tools::set_put_delay),

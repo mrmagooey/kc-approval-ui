@@ -279,11 +279,18 @@ fn decode_cursor(c: &str) -> Option<String> {
 }
 
 pub async fn list(State(s): S, headers: HeaderMap, uri: Uri) -> Response {
-    let mut g = s.lock();
-    if let Err(r) = gate(&g, &headers, Verb::Read) {
-        return r;
+    let delay = {
+        let mut g = s.lock();
+        if let Err(r) = gate(&g, &headers, Verb::Read) {
+            return r;
+        }
+        g.tools_stats.lists += 1;
+        g.tools_get_delay
+    };
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
     }
-    g.tools_stats.lists += 1;
+    let g = s.lock();
     let limit = match query_param(&uri, "limit") {
         None => 100,
         Some(l) => match l.parse::<usize>() {
@@ -313,11 +320,18 @@ pub async fn list(State(s): S, headers: HeaderMap, uri: Uri) -> Response {
 }
 
 pub async fn get_one(State(s): S, headers: HeaderMap, Path(name): Path<String>) -> Response {
-    let mut g = s.lock();
-    if let Err(r) = gate(&g, &headers, Verb::Read) {
-        return r;
+    let delay = {
+        let mut g = s.lock();
+        if let Err(r) = gate(&g, &headers, Verb::Read) {
+            return r;
+        }
+        g.tools_stats.gets += 1;
+        g.tools_get_delay
+    };
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
     }
-    g.tools_stats.gets += 1;
+    let g = s.lock();
     match g.tools.get(&name) {
         Some(v) => Json(view(v)).into_response(),
         None => tool_not_found(&name),
@@ -695,6 +709,11 @@ pub async fn remove(State(s): S, Json(b): Json<Named>) -> Response {
 #[derive(Deserialize)]
 pub struct Ms {
     ms: u64,
+}
+
+pub async fn set_get_delay(State(s): S, Json(b): Json<Ms>) -> Response {
+    s.lock().tools_get_delay = Duration::from_millis(b.ms);
+    Json(json!({})).into_response()
 }
 
 pub async fn set_put_delay(State(s): S, Json(b): Json<Ms>) -> Response {

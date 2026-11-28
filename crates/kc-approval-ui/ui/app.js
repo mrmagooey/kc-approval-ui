@@ -1009,7 +1009,16 @@
     $('me').textContent = S(app.me);
     $('session-end').textContent = 'session ends ' + fmtClock(app.expiresAt);
     A.init({ expired: () => goLogin(true) });
-    T.init({ expired: () => goLogin(true), toast });
+    T.init({
+      expired: () => goLogin(true),
+      toast,
+      // A 403 after the probe said yes: the grant is gone; hide the tab as a probe 403 would.
+      denied: () => {
+        app.tools.access = 'no';
+        $('tab-tools').hidden = true;
+        route();
+      },
+    });
     window.addEventListener('hashchange', route);
     $('logout').addEventListener('click', logout);
     for (const v of VIEWS) $('tab-' + v).addEventListener('click', () => pickTab(v));

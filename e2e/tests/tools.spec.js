@@ -349,3 +349,81 @@ test('mobile width has no horizontal page scroll', async ({ page, stack }) => {
     expect(await fits()).toBe(true);
   }
 });
+
+const getDelay = (stack, ms) => stack.control('/control/tools_set_get_delay', { ms });
+
+test('a slow detail answer does not overwrite a bad-name not found', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await signIn(page, stack);
+  await getDelay(stack, 800);
+  await page.evaluate(() => {
+    location.hash = '#tool=alpha';
+  });
+  await getDelay(stack, 0);
+  await page.evaluate(() => {
+    location.hash = '#tool=Bad';
+  });
+  await expect(T(page, 'tools-status')).toHaveText('That tool was not found. It may have been deleted.');
+  await page.waitForTimeout(1200);
+  await expect(T(page, 'tools-status')).toHaveText('That tool was not found. It may have been deleted.');
+  await expect(T(page, 'tool-json')).toHaveCount(0);
+});
+
+test('a slow list answer is discarded when a detail is opened', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha'), tool('beta')]);
+  await signIn(page, stack);
+  await getDelay(stack, 800);
+  await page.evaluate(() => {
+    location.hash = '#tools';
+  });
+  await getDelay(stack, 0);
+  await page.evaluate(() => {
+    location.hash = '#tool=beta';
+  });
+  await expect(T(page, 'tool-heading')).toHaveText('beta');
+  await page.waitForTimeout(1200);
+  await expect(T(page, 'tool-heading')).toHaveText('beta');
+  await expect(T(page, 'tool-row')).toHaveCount(0);
+});
+
+test('a slow detail A is discarded when detail B is opened', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha'), tool('beta')]);
+  await signIn(page, stack);
+  await getDelay(stack, 800);
+  await page.evaluate(() => {
+    location.hash = '#tool=alpha';
+  });
+  await getDelay(stack, 0);
+  await page.evaluate(() => {
+    location.hash = '#tool=beta';
+  });
+  await expect(T(page, 'tool-heading')).toHaveText('beta');
+  await page.waitForTimeout(1200);
+  await expect(T(page, 'tool-heading')).toHaveText('beta');
+  await expect(T(page, 'tool-json')).toContainText('"name": "beta"');
+});
+
+test('a slow detail answer after leaving the tab is ignored', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await signIn(page, stack);
+  await getDelay(stack, 800);
+  await page.evaluate(() => {
+    location.hash = '#tool=alpha';
+  });
+  await T(page, 'tab-pending').click();
+  await page.waitForTimeout(1200);
+  await expect(T(page, 'tools-detail-view')).toBeHidden();
+  await expect(T(page, 'tool-heading')).toHaveCount(0);
+});
+
+test('a 403 after the probe hides the tab', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await signIn(page, stack);
+  await T(page, 'tab-tools').click();
+  await expect(T(page, 'tool-row')).toHaveCount(1);
+  await stack.control('/control/set_tools_grant', { username: 'alice', grant: 'none' });
+  await T(page, 'tools-refresh').click();
+  await expect(T(page, 'tab-tools')).toBeHidden();
+  await expect(T(page, 'tab-pending')).toHaveAttribute('aria-selected', 'true');
+  await expect(T(page, 'deeplink-notice')).toHaveText('You do not have access to tools.');
+});

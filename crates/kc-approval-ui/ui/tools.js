@@ -17,11 +17,10 @@
     down: 'Tools are unavailable right now.',
     moreDown: 'Could not load more tools.',
     notFound: 'That tool was not found. It may have been deleted.',
-    noAccess: 'You do not have access to tools.',
     inert: 'name not manageable here',
   };
 
-  const st = { hooks: { expired: () => {}, toast: () => {} }, gen: 0, ac: null, key: null, items: [], seen: new Set(), nextCursor: null, loaded: null, ui: null };
+  const st = { hooks: { expired: () => {}, toast: () => {}, denied: () => {} }, gen: 0, ac: null, key: null, items: [], seen: new Set(), nextCursor: null, loaded: null, ui: null };
 
   const S = (v) => R.escapeInvisible(String(v));
 
@@ -104,6 +103,11 @@
     return li;
   }
 
+  // A 403 after a successful probe: the grant is gone, so the tab goes the way a probe 403 takes it.
+  function denied() {
+    st.hooks.denied();
+  }
+
   function setStatus(text, error) {
     const u = st.ui;
     u.status.textContent = text;
@@ -159,6 +163,7 @@
   async function loadFirst() {
     const my = begin();
     const u = st.ui;
+    if (!u) return;
     st.items = [];
     st.seen = new Set();
     st.nextCursor = null;
@@ -168,7 +173,7 @@
     renderMore();
     setStatus(COPY.loading, false);
     const r = await api('/api/tools?limit=' + PAGE, { signal: st.ac.signal });
-    if (my !== st.gen) return;
+    if (my !== st.gen || st.ui !== u) return;
     if (r.status === 200 && Array.isArray(r.body.items)) {
       setStatus('', false);
       addItems(r.body.items);
@@ -177,7 +182,7 @@
       renderMore();
       return;
     }
-    if (r.status === 403) return setStatus(COPY.noAccess, true);
+    if (r.status === 403) return denied();
     setStatus(COPY.down, true);
     u.retry.hidden = false;
   }
@@ -186,11 +191,12 @@
     const u = st.ui;
     const my = st.gen;
     const cursor = st.nextCursor;
-    if (typeof cursor !== 'string' || !u.more || u.more.disabled) return;
+    const ac = st.ac;
+    if (!u || !ac || typeof cursor !== 'string' || !u.more || u.more.disabled) return;
     u.more.disabled = true;
     setStatus('', false);
-    const r = await api('/api/tools?limit=' + PAGE + '&cursor=' + encodeURIComponent(cursor), { signal: st.ac.signal });
-    if (my !== st.gen) return;
+    const r = await api('/api/tools?limit=' + PAGE + '&cursor=' + encodeURIComponent(cursor), { signal: ac.signal });
+    if (my !== st.gen || st.ui !== u) return;
     if (r.status === 200 && Array.isArray(r.body.items)) {
       addItems(r.body.items);
       st.nextCursor = typeof r.body.next_cursor === 'string' ? r.body.next_cursor : null;
@@ -198,7 +204,8 @@
       return;
     }
     u.more.disabled = false;
-    setStatus(r.status === 403 ? COPY.noAccess : COPY.moreDown, true);
+    if (r.status === 403) return denied();
+    setStatus(COPY.moreDown, true);
   }
 
   // ---- detail -------------------------------------------------------------------------------
@@ -209,7 +216,7 @@
     return a;
   }
 
-  function buildDetail(name) {
+  function buildDetail() {
     $('tools-list-view').hidden = true;
     $('tools-list-view').replaceChildren();
     st.ui = null;
@@ -226,10 +233,10 @@
   }
 
   async function loadDetail(name) {
-    const v = buildDetail(name);
-    if (name === null) return detailMessage(v, COPY.notFound, false);
     const my = begin();
+    const v = buildDetail();
     st.loaded = null;
+    if (name === null) return detailMessage(v, COPY.notFound, false);
     v.replaceChildren(tid(el('p', 'note', COPY.loadingOne), 'tools-status'));
     const r = await api('/api/tools/' + encodeURIComponent(name), { signal: st.ac.signal });
     if (my !== st.gen) return;
@@ -238,7 +245,7 @@
       return renderDetail(v, name);
     }
     if (r.status === 404) return detailMessage(v, COPY.notFound, false);
-    if (r.status === 403) return detailMessage(v, COPY.noAccess, true);
+    if (r.status === 403) return denied();
     detailMessage(v, COPY.down, true, () => loadDetail(name));
   }
 
@@ -262,6 +269,7 @@
   function init(hooks) {
     if (hooks && typeof hooks.expired === 'function') st.hooks.expired = hooks.expired;
     if (hooks && typeof hooks.toast === 'function') st.hooks.toast = hooks.toast;
+    if (hooks && typeof hooks.denied === 'function') st.hooks.denied = hooks.denied;
   }
 
   // 200 yes, 403 no, 401 ends the session, anything else error (the tab stays: a transient failure never hides it).
@@ -276,6 +284,7 @@
   function loading() {
     st.key = null;
     begin();
+    st.loaded = null;
     $('tools-detail-view').hidden = true;
     $('tools-detail-view').replaceChildren();
     const v = $('tools-list-view');
@@ -289,15 +298,15 @@
     const key = detail ? 'tool:' + (route.name || '') : 'list';
     const fromDetail = typeof st.key === 'string' && st.key.startsWith('tool:');
     st.key = key;
+    begin();
     if (detail) return loadDetail(route.name || null);
     buildList(fromDetail);
     return loadFirst();
   }
 
   function hide() {
-    if (st.ac) st.ac.abort();
+    begin();
     st.ac = null;
-    st.gen += 1;
     st.key = null;
     st.items = [];
     st.seen = new Set();
