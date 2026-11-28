@@ -920,3 +920,52 @@ async fn served_manifests_get_core_defaults_and_round_trip_byte_identically() {
     assert_eq!(st, 200);
     assert_eq!(raw_text(&f, &t, "/admin/registry/tools/b").await, one);
 }
+
+#[tokio::test]
+async fn nested_members_are_normalised_like_cores_structs() {
+    let (f, t) = with_user("admin", false).await;
+    let mut m = manifest("n");
+    m["identity_claims"] = json!({"conversation_kind": false, "groups": null});
+    m["background"] = json!({"deadline_seconds": 60, "reporting": false});
+    m["volumes"] = json!([
+        {"class": "data", "path": "/a", "read_only": null},
+        {"class": "logs", "path": "/b", "read_only": false},
+        {"class": "ref", "path": "/c", "read_only": true},
+    ]);
+    ctl(&f, "tools_seed", json!({"manifests": [m.clone()]})).await;
+    let (_, g) = send(&f, &t, "GET", "/admin/registry/tools/n", None).await;
+    assert_eq!(
+        g["identity_claims"],
+        json!({"email": false, "username": false})
+    );
+    assert_eq!(g["background"], json!({"deadline_seconds": 60}));
+    assert_eq!(
+        g["volumes"],
+        json!([
+            {"class": "data", "path": "/a"},
+            {"class": "logs", "path": "/b", "read_only": false},
+            {"class": "ref", "path": "/c", "read_only": true},
+        ])
+    );
+    // Opted-in members stay; the list serves the same shape; the stored bytes stay verbatim.
+    ctl(
+        &f,
+        "tools_mutate",
+        json!({"name": "n", "patch": {
+            "identity_claims": {"email": true, "conversation_kind": true, "groups": true},
+            "background": {"deadline_seconds": 60, "reporting": true}}}),
+    )
+    .await;
+    let (_, g) = send(&f, &t, "GET", "/admin/registry/tools/n", None).await;
+    assert_eq!(
+        g["identity_claims"],
+        json!({"username": false, "email": true, "conversation_kind": true, "groups": true})
+    );
+    assert_eq!(g["background"]["reporting"], true);
+    let (_, list) = send(&f, &t, "GET", "/admin/registry/tools", None).await;
+    assert_eq!(list["items"][0], g);
+    assert_eq!(
+        ctl_get(&f, "tools").await["tools"][0]["volumes"][0]["read_only"],
+        Value::Null
+    );
+}

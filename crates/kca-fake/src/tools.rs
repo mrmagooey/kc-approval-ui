@@ -56,15 +56,17 @@
 //!
 //! Rules core's `validate_tool_manifest` and the PUT route enforce that the fake accepts silently: `args_json_schema` being
 //! a compilable JSON Schema; `background` needing `deadline_seconds` (and a background tool not mounting volumes); `uses`
-//! allowing known members only (`uses.capabilities` naming registered capabilities, `uses_name_errors`);
-//! `identity_claims` shape; `user_services: true` needing `args_json_schema.properties.service.type == "string"`; the
-//! exec template validator (`exec_template::validate`); volume class and path distinctness, path normalisation and the
-//! reserved mount paths (`volume_routes::check_decls`); an unknown volume class (400 `invalid_volume`). Also:
+//! allowing known members only, with the right member types, and `uses.capabilities` matching `^[a-z0-9_]+$`, being unique
+//! and naming registered capabilities (`uses_name_errors`); the `identity_claims` shape; `user_services: true` needing
+//! `args_json_schema.properties.service.type == "string"`; the exec template validator (`exec_template::validate`; `exec`
+//! is accepted as any object); volume class and path distinctness, path normalisation and the reserved mount paths
+//! (`volume_routes::check_decls`; paths are only checked as strings); an unknown volume class (400 `invalid_volume`); the
+//! resolution of a deployment-class volume to `read_only: true`, which core stores and serves (the fake serves what was
+//! sent); the broker-catalog credential checks (unknown ids, tunnel or verify-only entries, base-url env collisions);
+//! and the other advisory warnings (background, scratch, shm, egress profile, identity claims).
 //!
-//! `exec` (templates are accepted as any object), `volumes` details (paths are only checked as strings, classes are not
-//! looked up or resolved, a background tool is not refused volumes), `uses` (capabilities are not looked up),
-//! credentials against a broker catalog, `identity_claims` (any object), `background` (any object, no warnings), and
-//! the other advisory warnings (scratch, shm, egress profile, identity claims).
+//! Key order: the fake serves object members sorted by key at every level; core serialises its struct order. Consumers
+//! must not compare bytes across the fake and a real core (an etag over fake bytes is only stable against the fake).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -203,7 +205,9 @@ fn gate(g: &Inner, headers: &HeaderMap, verb: Verb) -> Result<(), Response> {
 /// What the routes serve: the stored manifest as core re-serialises its `ToolManifest` after a re-read. `requires_approval`,
 /// `parallel_safe`, `credentials` (`[]`) and `resources` (`{}`) are always present; `uses` always has `llm` and `capabilities`
 /// and the flags `embeddings`, `chat`, `attachments` only when true (`Uses` serde attributes in `store/registry.rs`);
-/// `user_services` is dropped when false and `volumes` when empty.
+/// `user_services` is dropped when false and `volumes` when empty. Nested: `identity_claims` always has `username` and
+/// `email` and drops `conversation_kind` when false and `groups` when null; `background` drops `reporting` when false; a
+/// volume drops a null `read_only`.
 fn view(stored: &Value) -> Value {
     let mut v = stored.clone();
     if let Some(o) = v.as_object_mut() {
@@ -220,6 +224,32 @@ fn view(stored: &Value) -> Value {
             .is_some_and(Vec::is_empty)
         {
             o.remove("volumes");
+        }
+        if let Some(ic) = o.get_mut("identity_claims").and_then(Value::as_object_mut) {
+            ic.entry("username").or_insert(Value::Bool(false));
+            ic.entry("email").or_insert(Value::Bool(false));
+            if ic.get("conversation_kind") == Some(&Value::Bool(false)) {
+                ic.remove("conversation_kind");
+            }
+            if ic.get("groups") == Some(&Value::Null) {
+                ic.remove("groups");
+            }
+        }
+        if let Some(bg) = o.get_mut("background").and_then(Value::as_object_mut) {
+            if bg.get("reporting") == Some(&Value::Bool(false)) {
+                bg.remove("reporting");
+            }
+        }
+        for vol in o
+            .get_mut("volumes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object_mut)
+        {
+            if vol.get("read_only") == Some(&Value::Null) {
+                vol.remove("read_only");
+            }
         }
         let uses = o.entry("uses").or_insert_with(|| json!({}));
         if let Some(u) = uses.as_object_mut() {
