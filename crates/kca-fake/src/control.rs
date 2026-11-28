@@ -23,6 +23,18 @@
 //! | `GET /control/stream_count` | | `{count}` open streams |
 //! | `GET /control/logout_count` | | `{count}` successful `/admin/logout` calls |
 //! | `POST /control/idp` | `{next_error?: "authorize"\|"token"\|"", wrong_nonce?: bool, default_sub?, exp_in_secs?: i64}`; `next_error` and `wrong_nonce` are one-shot; `exp_in_secs` (default 300, may be negative) is sticky | `{}` |
+//! | `POST /control/activity_create_turn` | `{owner: username, kind?, channel_instance?, conversation_ref?, conversation_id?: uuid, parent_turn_id?, run?: {id, profile, mode}, level?: "status"\|"detail", window?, model?}`: opens an activity turn (running) and publishes `turn.started`; `level` is the owner's level (default detail), `window` is `context_window_tokens` (default 200000), `conversation_id` defaults to a fresh UUID | `{turn_id}` |
+//! | `POST /control/activity_publish` | `{turn_id, event: {kind, run_id?, ...fields}, raw_data?}`: stores and broadcasts an event; the fake adds `id` (`<epoch>-<seq>`), `turn_id`, `at` and updates the summary (`model.finished` adds `model_calls`/tokens/`last_input_tokens`, `tool.started`/`tool.finished` move `open_tools`, `approval.pending`/`approval.resolved` move `pending_approvals`). `raw_data` (test-only) is sent as the SSE `data:` instead of the JSON, to exercise non-JSON relay; 404 unknown turn, 400 bad event | `{id}` |
+//! | `POST /control/activity_end_turn` | `{turn_id, outcome}`: outcome one of completed, failed, refused, cancelled, timed_out; publishes `turn.ended`; 409 when already ended | `{}` |
+//! | `POST /control/activity_evict` | `{turn_id}`: removes the turn and broadcasts `turn.evicted` to everyone who could see it | `{}` |
+//! | `POST /control/activity_drop` | `{turn_id}`: strips every stored detail field (events gain `detail_dropped`), counts one dropped and broadcasts `dropped {turn_id, count}` | `{}` |
+//! | `POST /control/activity_set_disabled` | `{disabled: bool}`: activity routes answer 404 `activity_disabled` before authentication | `{}` |
+//! | `POST /control/activity_set_stream_cap` | `{cap}` activity streams per principal (default 4; the approvals cap is separate) | `{}` |
+//! | `POST /control/activity_set_epoch` | `{}`: a new epoch; stored ids are rewritten to it (same seqs) and open activity streams close | `{}` |
+//! | `POST /control/activity_set_buffer` | `{max}`: only moves the replay floor so the newest `max` events stay replayable (older `Last-Event-ID` gets `reset` expired); GET turns stay complete | `{}` |
+//! | `POST /control/activity_set_level` | `{turn_id, user: username, level: "status"\|"detail"}`: the user's level on the turn (the owner's too); a user with none cannot see the turn | `{}` |
+//! | `GET /control/activity_stream_count` | | `{count}` open activity streams |
+//! | `GET /control/activity_stream_requests` | | `{count}` activity stream requests received, answered or not |
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +48,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::state::{canonical_digest, Approval, Ev, Injected, Shared, User};
+use crate::activity::{publish_locked, viewers, DETAIL_FIELDS};
+use crate::state::{
+    canonical_digest, new_epoch, ActEv, ActTurn, Approval, Ev, Injected, Shared, User,
+};
 
 type S = State<Arc<Shared>>;
 
@@ -63,6 +78,21 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/control/stream_count", get(stream_count))
         .route("/control/logout_count", get(logout_count))
         .route("/control/idp", post(idp))
+        .route("/control/activity_create_turn", post(act_create_turn))
+        .route("/control/activity_publish", post(act_publish))
+        .route("/control/activity_end_turn", post(act_end_turn))
+        .route("/control/activity_evict", post(act_evict))
+        .route("/control/activity_drop", post(act_drop))
+        .route("/control/activity_set_disabled", post(act_set_disabled))
+        .route("/control/activity_set_stream_cap", post(act_set_stream_cap))
+        .route("/control/activity_set_epoch", post(act_set_epoch))
+        .route("/control/activity_set_buffer", post(act_set_buffer))
+        .route("/control/activity_set_level", post(act_set_level))
+        .route("/control/activity_stream_count", get(act_stream_count))
+        .route(
+            "/control/activity_stream_requests",
+            get(act_stream_requests),
+        )
         .with_state(shared)
 }
 
@@ -437,4 +467,242 @@ async fn idp(State(s): S, Json(b): Json<Idp>) -> Response {
         g.idp.default_sub = d;
     }
     ok()
+}
+
+// ---- activity ---------------------------------------------------------------------------------------------
+
+fn level_ok(l: &str) -> bool {
+    matches!(l, "status" | "detail")
+}
+
+#[derive(Deserialize)]
+struct ActCreate {
+    owner: String,
+    kind: Option<String>,
+    channel_instance: Option<String>,
+    conversation_ref: Option<String>,
+    conversation_id: Option<String>,
+    parent_turn_id: Option<String>,
+    run: Option<Value>,
+    level: Option<String>,
+    window: Option<u64>,
+    model: Option<String>,
+}
+
+async fn act_create_turn(State(s): S, Json(b): Json<ActCreate>) -> Response {
+    if b.level.as_deref().is_some_and(|l| !level_ok(l)) {
+        return fail(StatusCode::BAD_REQUEST, "level must be status or detail");
+    }
+    let conv = match b.conversation_id.as_deref().map(str::parse::<Uuid>) {
+        None => Uuid::new_v4(),
+        Some(Ok(u)) => u,
+        Some(Err(_)) => return fail(StatusCode::BAD_REQUEST, "conversation_id is not a UUID"),
+    };
+    if b.parent_turn_id
+        .as_deref()
+        .is_some_and(|p| p.parse::<Uuid>().is_err())
+    {
+        return fail(StatusCode::BAD_REQUEST, "parent_turn_id is not a UUID");
+    }
+    let mut g = s.lock();
+    let Some(owner) = g.users.iter().find(|u| u.username == b.owner).map(|u| u.id) else {
+        return fail(StatusCode::NOT_FOUND, "unknown owner");
+    };
+    let id = Uuid::new_v4();
+    let level = b.level.unwrap_or_else(|| "detail".into());
+    let summary = json!({
+        "turn_id": id, "kind": b.kind.unwrap_or_else(|| "inbound".into()),
+        "parent_turn_id": b.parent_turn_id, "run": b.run,
+        "channel_instance": b.channel_instance.unwrap_or_else(|| "web-1".into()),
+        "conversation_id": conv, "conversation_ref": b.conversation_ref.unwrap_or_else(|| "room-1".into()),
+        "conversation_kind": "unknown", "owner": b.owner,
+        "model": b.model.unwrap_or_else(|| "fake-model".into()),
+        "state": "running", "outcome": null,
+        "started_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "ended_at": null, "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
+        "context_window_tokens": b.window.unwrap_or(200_000), "last_input_tokens": null,
+        "open_tools": 0, "pending_approvals": 0, "dropped": 0, "level": level,
+    });
+    g.activity.turns.push(ActTurn {
+        id,
+        owner,
+        summary: summary.clone(),
+        events: vec![],
+        dropped: 0,
+        level_by_user: [(owner, level)].into(),
+    });
+    match publish_locked(
+        &s,
+        &mut g,
+        id,
+        json!({"kind": "turn.started", "turn": summary}),
+        None,
+    ) {
+        Ok(_) => Json(json!({"turn_id": id})).into_response(),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ActPublish {
+    turn_id: Uuid,
+    event: Value,
+    raw_data: Option<String>,
+}
+
+async fn act_publish(State(s): S, Json(b): Json<ActPublish>) -> Response {
+    let mut g = s.lock();
+    match publish_locked(&s, &mut g, b.turn_id, b.event, b.raw_data) {
+        Ok(id) => Json(json!({"id": id})).into_response(),
+        Err("unknown turn") => fail(StatusCode::NOT_FOUND, "unknown turn"),
+        Err(e) => fail(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ActEnd {
+    turn_id: Uuid,
+    outcome: String,
+}
+
+async fn act_end_turn(State(s): S, Json(b): Json<ActEnd>) -> Response {
+    const OUTCOMES: [&str; 5] = ["completed", "failed", "refused", "cancelled", "timed_out"];
+    if !OUTCOMES.contains(&b.outcome.as_str()) {
+        return fail(StatusCode::BAD_REQUEST, "invalid outcome");
+    }
+    let mut g = s.lock();
+    let Some(t) = g.activity.turns.iter_mut().find(|t| t.id == b.turn_id) else {
+        return fail(StatusCode::NOT_FOUND, "unknown turn");
+    };
+    if t.summary["state"] != "running" {
+        return fail(StatusCode::CONFLICT, "already ended");
+    }
+    let ended_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    t.summary["state"] = json!("ended");
+    t.summary["outcome"] = json!(b.outcome);
+    t.summary["ended_at"] = json!(ended_at);
+    let ev = json!({
+        "kind": "turn.ended", "outcome": b.outcome, "ended_at": ended_at,
+        "model_calls": t.summary["model_calls"], "input_tokens": t.summary["input_tokens"],
+        "output_tokens": t.summary["output_tokens"],
+    });
+    match publish_locked(&s, &mut g, b.turn_id, ev, None) {
+        Ok(_) => ok(),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ActTurnId {
+    turn_id: Uuid,
+}
+
+async fn act_evict(State(s): S, Json(b): Json<ActTurnId>) -> Response {
+    let mut g = s.lock();
+    let Some(i) = g.activity.turns.iter().position(|t| t.id == b.turn_id) else {
+        return fail(StatusCode::NOT_FOUND, "unknown turn");
+    };
+    let t = g.activity.turns.remove(i);
+    let _ = s.activity_events.send(ActEv::Control {
+        turn_id: t.id,
+        name: "turn.evicted",
+        data: json!({"turn_id": t.id}),
+        viewers: viewers(&t),
+    });
+    ok()
+}
+
+async fn act_drop(State(s): S, Json(b): Json<ActTurnId>) -> Response {
+    let mut g = s.lock();
+    let Some(t) = g.activity.turns.iter_mut().find(|t| t.id == b.turn_id) else {
+        return fail(StatusCode::NOT_FOUND, "unknown turn");
+    };
+    for e in t.events.iter_mut() {
+        if let Some(o) = e.value.as_object_mut() {
+            let mut had = false;
+            for f in DETAIL_FIELDS {
+                had |= o.remove(f).is_some();
+            }
+            if had {
+                o.insert("detail_dropped".into(), json!(true));
+            }
+        }
+    }
+    t.dropped += 1;
+    let _ = s.activity_events.send(ActEv::Control {
+        turn_id: t.id,
+        name: "dropped",
+        data: json!({"turn_id": t.id, "count": t.dropped}),
+        viewers: viewers(t),
+    });
+    ok()
+}
+
+async fn act_set_disabled(State(s): S, Json(b): Json<OidcDisabled>) -> Response {
+    s.lock().activity.enabled = !b.disabled;
+    ok()
+}
+
+async fn act_set_stream_cap(State(s): S, Json(b): Json<Cap>) -> Response {
+    s.lock().activity.stream_cap = b.cap;
+    ok()
+}
+
+async fn act_set_epoch(State(s): S) -> Response {
+    let mut g = s.lock();
+    let mut epoch = new_epoch();
+    while epoch == g.activity.epoch {
+        epoch = new_epoch();
+    }
+    for t in g.activity.turns.iter_mut() {
+        for e in t.events.iter_mut() {
+            e.value["id"] = json!(format!("{epoch}-{}", e.seq));
+        }
+    }
+    g.activity.epoch = epoch;
+    let _ = s.activity_events.send(ActEv::Close);
+    ok()
+}
+
+#[derive(Deserialize)]
+struct ActBuffer {
+    max: u64,
+}
+
+async fn act_set_buffer(State(s): S, Json(b): Json<ActBuffer>) -> Response {
+    let mut g = s.lock();
+    let newest = g.activity.next_seq - 1;
+    let floor = newest.saturating_sub(b.max) + 1;
+    g.activity.replay_floor = g.activity.replay_floor.max(floor);
+    ok()
+}
+
+#[derive(Deserialize)]
+struct ActLevel {
+    turn_id: Uuid,
+    user: String,
+    level: String,
+}
+
+async fn act_set_level(State(s): S, Json(b): Json<ActLevel>) -> Response {
+    if !level_ok(&b.level) {
+        return fail(StatusCode::BAD_REQUEST, "level must be status or detail");
+    }
+    let mut g = s.lock();
+    let Some(user) = g.users.iter().find(|u| u.username == b.user).map(|u| u.id) else {
+        return fail(StatusCode::NOT_FOUND, "unknown user");
+    };
+    let Some(t) = g.activity.turns.iter_mut().find(|t| t.id == b.turn_id) else {
+        return fail(StatusCode::NOT_FOUND, "unknown turn");
+    };
+    t.level_by_user.insert(user, b.level);
+    ok()
+}
+
+async fn act_stream_count(State(s): S) -> Response {
+    Json(json!({"count": s.lock().activity.stream_total})).into_response()
+}
+
+async fn act_stream_requests(State(s): S) -> Response {
+    Json(json!({"count": s.lock().activity.stream_requests})).into_response()
 }

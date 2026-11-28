@@ -22,7 +22,7 @@ use crate::state::{Ev, Shared, TokenInfo, CLIENT_ID, IDP_SECRET};
 
 type S = State<Arc<Shared>>;
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     err(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
@@ -40,7 +40,7 @@ fn not_found() -> Response {
     )
 }
 
-fn bearer(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<String> {
     let v = headers.get("authorization")?.to_str().ok()?;
     let (scheme, tok) = v.split_once(' ')?;
     (scheme.eq_ignore_ascii_case("bearer") && !tok.trim().is_empty())
@@ -57,6 +57,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/approvals/events", get(events))
         .route("/v1/approvals/:id", get(get_one))
         .route("/v1/approvals/:id/decision", post(decide))
+        .route("/v1/activity/turns", get(crate::activity::list))
+        .route("/v1/activity/turns/:turn_id", get(crate::activity::get_one))
+        .route("/v1/activity/events", get(crate::activity::events))
         .layer(middleware::from_fn_with_state(shared.clone(), fail_next))
         .with_state(shared)
 }
@@ -193,7 +196,7 @@ async fn logout(State(s): S, headers: HeaderMap) -> Response {
 
 /// Authenticates for the approvals routes: the caller's user id.
 #[allow(clippy::result_large_err)]
-fn approver(g: &crate::state::Inner, headers: &HeaderMap) -> Result<Uuid, Response> {
+pub(crate) fn approver(g: &crate::state::Inner, headers: &HeaderMap) -> Result<Uuid, Response> {
     bearer(headers)
         .and_then(|t| g.user_for_token(&t))
         .map(|u| u.id)
