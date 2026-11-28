@@ -139,17 +139,35 @@
   const TOOL_START_DETAIL = (ev) => Object.assign([['rationale', 'rationale', 'string'], ['arguments_json', 'argumentsJson', 'string'], ['arguments_truncated', 'argumentsTruncated', 'bool']], { ev });
   const TOOL_END_DETAIL = (ev) => Object.assign([['result_text', 'resultText', 'string'], ['result_truncated', 'resultTruncated', 'bool']], { ev });
 
+  // The board is parked while any open approval wait is.
+  function refreshParked(b) {
+    b.parked = b.entries.some((x) => x.kind === 'approval' && x.status === 'wait' && x.parked === true);
+  }
+
   function fault(b, station) {
     bump(b.faults, station, 1);
   }
 
-  function modelId(ev) {
+  // A call without a numeric model_call gets an id from its seq, so a second one is not folded into the first.
+  function modelId(ev, seq) {
     const n = num(ev.model_call);
-    return 'm' + (runOf(ev) || '') + ':' + (n === null ? '?' : n);
+    return 'm' + (runOf(ev) || '') + ':' + (n === null ? 's' + seq : n);
+  }
+
+  // A finish that arrives after turn.ended closed the entry as "(no result recorded)" makes that note untrue.
+  function dropNoResult(e) {
+    if (typeof e.label === 'string' && e.label.endsWith(NO_RESULT)) e.label = e.label.slice(0, -NO_RESULT.length);
+  }
+
+  // Core marks a stored event whose detail it removed to save memory.
+  function markDropped(e, ev) {
+    if (ev.detail_dropped === true) e.detailDropped = true;
   }
 
   function closeModel(b, ctx, e) {
     const ev = ctx.ev;
+    dropNoResult(e);
+    markDropped(e, ev);
     e.status = 'ok';
     e.endedAt = ctx.at;
     const tin = num(ev.input_tokens);
@@ -160,6 +178,19 @@
     const win = num(b.turn.context_window_tokens);
     // The context ring is the main loop's; a subagent's input says nothing about it.
     if (!runOf(ev) && tin !== null && win !== null && tin > 0 && win > 0) b.context = Math.min(100, (tin / win) * 100);
+  }
+
+  // A run entry sits where its parent run put it: core tags run.started/run.ended with the run's OWN id, so the
+  // envelope run_id says nothing about nesting; parent_run_id (null: the main loop) does.
+  function runEntry(ctx, id, status, label, parent) {
+    const e = baseEntry(ctx, 'run', 'r:' + id, status, label);
+    delete e.agentId;
+    e.from = 'core';
+    if (parent && parent !== id) {
+      e.agentId = parent;
+      e.from = 'agents';
+    }
+    return e;
   }
 
   // ---- handlers ----------------------------------------------------------------------------
@@ -185,7 +216,7 @@
 
     'model.started'(b, ctx) {
       const ev = ctx.ev;
-      const id = modelId(ev);
+      const id = modelId(ev, ctx.seq);
       if (find(b, 'model', id)) return;
       const model = str(ev.model);
       if (model && !runOf(ev)) b.model = model;
@@ -194,7 +225,7 @@
     },
 
     'model.finished'(b, ctx) {
-      const id = modelId(ctx.ev);
+      const id = modelId(ctx.ev, ctx.seq);
       let e = find(b, 'model', id);
       if (!e) e = push(b, baseEntry(ctx, 'model', id, 'ok', 'Model call'));
       closeModel(b, ctx, e);
@@ -209,6 +240,7 @@
       if (callId && find(b, 'tool', callId)) return;
       if (!callId) closed(e, ctx.at);
       setDetail(e, TOOL_START_DETAIL(ev));
+      markDropped(e, ev);
       push(b, e);
       bump(b.counts, e.station, 1);
     },
@@ -226,6 +258,8 @@
         bump(b.counts, e.station, 1);
       }
       const refused = str(ev.refused_by);
+      dropNoResult(e);
+      markDropped(e, ev);
       e.status = ev.ok === true ? 'ok' : refused ? 'block' : 'err';
       e.endedAt = ctx.at;
       e.code = str(ev.code);
@@ -249,8 +283,8 @@
       const exp = timeOf(ev.expires_at);
       if (exp !== null) e.expiresAt = exp;
       e.parked = ev.parked === true;
-      b.parked = e.parked;
       push(b, e);
+      refreshParked(b);
     },
 
     'approval.resolved'(b, ctx) {
@@ -268,6 +302,7 @@
       }
       e.status = ev.state === 'approved' ? 'ok' : 'block';
       e.endedAt = ctx.at;
+      refreshParked(b);
     },
 
     'run.started'(b, ctx) {
@@ -280,7 +315,7 @@
       b.runs[id] = { profile, mode, status: null };
       if (!b.agents.includes(id)) b.agents.push(id);
       if (find(b, 'run', 'r:' + id)) return;
-      push(b, baseEntry(ctx, 'run', 'r:' + id, 'run', mode ? profile + ' (' + mode + ')' : profile));
+      push(b, runEntry(ctx, id, 'run', mode ? profile + ' (' + mode + ')' : profile, str(ev.parent_run_id)));
     },
 
     'run.ended'(b, ctx) {
@@ -293,7 +328,7 @@
       if (b.runs[id]) b.runs[id].status = status;
       else b.runs[id] = { profile: 'agent', mode: '', status };
       let e = find(b, 'run', 'r:' + id);
-      if (!e) e = push(b, baseEntry(ctx, 'run', 'r:' + id, 'ok', 'agent'));
+      if (!e) e = push(b, runEntry(ctx, id, 'ok', 'agent', null));
       e.status = mapped;
       e.endedAt = ctx.at;
       if (mapped !== 'ok') fault(b, e.station);
@@ -354,6 +389,16 @@
           e.endedAt = ctx.at;
           e.label = (e.label || '') + NO_RESULT;
         }
+      }
+      // Core drops later events for an ended turn, so a decision that never came would leave its wait open forever.
+      if (outcome !== 'completed') {
+        for (const e of b.entries) {
+          if (e.kind === 'approval' && e.status === 'wait') {
+            e.status = 'block';
+            e.endedAt = ctx.at;
+          }
+        }
+        refreshParked(b);
       }
       const you = (status, label, mark) => {
         const e = closed(baseEntry(ctx, 'turn', 'turn:end', status, label), ctx.at);
@@ -444,6 +489,7 @@
         case 'turn.ended': {
           const o = Object.assign({}, s, { state: 'ended', outcome: str(ev.outcome) });
           if (typeof ev.ended_at === 'string') o.ended_at = str(ev.ended_at);
+          o.open_tools = 0;
           for (const k of ['model_calls', 'input_tokens', 'output_tokens']) if (num(ev[k]) !== null) o[k] = ev[k];
           return o;
         }

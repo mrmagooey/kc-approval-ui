@@ -142,7 +142,7 @@ test('approval_pending_resolved_by_id_and_by_oldest_same_tool', () => {
   assert.equal(p1.approvalId, 'ap-1');
   assert.equal(p1.parked, true);
   assert.equal(p1.expiresAt, Date.parse('2026-11-27T11:00:00.000Z'));
-  assert.equal(b.parked, false);
+  assert.equal(b.parked, true); // any open parked wait parks the board
   assert.equal(p3.approvalId, undefined);
   B.apply(b, ev('approval.resolved', { tool: 'x__y', state: 'approved', resolution: 'user', approval_id: 'ap-2' }, 4));
   assert.equal(p2.status, 'ok');
@@ -520,4 +520,98 @@ test('skew_is_min_of_last_five_and_clamped', () => {
   const bad = B.makeSkew();
   bad.push(NaN, 5);
   assert.equal(bad.value(), 0);
+});
+
+// ---- ruling U11: review fixes ---------------------------------------------------------------
+
+test('run_entry_nests_by_parent_run_id_never_by_its_own_envelope_run_id', () => {
+  const CHILD = '33333333-3333-4333-8333-333333333333';
+  const b = run([
+    // core tags run.started/run.ended with the run's OWN id
+    ev('run.started', { run: { id: RID, profile: 'p', mode: 'background' }, parent_run_id: null, run_id: RID }, 1),
+    ev('run.started', { run: { id: CHILD, profile: 'q', mode: 'foreground' }, parent_run_id: RID, run_id: CHILD }, 2),
+    ev('run.ended', { run_id: CHILD, status: 'completed' }, 3),
+    ev('run.ended', { run_id: RID, status: 'completed' }, 4),
+  ]);
+  const top = byId(b, 'r:' + RID);
+  assert.equal(top.agentId, undefined);
+  assert.equal(top.from, 'core');
+  assert.equal(top.station, 'agents');
+  const kid = byId(b, 'r:' + CHILD);
+  assert.equal(kid.agentId, RID);
+  assert.equal(kid.from, 'agents');
+  assert.equal(kid.status, 'ok');
+  // run.ended for a run never started: not nested under itself
+  const o = run([ev('run.ended', { run_id: RID, status: 'failed' }, 1)]);
+  assert.equal(byId(o, 'r:' + RID).agentId, undefined);
+});
+
+test('parked_clears_when_the_parked_approval_resolves', () => {
+  const b = run([
+    ev('approval.pending', { tool: 'x__y', parked: true, approval_id: 'ap-1' }, 1),
+    ev('approval.pending', { tool: 'x__z', parked: false, approval_id: 'ap-2' }, 2),
+  ]);
+  assert.equal(b.parked, true);
+  B.apply(b, ev('approval.resolved', { tool: 'x__z', state: 'approved', approval_id: 'ap-2' }, 3));
+  assert.equal(b.parked, true);
+  B.apply(b, ev('approval.resolved', { tool: 'x__y', state: 'denied', approval_id: 'ap-1' }, 4));
+  assert.equal(b.parked, false);
+});
+
+test('late_finish_after_turn_ended_removes_no_result_suffix', () => {
+  const b = run([
+    ev('model.started', { model_call: 1, model: 'x' }, 1),
+    ev('tool.started', { call_id: 'c1', tool: 'rag__q' }, 2),
+    ev('turn.ended', { outcome: 'completed' }, 3),
+  ]);
+  assert.equal(byId(b, 'c1').label, 'rag__q (no result recorded)');
+  B.apply(b, ev('tool.finished', { call_id: 'c1', tool: 'rag__q', ok: true }, 4));
+  B.apply(b, ev('model.finished', { model_call: 1, input_tokens: 1, output_tokens: 1 }, 5));
+  assert.equal(byId(b, 'c1').label, 'rag__q');
+  assert.equal(byId(b, 'm:1').label, 'x');
+});
+
+test('stored_detail_dropped_marks_the_entry', () => {
+  const b = run([
+    ev('tool.started', { call_id: 'c1', tool: 'rag__q', detail_dropped: true }, 1),
+    ev('tool.started', { call_id: 'c2', tool: 'rag__q' }, 2),
+    ev('tool.finished', { call_id: 'c2', tool: 'rag__q', ok: true, detail_dropped: true }, 3),
+    ev('tool.started', { call_id: 'c3', tool: 'rag__q', detail_dropped: false }, 4),
+  ]);
+  assert.equal(byId(b, 'c1').detailDropped, true);
+  assert.equal(byId(b, 'c2').detailDropped, true);
+  assert.equal(byId(b, 'c3').detailDropped, undefined);
+});
+
+test('turn_ended_not_completed_closes_waiting_approvals_without_fault', () => {
+  for (const outcome of ['failed', 'cancelled', 'timed_out']) {
+    const b = run([
+      ev('approval.pending', { tool: 'x__y', parked: true, approval_id: 'ap-1' }, 1),
+      ev('turn.ended', { outcome }, 2),
+    ]);
+    const a = byId(b, 'a:ap-1');
+    assert.equal(a.status, 'block', outcome);
+    assert.equal(a.endedAt, T0 + 2000);
+    assert.equal(b.parked, false);
+    assert.equal(b.faults.you, outcome === 'cancelled' ? undefined : 1); // only the turn-failure fault
+  }
+  const w = run([ev('approval.pending', { tool: 'x__y', approval_id: 'ap-1' }, 1), ev('turn.ended', { outcome: 'completed' }, 2)]);
+  assert.equal(byId(w, 'a:ap-1').status, 'wait');
+});
+
+test('list_turn_ended_zeroes_open_tools', () => {
+  let items = B.applyListEvent([], { kind: 'turn.started', turn_id: summary().turn_id, turn: summary({ open_tools: 3 }) });
+  items = B.applyListEvent(items, { kind: 'turn.ended', turn_id: summary().turn_id, outcome: 'failed' });
+  assert.equal(items[0].open_tools, 0);
+});
+
+test('model_events_without_model_call_are_not_lost', () => {
+  const b = run([
+    ev('model.started', { model: 'x' }, 1),
+    ev('model.started', { model: 'y' }, 2),
+  ]);
+  assert.equal(b.entries.filter((e) => e.kind === 'model').length, 2);
+  assert.equal(b.counts.model, 2);
+  B.apply(b, ev('model.finished', { input_tokens: 1, output_tokens: 1 }, 3));
+  assert.equal(b.entries.filter((e) => e.kind === 'model').length, 3);
 });

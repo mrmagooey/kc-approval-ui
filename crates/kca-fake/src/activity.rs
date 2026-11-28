@@ -234,6 +234,12 @@ pub fn publish_locked(
         return Err("unknown turn");
     };
     let id = format!("{epoch}-{seq}");
+    // Core's tap tags run.started (and run.ended) with the run's OWN id; a run's nesting is `parent_run_id`.
+    if kind == "run.started" {
+        if let Some(own) = env.get("run").and_then(|r| r.get("id")).cloned() {
+            env.insert("run_id".into(), own);
+        }
+    }
     env.insert("id".into(), json!(id));
     env.insert("turn_id".into(), json!(turn_id));
     env.insert(

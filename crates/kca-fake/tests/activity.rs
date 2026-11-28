@@ -780,3 +780,46 @@ async fn conversation_kind_and_unowned_turns() {
     assert_eq!(st, 200);
     assert!(v["turn"]["owner"].is_null());
 }
+
+#[tokio::test]
+async fn run_events_are_tagged_with_the_runs_own_id() {
+    let (f, a, _b, _c) = setup().await;
+    let t = turn(&f, json!({"owner": "alice"})).await;
+    let rid = "00000000-0000-4000-8000-000000000001";
+    let other = "00000000-0000-4000-8000-000000000002";
+    // The fake tags run.started with the run's own id whatever the caller sent (as core's tap does).
+    publish(
+        &f,
+        &t,
+        json!({"kind": "run.started", "run": {"id": rid, "profile": "p", "mode": "background"}, "parent_run_id": null}),
+    )
+    .await;
+    publish(
+        &f,
+        &t,
+        json!({"kind": "run.started", "run_id": other, "run": {"id": rid, "profile": "p", "mode": "background"}, "parent_run_id": null}),
+    )
+    .await;
+    publish(
+        &f,
+        &t,
+        json!({"kind": "model.started", "model_call": 1, "model": "m", "run_id": rid}),
+    )
+    .await;
+    publish(
+        &f,
+        &t,
+        json!({"kind": "run.ended", "run_id": rid, "status": "completed"}),
+    )
+    .await;
+    let (_, v) = get(&f, &a, &format!("/v1/activity/turns/{t}")).await;
+    let ev = v["events"].as_array().unwrap();
+    let of = |k: &str| -> Vec<&Value> { ev.iter().filter(|e| e["kind"] == k).collect() };
+    for e in of("run.started") {
+        assert_eq!(e["run_id"], rid);
+        assert_eq!(e["run"]["id"], rid);
+        assert!(e["parent_run_id"].is_null());
+    }
+    assert_eq!(of("run.started").len(), 2);
+    assert_eq!(of("run.ended")[0]["run_id"], rid);
+}
