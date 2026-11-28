@@ -280,14 +280,27 @@ impl Upstream {
         &self,
         token: &SecretString,
     ) -> Result<BoxStream<'static, StreamItem>, UpstreamError> {
-        let resp = self
-            .http
-            .get(self.url("/v1/approvals/events")?)
-            .bearer_auth(token.expose())
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .send()
+        self.events_raw_at(token, "/v1/approvals/events", None)
             .await
-            .map_err(|e| log_err("events", e))?;
+    }
+
+    /// `events_raw` for any event-stream path (with its query), optionally resuming from a
+    /// `Last-Event-ID`.
+    pub async fn events_raw_at(
+        &self,
+        token: &SecretString,
+        path_and_query: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<BoxStream<'static, StreamItem>, UpstreamError> {
+        let mut req = self
+            .http
+            .get(self.url(path_and_query)?)
+            .bearer_auth(token.expose())
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        if let Some(id) = last_event_id {
+            req = req.header("last-event-id", id);
+        }
+        let resp = req.send().await.map_err(|e| log_err("events", e))?;
         let status = resp.status();
         if status != StatusCode::OK {
             let body = read_capped(resp, "events").await?;

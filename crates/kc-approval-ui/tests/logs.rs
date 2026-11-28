@@ -32,6 +32,10 @@ impl<'a> MakeWriter<'a> for Capture {
 
 const PASSWORD: &str = "CANARY-PASSWORD-9d41c7";
 const ARGUMENT: &str = "CANARY-ARGUMENT-5b0e2a";
+const ACT_TOOL: &str = "CANARY-ACT-TOOL-71e2";
+const ACT_ARGS: &str = "CANARY-ACT-ARGS-0b94";
+const ACT_RESULT: &str = "CANARY-ACT-RESULT-c3d8";
+const ACT_QUERY: &str = "CANARY-ACT-QUERY-52fa";
 const ERROR_BODY: &str = "CANARY-UPSTREAM-ERROR-3c8f";
 
 #[tokio::test]
@@ -139,6 +143,57 @@ async fn secrets_and_arguments_never_reach_the_logs() {
     }
     drop(tab);
 
+    // The activity view: tool name, arguments and result are canaries, and so are query values.
+    let turn = e
+        .ctl("activity_create_turn", json!({"owner": "alice"}))
+        .await["turn_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.ctl(
+        "activity_publish",
+        json!({"turn_id": turn, "event": {
+            "kind": "tool.finished", "call_id": "c1", "call_index": 1, "tool": ACT_TOOL, "ok": true,
+            "arguments_json": ACT_ARGS, "result_text": ACT_RESULT}}),
+    )
+    .await;
+    let r = e
+        .get(
+            &format!("/api/activity/turns?evil={ACT_QUERY}&limit=5"),
+            &cookie,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = e
+        .get(&format!("/api/activity/turns/{turn}"), &cookie)
+        .send()
+        .await
+        .unwrap();
+    let text = r.text().await.unwrap();
+    assert!(text.contains(ACT_RESULT) && text.contains(ACT_TOOL));
+    let r = e
+        .get(
+            &format!("/api/activity/events?turn={turn}&evil={ACT_QUERY}"),
+            &cookie,
+        )
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    let mut atab = Sse::new(r);
+    atab.expect("snapshot").await;
+    e.ctl(
+        "activity_publish",
+        json!({"turn_id": turn, "event": {
+            "kind": "tool.finished", "call_id": "c2", "call_index": 2, "tool": ACT_TOOL, "ok": true,
+            "arguments_json": ACT_ARGS, "result_text": ACT_RESULT}}),
+    )
+    .await;
+    atab.expect("tool.finished").await;
+    drop(atab);
+
     assert_eq!(
         e.post("/auth/logout", &cookie)
             .send()
@@ -158,6 +213,10 @@ async fn secrets_and_arguments_never_reach_the_logs() {
         ("token", token.as_str()),
         ("session id", id.as_str()),
         ("arguments digest", sha.as_str()),
+        ("activity tool name", ACT_TOOL),
+        ("activity arguments", ACT_ARGS),
+        ("activity result", ACT_RESULT),
+        ("activity query value", ACT_QUERY),
     ] {
         assert!(!logs.contains(secret), "the {what} appears in the logs");
     }
@@ -171,6 +230,8 @@ async fn secrets_and_arguments_never_reach_the_logs() {
         "method=GET path=/api/approvals status=200",
         "method=POST path=/auth/login status=204",
         "method=GET path=/api/events status=200",
+        "method=GET path=/api/activity/turns status=200",
+        "method=GET path=/api/activity/events status=200",
         "method=POST path=/auth/logout status=204",
     ] {
         assert!(logs.contains(line), "missing access line: {line}");
