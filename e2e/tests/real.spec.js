@@ -101,6 +101,27 @@ test('a real tool call is approved in the UI and the turn completes', async ({ p
   await expect(card.getByTestId('approve')).toBeEnabled();
   await expect(page).toHaveTitle('(1) Approvals');
 
+  // 3b. The Activity tab (only when the coordinator serves the activity hub): the live turn, its tool row and the approval row.
+  const activity = process.env.KCA_REAL_ACTIVITY === '1';
+  const openTurnRow = async () => {
+    await T(page, 'tab-activity').click();
+    const turnRow = T(page, 'turn-row');
+    await expect(turnRow).toHaveCount(1, { timeout: 30_000 });
+    await turnRow.click();
+  };
+  if (activity) {
+    await T(page, 'tab-activity').click();
+    await expect(T(page, 'turn-row')).toHaveCount(1, { timeout: 30_000 });
+    await expect(T(page, 'turn-row')).toContainText('live');
+    await T(page, 'turn-row').click();
+    await expect(T(page, 'feed-row').filter({ hasText: 'http_get' }).first()).toBeVisible({ timeout: 30_000 });
+    const waiting = T(page, 'feed-row').filter({ hasText: 'waiting for approval' });
+    await expect(waiting).toHaveCount(1, { timeout: 30_000 });
+    await expect(waiting.getByTestId('row-link')).toHaveAttribute('href', /^#approval=.+/);
+    await T(page, 'tab-pending').click();
+    await expect(card).toHaveCount(1);
+  }
+
   // 4. Approve.
   await card.getByTestId('approve').click();
   await expect(card).toHaveCount(0);
@@ -115,6 +136,15 @@ test('a real tool call is approved in the UI and the turn completes', async ({ p
   expect(reply, `final SSE event: ${JSON.stringify(done)}`).toContain('tool result received');
   const result = firstJsonObject(reply.slice(reply.indexOf('tool result received')));
   expect(result, `tool result in: ${reply}`).toHaveProperty('url');
+
+  if (activity) {
+    await openTurnRow();
+    const toolRow = T(page, 'feed-row').filter({ hasText: /: http_get/ }).filter({ hasNotText: 'waiting for approval' }).first();
+    await expect(toolRow).toBeVisible({ timeout: 30_000 });
+    await expect(toolRow).not.toContainText('failed');
+    await expect(toolRow).not.toContainText('refused');
+    await expect(T(page, 'feed-row').filter({ hasText: 'You: answer sent' })).toHaveCount(1, { timeout: 30_000 });
+  }
 
   // The decision shows in the history (newest first; earlier smoke runs of the same user may be listed below it).
   await T(page, 'tab-history').click();

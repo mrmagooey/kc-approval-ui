@@ -24,7 +24,10 @@
 #   * cargo (/opt/cargo/bin or ~/.cargo/bin), kubectl, minikube, node + npx, curl, flock; `cd e2e && npm ci` done and
 #     Playwright's Chromium installed (`npx playwright install chromium`);
 #   * no concurrent core e2e run: /tmp/kubeclaw-test.lock (scripts/test.sh's flock) is free and no gate.sh or recorded
-#     port-forward of this profile is alive. The script HOLDS that lock while it runs, so a core run waits for it.
+#     port-forward of this profile is alive. The script HOLDS that lock while it runs, so a core run waits for it;
+#   * for the Activity tab part: a core checkout with the activity hub (KCA_CORE_DIR=~/work/kc-activity) whose images
+#     run in the profile. When the coordinator answers 404 for /v1/activity/turns the activity part is skipped with a
+#     message and the rest of the smoke still runs.
 #
 # Env: KCA_CORE_DIR, KCA_CORE_TARGET_DIR (cargo target dir for the core binaries, default <repo>/target/e2e-cluster-core, so
 #      the core checkout's own target/ is left alone), KCA_SMOKE_PROFILE (default kubeclaw-e2e), KCA_SMOKE_FORCE=1 (skip the
@@ -214,6 +217,14 @@ case "$code" in
   *) die "GET /v1/approvals without a token answered $code, want 401" ;;
 esac
 
+# ---- 3b. the activity hub: 401 without a token when served, 404 on an older core (the activity part is then skipped) -----
+code="$(http_code "$ADMIN_ADDR/v1/activity/turns")"
+case "$code" in
+  401) ACTIVITY=1; log "coordinator serves /v1/activity/turns (401 without a token): the activity part runs" ;;
+  404) ACTIVITY=0; log "activity hub not served by this coordinator image (build the images from ~/work/kc-activity to exercise the Activity tab): skipping the activity part" ;;
+  *) die "GET /v1/activity/turns without a token answered $code, want 401 or 404" ;;
+esac
+
 # ---- 4. bootstrap admin: support/mod.rs:1844-1865 (seed_local_admin_with, if_missing=true) -----------------------------
 "$STORE" --database-url "$PG_URL" seed --admin-username "$ADMIN" --admin-password "$ADMIN_PW" --if-missing >"$WORK/seed-admin.log" 2>&1 \
   || die "kubeclaw-store seed failed: $(cat "$WORK/seed-admin.log")"
@@ -303,7 +314,7 @@ HW="$(psql_scalar "SELECT coalesce(max(id), 0) FROM authz_audit")" || die "readi
 log "running Playwright project 'real' against $UI_ORIGIN"
 ( cd "$ROOT/e2e" && \
   KCA_REAL=1 KCA_REAL_BASE_URL="$UI_ORIGIN" KCA_REAL_ADAPTER_URL="http://127.0.0.1:$ADAPTER_PORT" \
-  KCA_REAL_USER="$FIXTURE_USER" KCA_REAL_PASSWORD="$USER_PW" KCA_REAL_NATIVE_USER="$NATIVE_USER" \
+  KCA_REAL_ACTIVITY="$ACTIVITY" KCA_REAL_USER="$FIXTURE_USER" KCA_REAL_PASSWORD="$USER_PW" KCA_REAL_NATIVE_USER="$NATIVE_USER" \
   npx playwright test --project=real --trace off 9>&- ) \
   || { log "Playwright failed; channel-http log tail:"; tail -n 20 "$WORK/channel-http.log" >&2; log "ui log tail:"; tail -n 20 "$WORK/ui.log" >&2; die "the real Playwright project failed"; }
 

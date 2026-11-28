@@ -178,6 +178,10 @@ after the UI's logout the session token it held is refused upstream (401). It is
 deploy/e2e-cluster/smoke.sh     # from this repository; needs the profile up and `cd e2e && npm ci` done
 ```
 
+The Activity tab part (open the tab during the approval, assert the turn and `http_get` rows, the approval row's link and the
+final "answer sent") runs only when the coordinator serves `/v1/activity/turns`; build the images from a core checkout that
+has the hub (`KCA_CORE_DIR=~/work/kc-activity`). On a 404 the smoke prints a skip message and runs the rest.
+
 Prerequisites, each checked with a clear failure: the kubeclaw-e2e profile is up (`cd e2e && ./cluster-up.sh` in
 kubeclaw-core) with images built from core main 41f3d5ba or later; a kubeclaw-core checkout at or after 41f3d5ba
 (`KCA_CORE_DIR`, default `~/work/kubeclaw-core`); cargo; `kubectl`, `minikube`, `node`, `curl`, `flock`; Playwright
@@ -195,6 +199,32 @@ against `kubeclaw-local`, or any profile other than kubeclaw-e2e unless `KCA_SMO
 The UI reaches the coordinator's 9002 forward through `deploy/e2e-cluster/token-tap.js`, a pass-through proxy that records only
 the session token of the UI's `POST /authenticate`, so the logout check can use the UI's own token. `KCA_SMOKE_NO_TAP=1`
 connects directly and skips that check.
+
+## Activity tab
+
+The Activity tab shows what kubeclaw is doing for you right now: a list of recent turns (grouped by conversation, subagent
+turns nested under their parent) and, per turn, a map of stations (You, Model, Memory, Files, Shell, Network, Agents, Hooks)
+with a feed of what happened, from kubeclaw-core's activity hub (`/v1/activity/*`; needs a core that has it). A turn is
+opened with `#turn=<id>`; an approval row links to the Pending card (`#approval=<id>`).
+
+- **Levels.** Each turn carries a `level` chosen by core for you as the viewer. At `detail` you see tool names and, where
+  core allows it, arguments and results; at `status` you see only that something happened ("details hidden", and the turn
+  says "Details are not available for this turn.").
+- **History is core's memory only.** The hub keeps recent turns in memory for a short while; a core restart empties it and
+  the UI invents nothing.
+- **`activity_disabled`.** When core's hub is off the tab says "Activity is off on this deployment" and opens no stream.
+- **Stations.** Tools are placed by name: `kubeclaw/read_attachment`, `list_attachments`, `read_message` on Files;
+  `kubeclaw/sandbox_exec` on Shell; `start_agent`, `run_agent`, the task and schedule builtins on Agents; `rag__*` on Memory;
+  everything else (including other capability tools) on Network; a tool refused by a guard moves to Hooks; model calls sit on
+  Model; turn start/end and approvals on You.
+- **Privacy.** Tool names and, where core allows it, arguments and results are visible to the signed-in viewer, escaped like
+  all server text. Core decides what each viewer may see; the UI adds nothing.
+- **Streams.** One stream per open Activity tab, within core's 4-per-principal cap. On `429 too_many_streams` the tab polls
+  every 3 s, shows "live updates paused (too many open tabs)" and retries the stream about every 60 s.
+- **Not tracked.** Background tasks are not tracked after they start: the feed shows "task started ... outcome not reported
+  here" unless core reports the end.
+
+The map style is ported from lot-map (MIT, Aleksei Volodin), see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Security notes
 
@@ -227,6 +257,8 @@ connects directly and skips that check.
 - **Streams.** KubeClaw allows 64 event streams per coordinator process (4 per principal). The UI opens one per signed-in
   user; when KubeClaw answers `429 too_many_streams`, that user's tabs fall back to polling every 5 s and the stream is
   retried every 60 s. The header shows "polling".
+- **Activity streams.** One stream per open Activity tab (a turn view or the list), counted against core's 4 streams per
+  principal; over the cap the tab polls every 3 s and retries the stream every 60 s.
 - **Tabs.** At most 16 open tabs per user; the 17th gets `429 too_many_tabs`.
 - **Sessions.** A session lasts a fixed 1 hour from login, with no renewal (it matches KubeClaw's), and a user has at most
   5 sessions (a 6th signs the oldest out).
@@ -241,7 +273,9 @@ Decisions made through this UI are decisions made through KubeClaw's user API, s
 ## Browser API
 
 All routes need a session. `GET /api/me`, `GET /api/approvals`, `GET /api/approvals/:id`,
-`POST /api/approvals/:id/decision` and `GET /api/events` (Server-Sent Events). Upstream statuses (200, 202, 404, 409, 400,
+`POST /api/approvals/:id/decision` and `GET /api/events` (Server-Sent Events); the activity hub passes through at
+`GET /api/activity/turns?conversation=&limit=`, `GET /api/activity/turns/:turn_id` and `GET /api/activity/events?turn=`
+(SSE; ids must be UUIDs, else 400 `invalid_conversation` or 404 `not_found`). Upstream statuses (200, 202, 404, 409, 400,
 429) pass through; error bodies are reduced to `{code, message, state?, field?}`; an unreachable coordinator is a 502
 `upstream_unavailable`. `GET /healthz` is unauthenticated and used by the probes.
 
@@ -249,7 +283,8 @@ All routes need a session. `GET /api/me`, `GET /api/approvals`, `GET /api/approv
 
 ```sh
 cargo test --workspace                       # unit and integration tests, against the in-process kca-fake
-cd e2e && npm ci && npx playwright test --project=fake   # browser end-to-end against the real binary and kca-fake
+cd e2e && npm ci && npm run unit                         # Node unit tests of the activity modules
+cd e2e && npx playwright test --project=fake             # browser end-to-end against the real binary and kca-fake (incl. activity.spec.js)
 ```
 
 `crates/kca-fake` is a contract-faithful fake of the coordinator admin API plus a fake OIDC IdP, with control endpoints
