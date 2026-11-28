@@ -641,7 +641,7 @@ async fn volumes_widening_needs_volumes_admin() {
     assert_eq!(b["code"], "forbidden");
     assert_eq!(
         b["message"],
-        "naming a volume class the stored manifest did not name needs admin:volumes"
+        "this operation requires the `admin admin:volumes` permission"
     );
     assert_eq!(b["required_permission"], "admin:volumes");
     assert_eq!(b["required_verb"], "admin");
@@ -851,4 +851,72 @@ async fn put_delay_stalls_only_the_put() {
     let s = Instant::now();
     assert_eq!(put(&f, &t, "a", manifest("a")).await.0, 201);
     assert!(s.elapsed() >= Duration::from_millis(300));
+}
+
+#[tokio::test]
+async fn args_schema_and_run_as_follow_core() {
+    let (f, t) = with_user("admin", false).await;
+    let base = manifest("a");
+    for (v, what) in [
+        (json!({}), "no type"),
+        (json!({"type": "string"}), "not object type"),
+        (json!({"properties": {}}), "properties only"),
+    ] {
+        expect_bad(
+            &f,
+            &t,
+            "a",
+            with(base.clone(), "args_json_schema", v),
+            "args_json_schema",
+            what,
+        )
+        .await;
+    }
+    for (v, what) in [
+        (json!({"uid": 0, "gid": 1}), "uid 0"),
+        (json!({"uid": 1, "gid": 2147483648u64}), "gid too big"),
+        (json!({"uid": 1}), "gid missing"),
+        (json!({"uid": "1", "gid": 1}), "uid string"),
+        (json!({"uid": 1, "gid": 1, "x": 1}), "unknown member"),
+    ] {
+        expect_bad(&f, &t, "a", with(base.clone(), "run_as", v), "run_as", what).await;
+    }
+    let ok = with(base, "run_as", json!({"uid": 1, "gid": 2147483647}));
+    assert_eq!(put(&f, &t, "a", ok).await.0, 201);
+}
+
+#[tokio::test]
+async fn served_manifests_get_core_defaults_and_round_trip_byte_identically() {
+    let (f, t) = with_user("admin", false).await;
+    let (st, body) = put(&f, &t, "a", manifest("a")).await;
+    assert_eq!(st, 201);
+    assert_eq!(body["resources"], json!({}));
+    assert_eq!(body["credentials"], json!([]));
+    assert_eq!(body["uses"], json!({"capabilities": [], "llm": false}));
+    assert!(body.get("user_services").is_none());
+    assert!(body.get("volumes").is_none());
+    // Stored bytes stay verbatim.
+    let stored = ctl_get(&f, "tools").await;
+    assert!(stored["tools"][0].get("resources").is_none());
+
+    // Members core omits at their default are dropped when served; flags stay when true.
+    let mut m = manifest("b");
+    m["user_services"] = json!(false);
+    m["volumes"] = json!([]);
+    m["uses"] = json!({"chat": false, "embeddings": true});
+    ctl(&f, "tools_seed", json!({"manifests": [m]})).await;
+    let (_, b) = send(&f, &t, "GET", "/admin/registry/tools/b", None).await;
+    assert!(b.get("user_services").is_none() && b.get("volumes").is_none());
+    assert_eq!(
+        b["uses"],
+        json!({"capabilities": [], "embeddings": true, "llm": false})
+    );
+    let (_, list) = send(&f, &t, "GET", "/admin/registry/tools", None).await;
+    assert_eq!(list["items"][1], b);
+
+    // GET -> PUT -> GET is byte-identical.
+    let one = raw_text(&f, &t, "/admin/registry/tools/b").await;
+    let (st, _) = put(&f, &t, "b", serde_json::from_str(&one).unwrap()).await;
+    assert_eq!(st, 200);
+    assert_eq!(raw_text(&f, &t, "/admin/registry/tools/b").await, one);
 }

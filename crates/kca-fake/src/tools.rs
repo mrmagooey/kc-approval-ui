@@ -31,8 +31,8 @@
 //!   `name` matches `^[a-z0-9_]+$`; `image` matches `^[^\s]+@sha256:[a-f0-9]{64}$`; the volumes rule below.
 //!   A body that is not JSON at all is core's `AdminJson` rejection (`invalid_json`), before the handler runs.
 //! - **Volumes (`admin:volumes`).** A manifest naming a volume class the stored manifest did not name (any class, for a
-//!   new tool) needs `admin` on `admin:volumes`, else 403 `forbidden` (core: `PutToolError::NeedsVolumesAdmin`; the
-//!   message text is this fake's).
+//!   new tool) needs `admin` on `admin:volumes`, else 403 `forbidden` with core's text "this operation requires the
+//!   `admin admin:volumes` permission" and the two `required_*` members (core: `PutToolError::NeedsVolumesAdmin`).
 //! - **DELETE.** 204 with no body, or 404 `not_found` "no tool named `<name>`". **409 `conflict` while referenced is
 //!   documented, unverified: core's handler has no such path** (docs/ADMIN-API.md says "`DELETE` is `204`, or `409`
 //!   while something still references the resource", `delete_tool_route` only knows 204 and 404). The fake offers it
@@ -40,7 +40,26 @@
 //! - **Stats** count requests after the grant check, per kind: list, get, put (whether or not validation then fails),
 //!   delete.
 //!
+//! - **Validation fidelity warning (downstream tests).** Core's schema and reserved-name 400s are `bad_request` with NO
+//!   `field` member; this fake adds `field` and a message naming the member for convenience. Tests of other components
+//!   must not rely on `field`, and must not assert that a message contains the member name or any validation message text
+//!   (reserved, name mismatch, pattern, type): the check order here also differs from core's (see the PUT paragraph), so
+//!   only the status and `code` are contract. A test that wants core's exact shape can use `fail_next {path, method:
+//!   "PUT", status: 400, body: {code: "bad_request", message}}`.
+//! - **Serving.** Every served manifest (GET one, list items, PUT response) is normalised as core re-serialises it (see
+//!   `view`): `credentials`, `resources`, `uses` (`llm` and `capabilities` always; `embeddings`/`chat`/`attachments` only
+//!   when true), the two booleans always; `user_services` false and empty `volumes` omitted. `/control/tools` and the
+//!   seeded or PUT bytes stay verbatim. `args_json_schema` needs a top-level `"type": "object"` and `run_as` needs integer
+//!   `uid` and `gid` in 1..=2147483647 and nothing else (core's `validate_args_json_schema` and `RunAs`).
+//!
 //! # Not simulated
+//!
+//! Rules core's `validate_tool_manifest` and the PUT route enforce that the fake accepts silently: `args_json_schema` being
+//! a compilable JSON Schema; `background` needing `deadline_seconds` (and a background tool not mounting volumes); `uses`
+//! allowing known members only (`uses.capabilities` naming registered capabilities, `uses_name_errors`);
+//! `identity_claims` shape; `user_services: true` needing `args_json_schema.properties.service.type == "string"`; the
+//! exec template validator (`exec_template::validate`); volume class and path distinctness, path normalisation and the
+//! reserved mount paths (`volume_routes::check_decls`); an unknown volume class (400 `invalid_volume`). Also:
 //!
 //! `exec` (templates are accepted as any object), `volumes` details (paths are only checked as strings, classes are not
 //! looked up or resolved, a background tool is not refused volumes), `uses` (capabilities are not looked up),
@@ -181,12 +200,36 @@ fn gate(g: &Inner, headers: &HeaderMap, verb: Verb) -> Result<(), Response> {
     }
 }
 
-/// What a GET serves: the stored manifest with both booleans present.
+/// What the routes serve: the stored manifest as core re-serialises its `ToolManifest` after a re-read. `requires_approval`,
+/// `parallel_safe`, `credentials` (`[]`) and `resources` (`{}`) are always present; `uses` always has `llm` and `capabilities`
+/// and the flags `embeddings`, `chat`, `attachments` only when true (`Uses` serde attributes in `store/registry.rs`);
+/// `user_services` is dropped when false and `volumes` when empty.
 fn view(stored: &Value) -> Value {
     let mut v = stored.clone();
     if let Some(o) = v.as_object_mut() {
         for k in ["requires_approval", "parallel_safe"] {
             o.entry(k).or_insert(Value::Bool(false));
+        }
+        o.entry("credentials").or_insert_with(|| json!([]));
+        o.entry("resources").or_insert_with(|| json!({}));
+        if o.get("user_services") == Some(&Value::Bool(false)) {
+            o.remove("user_services");
+        }
+        if o.get("volumes")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            o.remove("volumes");
+        }
+        let uses = o.entry("uses").or_insert_with(|| json!({}));
+        if let Some(u) = uses.as_object_mut() {
+            u.entry("llm").or_insert(Value::Bool(false));
+            u.entry("capabilities").or_insert_with(|| json!([]));
+            for k in ["embeddings", "chat", "attachments"] {
+                if u.get(k) == Some(&Value::Bool(false)) {
+                    u.remove(k);
+                }
+            }
         }
     }
     v
@@ -302,12 +345,7 @@ pub async fn put(
         .and_then(|t| g.user_for_token(&t))
         .is_some_and(|u| u.volumes_admin);
     if widens && !volumes_admin {
-        return forbidden(
-            &g,
-            "admin:volumes",
-            Verb::Admin,
-            Some("naming a volume class the stored manifest did not name needs admin:volumes"),
-        );
+        return forbidden(&g, "admin:volumes", Verb::Admin, None);
     }
     let created = !g.tools.contains_key(&name);
     let stored = Value::Object(manifest);
@@ -411,8 +449,24 @@ fn validate(url_name: &str, body: &Value) -> Result<Map<String, Value>, Response
                 v.as_str().is_some_and(|s| !s.is_empty()),
                 "a non-empty string",
             )?,
-            "args_json_schema" | "resources" | "run_as" | "exec" | "background"
-            | "identity_claims" | "uses" => ty(k, v.is_object(), "an object")?,
+            "args_json_schema" => ty(
+                k,
+                v.get("type").and_then(Value::as_str) == Some("object"),
+                "an object declaring a top-level \"type\": \"object\"",
+            )?,
+            "run_as" => ty(
+                k,
+                v.as_object().is_some_and(|o| {
+                    o.len() == 2
+                        && ["uid", "gid"]
+                            .iter()
+                            .all(|k| o.get(*k).is_some_and(|n| is_int_in(n, 1, 2_147_483_647)))
+                }),
+                "an object {uid, gid} of integers from 1 to 2147483647",
+            )?,
+            "resources" | "exec" | "background" | "identity_claims" | "uses" => {
+                ty(k, v.is_object(), "an object")?
+            }
             "credentials" => ty(
                 k,
                 v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
