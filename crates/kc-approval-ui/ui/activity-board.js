@@ -1,6 +1,6 @@
 // Board reducer for the activity view: turns core activity events into a station-map board (entries, per-station
 // counts and faults, subagent runs, background tasks, context fill), plus the turn-list helpers and the clock skew.
-// The Board/Entry shapes follow lot-map's types/index.d.ts and its hooks/classify.ts semantics (a status per entry,
+// Derived from lot-map (MIT), see THIRD_PARTY_NOTICES.md. The Board/Entry shapes follow lot-map's types/index.d.ts and its hooks/classify.ts semantics (a status per entry,
 // counts per station, faults since the last message), reworked for kubeclaw's event kinds.
 // Pure, no DOM: runs in the browser (global KCAActivityBoard) and under `node --test`.
 (function (root, factory) {
@@ -158,7 +158,10 @@
 
   // A finish that arrives after turn.ended closed the entry as "(no result recorded)" makes that note untrue.
   function dropNoResult(e) {
-    if (typeof e.label === 'string' && e.label.endsWith(NO_RESULT)) e.label = e.label.slice(0, -NO_RESULT.length);
+    if (e.noResult === true) {
+      if (typeof e.label === 'string' && e.label.endsWith(NO_RESULT)) e.label = e.label.slice(0, -NO_RESULT.length);
+      e.noResult = false;
+    }
   }
 
   // Core marks a stored event whose detail it removed to save memory.
@@ -299,7 +302,7 @@
       if (!e && tool) e = b.entries.find((x) => x.kind === 'approval' && x.status === 'wait' && x.tool === tool) || null;
       // A decision that arrives after turn.ended lands on the wait that turn.ended closed (E8).
       if (!e && b.turn && b.turn.state === 'ended' && typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id)) {
-        e = b.entries.find((x) => x.kind === 'approval' && x.status === 'block' && !x.state && x.approvalId === ev.approval_id) || null;
+        e = b.entries.find((x) => x.kind === 'approval' && x.awaitingDecision === true && x.approvalId === ev.approval_id) || null;
       }
       if (!e) {
         e = baseEntry(ctx, 'approval', 'a:' + ctx.seq, 'wait', 'Approval: ' + (tool || 'tool'));
@@ -308,6 +311,7 @@
       }
       e.status = ev.state === 'approved' ? 'ok' : 'block';
       e.endedAt = ctx.at;
+      e.awaitingDecision = false;
       const state = str(ev.state, 40);
       if (state) e.state = state;
       refreshParked(b);
@@ -397,6 +401,7 @@
           e.status = 'ok';
           e.endedAt = ctx.at;
           e.label = (e.label || '') + NO_RESULT;
+          e.noResult = true;
         }
       }
       // Core drops later events for an ended turn, so a decision that never came would leave its wait open forever.
@@ -405,6 +410,8 @@
           if (e.kind === 'approval' && e.status === 'wait') {
             e.status = 'block';
             e.endedAt = ctx.at;
+            // Core resolves such an approval after the end (E8), so the page keeps listening for it.
+            e.awaitingDecision = true;
           }
         }
         refreshParked(b);
@@ -447,7 +454,7 @@
     if (ev.kind === 'task.settled' || ev.kind === 'approval.resolved') return true;
     if (ev.kind !== 'tool.finished') return false;
     const e = typeof ev.call_id === 'string' ? find(board, 'tool', ev.call_id) : null;
-    return !!e && typeof e.label === 'string' && e.label.endsWith(NO_RESULT);
+    return !!e && e.noResult === true;
   }
 
   function apply(board, ev) {
@@ -481,8 +488,8 @@
     return (Array.isArray(board.entries) ? board.entries : []).some(
       (e) =>
         (e.kind === 'task' && e.status === 'open') ||
-        (e.kind === 'approval' && e.status === 'wait') ||
-        (e.kind === 'tool' && (e.status === 'run' || (typeof e.label === 'string' && e.label.endsWith(NO_RESULT)))),
+        (e.kind === 'approval' && (e.status === 'wait' || e.awaitingDecision === true)) ||
+        (e.kind === 'tool' && (e.status === 'run' || e.noResult === true)),
     );
   }
 
@@ -505,7 +512,7 @@
   // ---- turn list ---------------------------------------------------------------------------
 
   function applyListEvent(items, ev) {
-    const list = Array.isArray(items) ? items : [];
+    const list = (Array.isArray(items) ? items : []).filter(isObj);
     if (!isObj(ev) || typeof ev.kind !== 'string') return list.slice();
     const tid = typeof ev.turn_id === 'string' ? ev.turn_id : null;
     if (ev.kind === 'turn.started') {
@@ -572,11 +579,11 @@
       if (r !== s) roots.get(r.turn_id).children.push(s);
     }
     for (const r of roots.values()) {
-      const key = String(r.turn.channel_instance) + '\u0000' + String(r.turn.conversation_ref);
+      const key = String(r.turn.channel_instance || '') + '\u0000' + String(r.turn.conversation_ref || '');
       if (!groups.has(key)) {
         groups.set(key, {
-          channel_instance: r.turn.channel_instance,
-          conversation_ref: r.turn.conversation_ref,
+          channel_instance: r.turn.channel_instance || '',
+          conversation_ref: r.turn.conversation_ref || '',
           conversation_kind: r.turn.conversation_kind,
           roots: [],
         });

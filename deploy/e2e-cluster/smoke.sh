@@ -25,7 +25,7 @@
 #     Playwright's Chromium installed (`npx playwright install chromium`);
 #   * no concurrent core e2e run: /tmp/kubeclaw-test.lock (scripts/test.sh's flock) is free and no gate.sh or recorded
 #     port-forward of this profile is alive. The script HOLDS that lock while it runs, so a core run waits for it;
-#   * for the Activity tab part: a core checkout with the activity hub (KCA_CORE_DIR=~/work/kc-activity) whose images
+#   * for the Activity tab part: a core checkout with the activity hub (point KCA_CORE_DIR at it) whose images
 #     run in the profile. When the coordinator answers 404 for /v1/activity/turns the activity part is skipped with a
 #     message and the rest of the smoke still runs.
 #
@@ -221,7 +221,7 @@ esac
 code="$(http_code "$ADMIN_ADDR/v1/activity/turns")"
 case "$code" in
   401) ACTIVITY=1; log "coordinator serves /v1/activity/turns (401 without a token): the activity part runs" ;;
-  404) ACTIVITY=0; log "activity hub not served by this coordinator image (build the images from ~/work/kc-activity to exercise the Activity tab): skipping the activity part" ;;
+  404) ACTIVITY=0; log "activity hub not served by this coordinator image (build the images from a core checkout with the activity API to exercise the Activity tab): skipping the activity part" ;;
   *) die "GET /v1/activity/turns without a token answered $code, want 401 or 404" ;;
 esac
 

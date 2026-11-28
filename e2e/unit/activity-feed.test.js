@@ -81,7 +81,7 @@ test('row_text_per_entry_kind', () => {
   assert.equal(t({ tool: 'x', station: 'shell', status: 'block', refusedBy: 'approval' }), 'Shell: x refused by approval');
   assert.equal(t({ tool: 'x', station: 'shell', status: 'block', refusedBy: null }), 'Shell: x refused');
   assert.equal(t({ tool: 'x', station: 'shell', status: 'block', refusedBy: 'weird' }), 'Shell: x refused');
-  assert.equal(t({ tool: 'x', label: 'x (no result recorded)' }), 'Network: x (no result recorded)');
+  assert.equal(t({ tool: 'x', label: 'x (no result recorded)', noResult: true }), 'Network: x (no result recorded)');
   assert.equal(t({ kind: 'approval', station: 'you', status: 'wait', tool: 'files__delete', endedAt: undefined }), 'You: waiting for approval: files__delete');
   assert.equal(t({ kind: 'approval', station: 'you', status: 'ok', tool: 'files__delete', state: 'approved' }), 'You: approval approved: files__delete');
   assert.equal(t({ kind: 'approval', station: 'you', status: 'block', tool: 'a', state: 'denied' }), 'You: approval denied: a');
@@ -219,13 +219,13 @@ test('now_line', () => {
 });
 
 test('nameless_tool_closed_by_turn_end_has_one_no_result_note', () => {
-  const s = text(E({ tool: undefined, label: 'tool (no result recorded)' }));
+  const s = text(E({ tool: undefined, label: 'tool (no result recorded)', noResult: true }));
   assert.equal(s, 'Network: tool (no result recorded)');
 });
 
 test('model_row_closed_by_turn_end_shows_no_result_note', () => {
   assert.equal(
-    text(E({ kind: 'model', station: 'model', label: 'm1 (no result recorded)', tokens: { in: null, out: null } })),
+    text(E({ kind: 'model', station: 'model', label: 'm1 (no result recorded)', noResult: true, tokens: { in: null, out: null } })),
     'Model: m1  in n/a out n/a (no result recorded)',
   );
 });

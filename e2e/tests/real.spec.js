@@ -143,6 +143,8 @@ test('a real tool call is approved in the UI and the turn completes', async ({ p
     await expect(toolRow).toBeVisible({ timeout: 30_000 });
     await expect(toolRow).not.toContainText('failed');
     await expect(toolRow).not.toContainText('refused');
+    // An ok tool row has no wording of its own; its glyph class says the call finished well.
+    await expect(toolRow).toHaveClass(/glyph-ok/, { timeout: 30_000 });
     await expect(T(page, 'feed-row').filter({ hasText: 'You: answer sent' })).toHaveCount(1, { timeout: 30_000 });
   }
 

@@ -179,8 +179,8 @@ deploy/e2e-cluster/smoke.sh     # from this repository; needs the profile up and
 ```
 
 The Activity tab part (open the tab during the approval, assert the turn and `http_get` rows, the approval row's link and the
-final "answer sent") runs only when the coordinator serves `/v1/activity/turns`; build the images from a core checkout that
-has the hub (`KCA_CORE_DIR=~/work/kc-activity`). On a 404 the smoke prints a skip message and runs the rest.
+final "answer sent") runs only when the coordinator serves `/v1/activity/turns`; build the images from a kubeclaw-core checkout with
+the activity API (point `KCA_CORE_DIR` at it). On a 404 the smoke prints a skip message and runs the rest.
 
 Prerequisites, each checked with a clear failure: the kubeclaw-e2e profile is up (`cd e2e && ./cluster-up.sh` in
 kubeclaw-core) with images built from core main 41f3d5ba or later; a kubeclaw-core checkout at or after 41f3d5ba
@@ -212,6 +212,9 @@ opened with `#turn=<id>`; an approval row links to the Pending card (`#approval=
   says "Details are not available for this turn.").
 - **History is core's memory only.** The hub keeps recent turns in memory for a short while; a core restart empties it and
   the UI invents nothing.
+- **Status or detail, and members.** Whether a channel instance's turns show `status` only or `detail`, and whether other
+  members of a group may view them, are set per channel instance in kubeclaw-core (`output.activity_detail`,
+  `output.activity_members`); see core's ADMIN-API document. The UI only shows what core allows.
 - **`activity_disabled`.** When core's hub is off the tab says "Activity is off on this deployment" and opens no stream.
 - **Stations.** Tools are placed by name: `kubeclaw/read_attachment`, `list_attachments`, `read_message` on Files;
   `kubeclaw/sandbox_exec` on Shell; `start_agent`, `run_agent`, the task and schedule builtins on Agents; `rag__*` on Memory;

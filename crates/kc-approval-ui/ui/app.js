@@ -45,6 +45,7 @@
     if (app.leaving) return;
     app.leaving = true;
     if (app.es) app.es.close();
+    A.hide();
     // Signing out ends the stream too; that is not an expiry.
     // Keep a deep link across the sign-in. (login.js restores it; its regex must stay in sync with R.deepLinkId.)
     const link = R.deepLinkId(location.hash);

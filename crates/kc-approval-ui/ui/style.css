@@ -17,7 +17,7 @@
   --focus: #1257c8;
   --quote-bg: #f1ecfa;
   --quote-bar: #6b4bb8;
-  /* The activity map's palette (lot-map's light values; dim is darkened so its labels reach 4.5:1 on the ground). */
+  /* The activity map's palette (lot-map's light values, derived from lot-map (MIT), see THIRD_PARTY_NOTICES.md; dim is darkened so its labels reach 4.5:1 on the ground). */
   --am-ground: #f5f2ea;
   --am-raised: #ffffff;
   --am-line: #cfc9bc;

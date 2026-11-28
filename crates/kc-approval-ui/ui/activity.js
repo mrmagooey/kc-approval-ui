@@ -262,6 +262,8 @@
   }
 
   function enterPolling(v) {
+    // An ended turn with nothing open has nothing to poll or retry for.
+    if (v.kind === 'turn' && v.board && !B.needsLive(v.board)) return;
     setConn('');
     note(v, 'down', '');
     note(v, 'poll', COPY.paused);
@@ -294,7 +296,7 @@
   function startList() {
     const v = {
       kind: 'list', key: 'list', dead: false, timers: new Set(), notes: {}, backoff: 0, polling: false, items: [], loaded: false,
-      es: null, pollT: 0, retryT: 0, ageNodes: [], drawT: 0,
+      es: null, pollT: 0, retryT: 0, ageNodes: [], drawT: 0, abort: new AbortController(),
     };
     st.cur = v;
     showPanel('list');
@@ -306,7 +308,7 @@
     v.gone = () => {};
     v.stopPoll = () => false;
     v.sync = async (poll) => {
-      const r = await fetchJson('/api/activity/turns?limit=' + LIST_LIMIT);
+      const r = await fetchJson('/api/activity/turns?limit=' + LIST_LIMIT, v.abort.signal);
       if (!alive(v)) return 'dead';
       if (r.status === 200 && r.body && Array.isArray(r.body.items)) {
         v.items = r.body.items.slice(0, LIST_LIMIT);
@@ -431,7 +433,7 @@
         tid(sec, 'group');
         const kindText = g.conversation_kind === 'direct' || g.conversation_kind === 'group' ? g.conversation_kind : 'unknown';
         const h = el('h3', 'group-head');
-        h.append(el('span', 'group-chan', clip(g.channel_instance, 60)), ' / ', el('span', 'group-ref', clip(g.conversation_ref, 60)), el('span', 'group-kind', ' (' + kindText + ')'));
+        h.append(el('span', 'group-chan', clip(g.channel_instance || '', 60)), ' / ', el('span', 'group-ref', clip(g.conversation_ref || '', 60)), el('span', 'group-kind', ' (' + kindText + ')'));
         sec.append(h);
         for (const t of g.turns) {
           const row = turnRow(v, t.turn, t.depth, parentOf);
@@ -459,7 +461,7 @@
       es: null, pollT: 0, retryT: 0, runT: 0, drawT: 0, lastDraw: 0, board: null, buf: [], ready: false, loading: false, again: false,
       epochRetry: 0, skew: B.makeSkew(), shown: F.LIST_ROWS, open: null, ageRows: [], related: null, refs: {},
       knownEnded: st.ended.has(id),
-      streamed: false,
+      streamed: false, abort: new AbortController(),
     };
     st.cur = v;
     showPanel('turn');
@@ -472,7 +474,7 @@
     v.sync = (poll) => loadBoard(v, poll);
     v.restart = () => begin(v);
     v.retryStream = () => {
-      if (v.es) return;
+      if (v.es || (v.board && !B.needsLive(v.board))) return;
       openTurnStream(v);
     };
     begin(v);
@@ -586,6 +588,12 @@
       return;
     }
     if (ev.kind === 'turn.evicted') stopStream(v);
+    else if (!B.needsLive(v.board)) {
+      // The turn ended with nothing open: nothing more can arrive that the page would apply.
+      stopStream(v);
+      if (v.polling) leavePolling(v);
+      setConn('');
+    }
     markDirty(v);
   }
 
@@ -597,7 +605,7 @@
     }
     v.loading = true;
     if (!poll) v.ready = false;
-    const r = await fetchJson('/api/activity/turns/' + encodeURIComponent(v.id));
+    const r = await fetchJson('/api/activity/turns/' + encodeURIComponent(v.id), v.abort.signal);
     v.loading = false;
     if (!alive(v)) return 'dead';
     if (r.status === 404 && codeOf(r) === 'activity_disabled') {
@@ -936,7 +944,7 @@
       v.related = null;
       return;
     }
-    const r = await fetchJson('/api/activity/turns?conversation=' + encodeURIComponent(t.conversation_id));
+    const r = await fetchJson('/api/activity/turns?conversation=' + encodeURIComponent(t.conversation_id), v.abort.signal);
     if (!alive(v) || r.status !== 200 || !r.body || !Array.isArray(r.body.items)) return;
     v.related = r.body.items;
     renderRelated(v);

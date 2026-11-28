@@ -700,6 +700,35 @@ test('needsLive: running turns, and ended turns with work still open', () => {
   assert.equal(B.needsLive(ended([])), false);
 });
 
+test('needsLive: a failed turn keeps listening for its pending approval until the late resolution (E8)', () => {
+  const b = B.createBoard(summary({ state: 'running' }));
+  const ap = '11111111-1111-4111-8111-111111111111';
+  B.ingest(b, [ev('approval.pending', { approval_id: ap, tool: 'x__y' }, 1)]);
+  B.apply(b, ev('turn.ended', { outcome: 'failed' }, 2));
+  b.turn.state = 'ended';
+  assert.equal(b.entries.find((e) => e.kind === 'approval').status, 'block');
+  assert.equal(B.needsLive(b), true);
+  assert.equal(B.apply(b, ev('approval.resolved', { approval_id: ap, tool: 'x__y', state: 'denied' }, 3)), 'applied');
+  assert.equal(B.needsLive(b), false);
+});
+
+test('needsLive: a tool whose name ends with the no-result note is not pinned by its name', () => {
+  const b = B.createBoard(summary({ state: 'running' }));
+  B.ingest(b, [
+    ev('tool.started', { call_id: 'c1', tool: 'odd (no result recorded)' }, 1),
+    ev('tool.finished', { call_id: 'c1', tool: 'odd (no result recorded)', ok: true }, 2),
+  ]);
+  B.apply(b, ev('turn.ended', { outcome: 'completed' }, 3));
+  b.turn.state = 'ended';
+  assert.equal(B.needsLive(b), false);
+  assert.equal(B.apply(b, ev('tool.finished', { call_id: 'c1', tool: 'x', ok: true }, 4)), 'duplicate');
+});
+
+test('applyListEvent ignores non-object items', () => {
+  const out = B.applyListEvent([null, 3, { turn_id: 't1', state: 'running' }], { kind: 'tool.started', turn_id: 't1' });
+  assert.equal(out.length, 1);
+});
+
 test('a GET of an ended turn replays its whole history: the end guard starts at turn.ended itself', () => {
   const s = summary({ state: 'ended', outcome: 'completed', ended_at: '2026-11-27T10:00:09.000Z' });
   const events = [

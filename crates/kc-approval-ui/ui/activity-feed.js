@@ -155,8 +155,14 @@
     return safe(word.replace(/_/g, ' '), NAME_MAX);
   }
 
+  // The label without the display-only note; only an entry flagged noResult carries one.
+  const baseLabel = (entry) => {
+    const l = String(entry.label || '');
+    return entry.noResult === true && l.endsWith(NO_RESULT) ? l.slice(0, -NO_RESULT.length) : l;
+  };
+
   function modelName(entry, board) {
-    const m = board && typeof board.model === 'string' && board.model !== '' ? board.model : String(entry.label || '').replace(NO_RESULT, '');
+    const m = board && typeof board.model === 'string' && board.model !== '' ? board.model : baseLabel(entry);
     return safe(m, MODEL_MAX);
   }
 
@@ -165,8 +171,8 @@
   function describe(entry, board, now) {
     const st = stationName(entry.station);
     const prefix = st + ': ';
-    const suffix = typeof entry.label === 'string' && entry.label.endsWith(NO_RESULT) ? NO_RESULT : '';
-    const tool = () => safe(entry.tool || String(entry.label || '').replace(NO_RESULT, ''), TOOL_MAX);
+    const suffix = entry.noResult === true ? NO_RESULT : '';
+    const tool = () => safe(entry.tool || baseLabel(entry), TOOL_MAX);
     switch (entry.kind) {
       case 'turn':
         if (entry.id === 'turn:end') {
