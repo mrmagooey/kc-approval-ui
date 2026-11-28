@@ -43,6 +43,11 @@ async fn pages_and_assets_are_served_without_a_session_with_types_and_csp() {
             "KCAActivity",
         ),
         (
+            "/tools-diff.js",
+            "text/javascript; charset=utf-8",
+            "KCAToolsDiff",
+        ),
+        (
             "/style.css",
             "text/css; charset=utf-8",
             "prefers-color-scheme",

@@ -3,14 +3,14 @@
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
 
-  // Where to go after signing in: '/', plus a `#approval=<id>`, `#activity` or `#turn=<uuid>` fragment kept by the app across the redirect.
+  // Where to go after signing in: '/', plus a `#approval=<id>`, `#activity`, `#turn=<uuid>`, `#tools` or `#tool=<name>` fragment kept by the app across the redirect.
   function landing() {
     let frag = '';
     try {
       const saved = sessionStorage.getItem('kca.deeplink');
       sessionStorage.removeItem('kca.deeplink');
-      // Must stay in sync with deepLinkId and activityLinkId in render.js (checked by a unit test).
-      const m = /^#(?:approval=[A-Za-z0-9_-]{1,128}|activity|turn=[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/.exec(saved || '');
+      // Must stay in sync with deepLinkId, activityLinkId and toolsLinkId in render.js (checked by a unit test).
+      const m = /^#(?:approval=[A-Za-z0-9_-]{1,128}|activity|turn=[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|tools|tool=[a-z0-9_]{1,64})$/.exec(saved || '');
       if (m) frag = m[0];
     } catch (_) {
       /* storage unavailable */
