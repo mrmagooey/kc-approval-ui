@@ -906,6 +906,8 @@
     }
     // No route: leaving the Activity tab by the back button shows Pending again.
     if (app.view === 'activity') showView('pending');
+    // A hash that is not a link (any more) also drops a fetch still in flight for the previous approval link.
+    if (app.ready) handleDeepLink();
   }
 
   function clearHash() {
