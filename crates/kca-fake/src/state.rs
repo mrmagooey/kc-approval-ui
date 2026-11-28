@@ -1,6 +1,6 @@
 //! Shared in-memory state of the fake: users, tokens, approvals, the event bus and the test knobs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -142,6 +142,10 @@ pub struct User {
     pub password: Option<String>,
     /// The OIDC `sub` that maps to this user.
     pub sub: Option<String>,
+    /// The caller's grant on `admin:tools` (registry tools routes).
+    pub tools_grant: crate::tools::ToolsGrant,
+    /// Whether the caller holds `admin:volumes` (naming a new volume class in a tool manifest).
+    pub volumes_admin: bool,
 }
 
 pub struct Approval {
@@ -251,6 +255,19 @@ pub struct Injected {
     pub body: Option<Value>,
     pub retry_after: Option<u64>,
     pub bare: bool,
+    /// Exact HTTP method this entry applies to; `None` matches any.
+    pub method: Option<String>,
+    /// Matching requests that pass before the failure is delivered.
+    pub skip: usize,
+}
+
+/// Requests that reached the tools routes after the grant check, per kind.
+#[derive(Default, Clone, Copy)]
+pub struct ToolsStats {
+    pub gets: usize,
+    pub lists: usize,
+    pub puts: usize,
+    pub deletes: usize,
 }
 
 pub struct Inner {
@@ -280,6 +297,15 @@ pub struct Inner {
     pub fail_next: HashMap<String, Vec<Injected>>,
     pub logout_count: usize,
     pub activity: ActivityState,
+    /// Registry tools by name, stored as seeded or PUT (the two booleans are added when served).
+    pub tools: BTreeMap<String, Value>,
+    /// Tools a `DELETE` refuses with 409 `conflict`.
+    pub tools_referenced: HashSet<String>,
+    pub tools_stats: ToolsStats,
+    /// Every 403 of the tools routes has an empty body.
+    pub bare_403: bool,
+    /// A `PUT` sleeps this long (after the grant check and the stats) before it is processed.
+    pub tools_put_delay: Duration,
 }
 
 pub struct Shared {
@@ -330,6 +356,11 @@ impl Shared {
                     stream_total: 0,
                     stream_requests: 0,
                 },
+                tools: BTreeMap::new(),
+                tools_referenced: HashSet::new(),
+                tools_stats: ToolsStats::default(),
+                bare_403: false,
+                tools_put_delay: Duration::ZERO,
             }),
             events: broadcast::channel(EVENT_CAPACITY).0,
             activity_events: broadcast::channel(EVENT_CAPACITY).0,
