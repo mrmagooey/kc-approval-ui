@@ -359,10 +359,13 @@
       initial();
     };
     v.retryStream = () => stream();
+    // The list first, then the stream: a deployment with activity off is told by the GET alone, and an unavailable
+    // core is not opened a stream (whose open would clear the "unavailable" notice).
     const initial = async () => {
-      stream();
       const res = await v.sync(false);
-      if (res === 'down' && alive(v)) {
+      if (!alive(v)) return;
+      if (res === 'ok') stream();
+      else if (res === 'down') {
         const wait = Math.min(BACKOFF_MAX_MS, timing().unavailableMs * Math.pow(2, v.backoff));
         v.backoff += 1;
         setTimer(v, initial, wait);
