@@ -1,5 +1,6 @@
 //! kc-approval-ui: a backend-for-frontend for approving kubeclaw tool calls.
 
+pub mod activity;
 pub mod api;
 pub mod auth;
 pub mod checks;

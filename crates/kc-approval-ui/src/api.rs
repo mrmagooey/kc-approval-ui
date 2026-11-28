@@ -33,7 +33,7 @@ fn bad_request(message: &str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
-fn forbidden() -> ApiError {
+pub(crate) fn forbidden() -> ApiError {
     ApiError::new(
         StatusCode::FORBIDDEN,
         "forbidden",
@@ -51,7 +51,7 @@ async fn me(s: AuthedSession) -> Json<Value> {
 /// Turns an upstream answer into the browser's: 2xx bodies pass through (they must be JSON),
 /// error bodies are reduced to the whitelisted fields, 401 ends the session, an unreadable
 /// upstream is 502.
-fn proxied(
+pub(crate) fn proxied(
     st: &AppState,
     s: &AuthedSession,
     r: Result<(StatusCode, Bytes), UpstreamError>,
@@ -148,7 +148,9 @@ async fn decide(
     proxied(&st, &s, r)
 }
 
-async fn events(State(st): State<AppState>, s: AuthedSession, headers: HeaderMap) -> Response {
+/// A browser event-stream request: `Accept: text/event-stream` and, when `Sec-Fetch-Site` is sent,
+/// exactly one of them with the value `same-origin`.
+pub(crate) fn stream_request_ok(headers: &HeaderMap) -> bool {
     let accepts = headers
         .get_all(header::ACCEPT)
         .iter()
@@ -160,7 +162,11 @@ async fn events(State(st): State<AppState>, s: AuthedSession, headers: HeaderMap
         (Some(v), None) => v.to_str().is_ok_and(|v| v == "same-origin"),
         _ => false,
     };
-    if !accepts || !site_ok {
+    accepts && site_ok
+}
+
+async fn events(State(st): State<AppState>, s: AuthedSession, headers: HeaderMap) -> Response {
+    if !stream_request_ok(&headers) {
         return forbidden().into_response();
     }
     let tab = match st.hubs.subscribe(s.session.principal, s.id).await {

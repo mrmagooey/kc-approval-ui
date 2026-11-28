@@ -12,7 +12,6 @@ use axum::Router;
 use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
 
-use crate::api;
 use crate::auth::{self, Oidc};
 use crate::checks::require_same_origin_post;
 use crate::config::Config;
@@ -21,6 +20,7 @@ use crate::hub::{HubConfig, Hubs};
 use crate::limiter::{LoginLimiter, OidcStartLimiter};
 use crate::session::{Sessions, SESSION_TTL, SWEEP_INTERVAL};
 use crate::upstream::Upstream;
+use crate::{activity, api};
 
 pub const BODY_LIMIT: usize = 16 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,6 +32,11 @@ const APP_JS: &str = include_str!("../ui/app.js");
 const LOGIN_JS: &str = include_str!("../ui/login.js");
 const RENDER_JS: &str = include_str!("../ui/render.js");
 const RELIST_JS: &str = include_str!("../ui/relist.js");
+const ACTIVITY_STATIONS_JS: &str = include_str!("../ui/activity-stations.js");
+const ACTIVITY_BOARD_JS: &str = include_str!("../ui/activity-board.js");
+const ACTIVITY_FEED_JS: &str = include_str!("../ui/activity-feed.js");
+const ACTIVITY_MAP_JS: &str = include_str!("../ui/activity-map.js");
+const ACTIVITY_JS: &str = include_str!("../ui/activity.js");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 
 #[derive(Clone)]
@@ -44,6 +49,8 @@ pub struct AppState {
     /// Present when OIDC is configured.
     pub oidc: Option<Arc<Oidc>>,
     pub hubs: Hubs,
+    /// The timings of the per-tab activity streams (the same value the hubs use).
+    pub stream_cfg: HubConfig,
     /// Cancelled on process shutdown: ends every hub and closes every event stream.
     pub shutdown: CancellationToken,
 }
@@ -69,7 +76,13 @@ impl AppState {
         let upstream = Upstream::new(&config)?;
         let shutdown = CancellationToken::new();
         Ok(AppState {
-            hubs: Hubs::new(sessions.clone(), upstream.clone(), hub, shutdown.clone()),
+            hubs: Hubs::new(
+                sessions.clone(),
+                upstream.clone(),
+                hub.clone(),
+                shutdown.clone(),
+            ),
+            stream_cfg: hub,
             shutdown,
             upstream,
             oidc: config
@@ -144,7 +157,7 @@ async fn access_log(req: Request, next: Next) -> Response {
 /// error body.
 async fn timeout(State(limit): State<Duration>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if path == "/api/events" {
+    if matches!(path, "/api/events" | "/api/activity/events") {
         return next.run(req).await;
     }
     let api = path == "/api" || path.starts_with("/api/");
@@ -166,7 +179,18 @@ fn asset(content_type: &'static str, text: &'static str) -> impl IntoResponse {
 const JS: &str = "text/javascript; charset=utf-8";
 
 pub fn router(state: AppState) -> Router {
-    build(state, auth::routes().merge(api::routes()), REQUEST_TIMEOUT)
+    router_with_timeout(state, REQUEST_TIMEOUT)
+}
+
+/// `router` with a chosen request timeout (a test seam; the event streams stay exempt).
+pub fn router_with_timeout(state: AppState, limit: Duration) -> Router {
+    build(
+        state,
+        auth::routes()
+            .merge(api::routes())
+            .merge(activity::routes()),
+        limit,
+    )
 }
 
 /// The router with extra routes merged in and an explicit timeout. The 16 KiB body limit wraps the
@@ -182,6 +206,23 @@ pub(crate) fn build(state: AppState, extra: Router<AppState>, limit: Duration) -
         .route("/login.js", get(|| async { asset(JS, LOGIN_JS) }))
         .route("/render.js", get(|| async { asset(JS, RENDER_JS) }))
         .route("/relist.js", get(|| async { asset(JS, RELIST_JS) }))
+        .route(
+            "/activity-stations.js",
+            get(|| async { asset(JS, ACTIVITY_STATIONS_JS) }),
+        )
+        .route(
+            "/activity-board.js",
+            get(|| async { asset(JS, ACTIVITY_BOARD_JS) }),
+        )
+        .route(
+            "/activity-feed.js",
+            get(|| async { asset(JS, ACTIVITY_FEED_JS) }),
+        )
+        .route(
+            "/activity-map.js",
+            get(|| async { asset(JS, ACTIVITY_MAP_JS) }),
+        )
+        .route("/activity.js", get(|| async { asset(JS, ACTIVITY_JS) }))
         .route(
             "/style.css",
             get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }),
@@ -255,6 +296,11 @@ mod tests {
             ("/login.js", JS),
             ("/render.js", JS),
             ("/relist.js", JS),
+            ("/activity-stations.js", JS),
+            ("/activity-board.js", JS),
+            ("/activity-feed.js", JS),
+            ("/activity-map.js", JS),
+            ("/activity.js", JS),
             ("/style.css", "text/css; charset=utf-8"),
             ("/", "text/html; charset=utf-8"),
             ("/login", "text/html; charset=utf-8"),
@@ -282,10 +328,60 @@ mod tests {
                 assert!(open.contains("src=\"/"), "inline script: {open}");
             }
         }
-        for js in [APP_JS, LOGIN_JS, RENDER_JS, RELIST_JS] {
+        for js in served_js() {
             assert!(!js.contains("innerHTML") && !js.contains("outerHTML"));
             assert!(!js.contains("insertAdjacentHTML") && !js.contains("document.write"));
             assert!(!js.contains("eval(") && !js.contains("new Function"));
+            assert!(!js.contains("setAttribute('style'") && !js.contains("setAttribute(\"style\""));
+        }
+    }
+
+    fn served_js() -> [&'static str; 9] {
+        [
+            APP_JS,
+            LOGIN_JS,
+            RENDER_JS,
+            RELIST_JS,
+            ACTIVITY_STATIONS_JS,
+            ACTIVITY_BOARD_JS,
+            ACTIVITY_FEED_JS,
+            ACTIVITY_MAP_JS,
+            ACTIVITY_JS,
+        ]
+    }
+
+    #[test]
+    fn ports_carry_the_mit_header() {
+        const HEADER: &str = "Ported from lot-map (MIT, Copyright Aleksei Volodin)";
+        for js in [ACTIVITY_MAP_JS, ACTIVITY_FEED_JS] {
+            let head: String = js.chars().take(400).collect();
+            assert!(head.contains(HEADER), "port lacks the header");
+        }
+        for js in [ACTIVITY_BOARD_JS, ACTIVITY_STATIONS_JS] {
+            let head: String = js.chars().take(400).collect();
+            assert!(!head.contains(HEADER), "original file claims to be a port");
+        }
+    }
+
+    #[test]
+    fn index_loads_the_activity_scripts_in_order() {
+        let order = [
+            "/relist.js",
+            "/activity-stations.js",
+            "/activity-board.js",
+            "/activity-feed.js",
+            "/activity-map.js",
+            "/activity.js",
+            "/app.js",
+        ];
+        let mut at = INDEX_HTML.find("src=\"/render.js\"").expect("render.js");
+        for p in order {
+            let tag = format!("src=\"{p}\"");
+            let i = INDEX_HTML
+                .find(&tag)
+                .unwrap_or_else(|| panic!("{p} missing"));
+            assert!(i > at, "{p} out of order");
+            at = i;
         }
     }
 
@@ -335,6 +431,8 @@ mod tests {
             .route("/auth/raw", post(raw))
             .route("/api/slow", get(slow))
             .route("/api/events", get(slow))
+            .route("/api/activity/events", get(slow))
+            .route("/api/activity/events/x", get(slow))
             .route("/slow", get(slow))
             .route("/auth/slow", get(slow))
     }
@@ -409,6 +507,8 @@ mod tests {
         assert_eq!(r.status(), 200);
         // Only the exact path is exempt.
         assert_eq!(timed("/api/events/x").await.status(), 404);
+        assert_eq!(timed("/api/activity/events").await.status(), 200);
+        assert_eq!(timed("/api/activity/events/x").await.status(), 408);
         assert_eq!(timed("/api/slow").await.status(), 408);
     }
 

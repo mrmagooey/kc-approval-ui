@@ -25,6 +25,7 @@
   <div class="tabs" role="tablist" aria-label="Views">
     <button id="tab-pending" type="button" role="tab" aria-selected="true" aria-controls="pending-view" data-testid="tab-pending">Pending <span id="pending-count" class="count" data-testid="pending-count">0</span></button>
     <button id="tab-history" type="button" role="tab" aria-selected="false" aria-controls="history-view" data-testid="tab-history" tabindex="-1">History</button>
+    <button id="tab-activity" type="button" role="tab" aria-selected="false" aria-controls="activity-view" data-testid="tab-activity" tabindex="-1">Activity</button>
   </div>
 
   <section id="pending-view" role="tabpanel" aria-labelledby="tab-pending">
@@ -50,10 +51,25 @@
     <button id="history-refresh" type="button" data-testid="history-refresh" hidden>New activity - refresh</button>
     <button id="history-more" type="button" data-testid="history-more" hidden>Load more</button>
   </section>
+
+  <section id="activity-view" role="tabpanel" aria-labelledby="tab-activity" hidden>
+    <div class="activity-bar">
+      <span id="activity-conn" class="conn" data-testid="activity-conn" data-state="connecting" role="status" hidden>connecting</span>
+    </div>
+    <p id="activity-notice" class="banner" role="status" aria-live="polite" data-testid="activity-notice" hidden></p>
+    <p id="activity-disabled" class="empty" data-testid="activity-disabled" hidden>Activity is off on this deployment</p>
+    <div id="activity-list" data-testid="activity-list" hidden></div>
+    <div id="turn-view" data-testid="turn-view" hidden></div>
+  </section>
 </main>
 <div id="toasts" class="toasts" role="status" aria-live="polite" data-testid="toasts"></div>
 <script src="/render.js"></script>
 <script src="/relist.js"></script>
+<script src="/activity-stations.js"></script>
+<script src="/activity-board.js"></script>
+<script src="/activity-feed.js"></script>
+<script src="/activity-map.js"></script>
+<script src="/activity.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

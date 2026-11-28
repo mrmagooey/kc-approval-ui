@@ -2,6 +2,8 @@
 
 ## Unreleased / 0.1.0
 
+- Activity tab: a station map and feed of turns from kubeclaw-core's activity hub (needs core with `/v1/activity/*`), BFF
+  pass-through routes `/api/activity/*`, lot-map port under MIT (see THIRD_PARTY_NOTICES.md), `kca-fake` activity endpoints.
 - Parked approval announcements: a pending card whose request was announced in the conversation (`announced: true`)
   says "Announced in the conversation". History shows how a request was decided (`resolution`): "decided in the channel",
   "decided in the approval UI", "decided by an operator", "expired", "cancelled"; any other value stays "by <value>"

@@ -258,11 +258,11 @@ pub struct TabStream {
 }
 
 /// Resolves once the session has ended. The watch guard is not `Send`, so it never leaves here.
-async fn ended(end: &mut watch::Receiver<bool>) {
+pub(crate) async fn ended(end: &mut watch::Receiver<bool>) {
     let _ = end.wait_for(|v| *v).await;
 }
 
-fn sse(name: &str, data: &str) -> Event {
+pub(crate) fn sse(name: &str, data: &str) -> Event {
     Event::default().event(name).data(data)
 }
 

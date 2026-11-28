@@ -81,6 +81,61 @@ pub enum Ev {
     Reset,
 }
 
+/// A broadcast on the activity bus. Stored events are looked up by `(turn_id, seq)` and projected per reader;
+/// control events carry the users allowed to see them, decided when they were sent.
+#[derive(Clone, Debug)]
+pub enum ActEv {
+    Stored {
+        turn_id: Uuid,
+        seq: u64,
+    },
+    Control {
+        turn_id: Uuid,
+        name: &'static str,
+        data: Value,
+        viewers: Vec<Uuid>,
+    },
+    /// Every open activity stream ends (a new epoch).
+    Close,
+}
+
+/// One stored event: the full envelope (all detail fields) and the optional test-only raw `data:` text.
+pub struct StoredEvent {
+    pub seq: u64,
+    pub value: Value,
+    pub raw: Option<String>,
+}
+
+pub struct ActTurn {
+    pub id: Uuid,
+    pub owner: Uuid,
+    pub summary: Value,
+    /// The summary as it was when the turn opened (what `turn.started` carries).
+    pub opened: Value,
+    pub events: Vec<StoredEvent>,
+    pub dropped: u64,
+    /// Level per user; the owner defaults to `detail`, anyone else without an entry cannot see the turn.
+    pub level_by_user: HashMap<Uuid, String>,
+}
+
+pub struct ActivityState {
+    pub enabled: bool,
+    pub stream_cap: usize,
+    pub epoch: String,
+    pub next_seq: u64,
+    /// The oldest seq a `Last-Event-ID` replay can still serve (a reconnect at `floor - 1` is current).
+    pub replay_floor: u64,
+    /// Oldest first.
+    pub turns: Vec<ActTurn>,
+    pub streams_by_user: HashMap<Uuid, usize>,
+    pub stream_total: usize,
+    pub stream_requests: usize,
+}
+
+pub fn new_epoch() -> String {
+    Uuid::new_v4().simple().to_string()[..16].to_string()
+}
+
 pub struct User {
     pub id: Uuid,
     pub username: String,
@@ -224,11 +279,13 @@ pub struct Inner {
     pub injected_count: usize,
     pub fail_next: HashMap<String, Vec<Injected>>,
     pub logout_count: usize,
+    pub activity: ActivityState,
 }
 
 pub struct Shared {
     inner: Mutex<Inner>,
     pub events: broadcast::Sender<Ev>,
+    pub activity_events: broadcast::Sender<ActEv>,
     pub idp_url: String,
     /// Cancelled when the `FakeHandle` drops: listeners, streams and delayed decisions all stop.
     pub shutdown: CancellationToken,
@@ -262,8 +319,20 @@ impl Shared {
                 injected_count: 0,
                 fail_next: HashMap::new(),
                 logout_count: 0,
+                activity: ActivityState {
+                    enabled: true,
+                    stream_cap: 4,
+                    epoch: new_epoch(),
+                    next_seq: 1,
+                    replay_floor: 1,
+                    turns: vec![],
+                    streams_by_user: HashMap::new(),
+                    stream_total: 0,
+                    stream_requests: 0,
+                },
             }),
             events: broadcast::channel(EVENT_CAPACITY).0,
+            activity_events: broadcast::channel(EVENT_CAPACITY).0,
             idp_url,
             shutdown: CancellationToken::new(),
         }

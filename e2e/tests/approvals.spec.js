@@ -597,7 +597,8 @@ test('hostile_arguments_render_inert_and_gate_approve', async ({ page, stack }) 
   // Nothing executed and nothing was injected.
   expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
   await expect(page.locator('img, svg')).toHaveCount(0);
-  await expect(page.locator('script')).toHaveCount(3);
+  // The page's own script files (index.html), and nothing injected.
+  await expect(page.locator('script')).toHaveCount(8);
   expect(dialogs).toEqual([]);
 
   // The hostile text is on the page as text, and the bidi and control characters are visible escapes.

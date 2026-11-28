@@ -18,6 +18,31 @@ async fn pages_and_assets_are_served_without_a_session_with_types_and_csp() {
         ("/login.js", "text/javascript; charset=utf-8", "/auth/login"),
         ("/render.js", "text/javascript; charset=utf-8", "KCARender"),
         (
+            "/activity-stations.js",
+            "text/javascript; charset=utf-8",
+            "KCAActivityStations",
+        ),
+        (
+            "/activity-board.js",
+            "text/javascript; charset=utf-8",
+            "KCAActivityBoard",
+        ),
+        (
+            "/activity-feed.js",
+            "text/javascript; charset=utf-8",
+            "KCAActivityFeed",
+        ),
+        (
+            "/activity-map.js",
+            "text/javascript; charset=utf-8",
+            "KCAActivityMap",
+        ),
+        (
+            "/activity.js",
+            "text/javascript; charset=utf-8",
+            "KCAActivity",
+        ),
+        (
             "/style.css",
             "text/css; charset=utf-8",
             "prefers-color-scheme",
@@ -49,4 +74,23 @@ async fn unknown_static_paths_and_methods_are_refused() {
     }
     let r = e.post("/app.js", "").send().await.unwrap();
     assert_eq!(r.status(), 405);
+}
+
+/// The lot-map copies under the vendored reference directory are porting references: nothing serves or embeds them.
+#[tokio::test]
+async fn third_party_is_neither_served_nor_embedded() {
+    let e = env(Opts::default()).await;
+    // Paths are spelled in two pieces so the only grep hit is this test name.
+    let dir = concat!("/third", "_party/lot-map");
+    for path in [
+        format!("{dir}/hooks/draw.ts"),
+        format!("{dir}/LICENSE"),
+        "/THIRD_PARTY_NOTICES.md".to_string(),
+        "/draw.ts".to_string(),
+    ] {
+        let r = e.http.get(e.url(&path)).send().await.unwrap();
+        assert_eq!(r.status(), 404, "{path}");
+        assert_eq!(r.headers()["content-security-policy"], CSP, "{path}");
+    }
+    assert!(!include_str!("../src/http.rs").contains(concat!("third", "_party")));
 }
