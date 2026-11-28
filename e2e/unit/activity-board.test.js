@@ -566,9 +566,10 @@ test('late_finish_after_turn_ended_removes_no_result_suffix', () => {
   ]);
   assert.equal(byId(b, 'c1').label, 'rag__q (no result recorded)');
   B.apply(b, ev('tool.finished', { call_id: 'c1', tool: 'rag__q', ok: true }, 4));
+  // model.finished is not accepted after the end (E8): the model row keeps its note
   B.apply(b, ev('model.finished', { model_call: 1, input_tokens: 1, output_tokens: 1 }, 5));
   assert.equal(byId(b, 'c1').label, 'rag__q');
-  assert.equal(byId(b, 'm:1').label, 'x');
+  assert.equal(byId(b, 'm:1').label, 'x (no result recorded)');
 });
 
 test('stored_detail_dropped_marks_the_entry', () => {
@@ -662,4 +663,19 @@ test('late_tool_finished_after_turn_ended_finishes_the_call', () => {
   assert.equal(e.code, 'timeout');
   assert.equal(e.label, 'rag__q');
   assert.equal(b.entries.filter((x) => x.kind === 'tool').length, 1);
+});
+
+test('other_kinds_after_turn_ended_do_not_change_the_board', () => {
+  const b = run([ev('tool.started', { call_id: 'c1', tool: 'rag__q' }, 1), ev('turn.ended', { outcome: 'completed' }, 2)]);
+  const before = JSON.stringify(b);
+  B.apply(b, ev('model.started', { model_call: 1, model: 'x' }, 3));
+  B.apply(b, ev('tool.started', { call_id: 'c2', tool: 'rag__q' }, 4));
+  B.apply(b, ev('tool.finished', { call_id: 'c9', tool: 'rag__q', ok: true }, 5));
+  B.apply(b, ev('approval.pending', { tool: 'x__y', approval_id: 'ap-9' }, 6));
+  B.apply(b, ev('run.started', { run: { id: RID, profile: 'p', mode: 'background' } }, 7));
+  assert.equal(JSON.stringify(b), before);
+  assert.equal(b.lastId, 'aaaa-2');
+  // the accepted kinds still apply afterwards
+  B.apply(b, ev('tool.finished', { call_id: 'c1', tool: 'rag__q', ok: true }, 8));
+  assert.equal(byId(b, 'c1').label, 'rag__q');
 });

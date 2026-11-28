@@ -182,10 +182,17 @@ test('pulse_begin_offsets_are_negative_when_in_progress', () => {
   const ag = startOf(flight({ from: 'agents', station: 'files' }).find((x) => x.getAttribute('begin') === '-0.300s')).a;
   const agentsXY = [230 + 176 * Math.sin((6 * 2 * Math.PI) / 8), 212 - 164 * Math.cos((6 * 2 * Math.PI) / 8)];
   assert.ok(near(ag[0], ag[1], agentsXY, 30), String(ag));
-  // inbound lands at You
-  const inb = flight({ from: 'inbound', station: 'you', kind: 'turn' }).find((x) => x.getAttribute('begin') === '-0.300s');
-  const end = startOf(inb).b;
-  assert.ok(near(end[0], end[1], [230, 212 - 164], 30), String(end));
+  // inbound flies from You into the core (as lot-map's message), and the ripple sits at the core
+  const inbSvg = draw(board({ entries: [entry({ startedAt: NOW - 300, endedAt: NOW - 100, from: 'inbound', station: 'you', kind: 'turn' })] }));
+  const inb = tag(inbSvg, 'animateMotion').find((x) => x.getAttribute('begin') === '-0.300s');
+  const { a: from, b: to } = startOf(inb);
+  assert.ok(near(from[0], from[1], [230, 212 - 164], 30), String(from));
+  assert.ok(near(to[0], to[1], CORE_XY, 60), String(to));
+  const ripple = find(inbSvg, (e) => e.getAttribute('data-ripple') === '1');
+  assert.equal(ripple.length, 1);
+  assert.ok(near(num(ripple[0], 'cx'), num(ripple[0], 'cy'), CORE_XY, 1));
+  // an inbound entry has no return pulse: only its one hollow outgoing pulse (no tail) flies
+  assert.equal(tag(inbSvg, 'animateMotion').length, 1);
   // a flight older than the pulse is not drawn
   const old = draw(board({ entries: [entry({ startedAt: NOW - 5000, endedAt: NOW - 4000 })] }));
   assert.equal(tag(old, 'animateMotion').length, 0);

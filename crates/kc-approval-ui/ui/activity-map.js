@@ -1,4 +1,27 @@
 // Ported from lot-map (MIT, Copyright Aleksei Volodin), hooks/draw.ts. See THIRD_PARTY_NOTICES.md for the licence text.
+//
+// MIT License
+//
+// Copyright (c) 2026 Aleksei Volodin
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+//
 // Changes: every template string is replaced by el(tag, attrs, children) over document.createElementNS (nothing is
 // parsed from text); colours are CSS classes (am-fill-*, am-stroke-*), never attribute values, and the font is the class
 // am-label; no memory second colour or "pushed" pulses, no model switch ring (switchedAt), no contextCost, no you-bottom
@@ -355,9 +378,9 @@
       const age = now - e.startedAt;
       const color = e.status === 'block' ? 'red' : 'hot';
       if (e.from === 'inbound') {
-        // Signals for You (an answer, an approval) fly out from the core and land at You, hollow.
-        pulse(a, b, color, age, 3.8, true);
-        ripple(place(indexOf(e.station)), NODE, color, age);
+        // A signal from You (as in lot-map's message): hollow, from the station into the core, rippling at the core.
+        pulse(b, a, color, age, 3.8, true);
+        ripple(core, HUB - 2, color, age);
       } else {
         pulse(a, b, color, age, 3.8, false);
         ripple(place(indexOf(e.station)), NODE, color, age);

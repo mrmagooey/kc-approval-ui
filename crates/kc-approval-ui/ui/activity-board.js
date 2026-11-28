@@ -439,6 +439,14 @@
   // Stream control events the page handles itself; they never reach the reducer.
   const NOT_INPUT = new Set(['snapshot', 'reset', 'session_expired']);
 
+  // Core erratum E8: an ended turn accepts only task.settled, approval.resolved and tool.finished for a call still open.
+  function acceptedAfterEnd(board, ev) {
+    if (ev.kind === 'task.settled' || ev.kind === 'approval.resolved') return true;
+    if (ev.kind !== 'tool.finished') return false;
+    const e = typeof ev.call_id === 'string' ? find(board, 'tool', ev.call_id) : null;
+    return !!e && typeof e.label === 'string' && e.label.endsWith(NO_RESULT);
+  }
+
   function apply(board, ev) {
     if (!isObj(ev) || typeof ev.kind !== 'string') return 'duplicate';
     if (has(flags, ev.kind)) {
@@ -451,6 +459,7 @@
     if (board.epoch !== null && id.epoch !== board.epoch) return 'epoch';
     const last = board.lastId === null ? null : parseId(board.lastId);
     if (last && id.seq <= last.seq) return 'duplicate';
+    if (board.turn && board.turn.state === 'ended' && !acceptedAfterEnd(board, ev)) return 'duplicate';
     board.epoch = id.epoch;
     board.lastId = ev.id;
     const at = timeOf(ev.at);
