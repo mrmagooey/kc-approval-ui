@@ -143,7 +143,7 @@
     const st = stationName(entry.station);
     const prefix = st + ': ';
     const suffix = typeof entry.label === 'string' && entry.label.endsWith(NO_RESULT) ? NO_RESULT : '';
-    const tool = () => safe(entry.tool || entry.label, TOOL_MAX);
+    const tool = () => safe(entry.tool || String(entry.label || '').replace(NO_RESULT, ''), TOOL_MAX);
     switch (entry.kind) {
       case 'turn':
         if (entry.id === 'turn:end') {
@@ -156,7 +156,7 @@
       case 'model': {
         const t = entry.tokens || {};
         const text = prefix + modelName(entry, board) + '  in ' + tokenText(t.in) + ' out ' + tokenText(t.out);
-        return { text, glyph: entry.status === 'run' ? 'run' : 'ok' };
+        return { text: text + suffix, glyph: entry.status === 'run' ? 'run' : 'ok' };
       }
       case 'tool':
         switch (entry.status) {

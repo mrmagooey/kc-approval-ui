@@ -623,3 +623,43 @@ test('approval_resolved_keeps_the_state_word', () => {
   ]);
   assert.equal(byId(b, 'a:ap-1').state, 'expired');
 });
+
+test('late_task_settled_after_turn_ended_shows_the_outcome', () => {
+  const b = run([
+    ev('task.started', { task_id: 't1', tool: 'shell__run' }, 1),
+    ev('turn.ended', { outcome: 'completed' }, 2),
+  ]);
+  assert.equal(byId(b, 't:t1').status, 'open');
+  B.apply(b, ev('task.settled', { task_id: 't1', status: 'failed' }, 3));
+  const e = byId(b, 't:t1');
+  assert.equal(e.status, 'err');
+  assert.equal(e.taskStatus, 'failed');
+  assert.equal(e.endedAt, T0 + 3000);
+  assert.equal(b.turn.state, 'ended');
+  assert.equal(b.outcome, 'completed');
+});
+
+test('late_approval_resolved_after_turn_ended_updates_the_entry', () => {
+  // completed: the wait stays open, the decision closes it
+  const c = run([ev('approval.pending', { tool: 'x__y', approval_id: 'ap-1' }, 1), ev('turn.ended', { outcome: 'completed' }, 2)]);
+  B.apply(c, ev('approval.resolved', { tool: 'x__y', approval_id: 'ap-1', state: 'approved' }, 3));
+  assert.equal(c.entries.filter((e) => e.kind === 'approval').length, 1);
+  assert.equal(byId(c, 'a:ap-1').status, 'ok');
+  assert.equal(byId(c, 'a:ap-1').state, 'approved');
+  // failed: the wait was closed by turn.ended; the late decision still lands on the same entry
+  const f = run([ev('approval.pending', { tool: 'x__y', approval_id: 'ap-1' }, 1), ev('turn.ended', { outcome: 'failed' }, 2)]);
+  B.apply(f, ev('approval.resolved', { tool: 'x__y', approval_id: 'ap-1', state: 'approved' }, 3));
+  assert.equal(f.entries.filter((e) => e.kind === 'approval').length, 1);
+  assert.equal(byId(f, 'a:ap-1').status, 'ok');
+  assert.equal(byId(f, 'a:ap-1').state, 'approved');
+});
+
+test('late_tool_finished_after_turn_ended_finishes_the_call', () => {
+  const b = run([ev('tool.started', { call_id: 'c1', tool: 'rag__q' }, 1), ev('turn.ended', { outcome: 'completed' }, 2)]);
+  B.apply(b, ev('tool.finished', { call_id: 'c1', tool: 'rag__q', ok: false, code: 'timeout' }, 3));
+  const e = byId(b, 'c1');
+  assert.equal(e.status, 'err');
+  assert.equal(e.code, 'timeout');
+  assert.equal(e.label, 'rag__q');
+  assert.equal(b.entries.filter((x) => x.kind === 'tool').length, 1);
+});

@@ -295,6 +295,10 @@
         e = b.entries.find((x) => x.kind === 'approval' && x.status === 'wait' && x.approvalId === ev.approval_id) || null;
       }
       if (!e && tool) e = b.entries.find((x) => x.kind === 'approval' && x.status === 'wait' && x.tool === tool) || null;
+      // A decision that arrives after turn.ended lands on the wait that turn.ended closed (E8).
+      if (!e && b.turn && b.turn.state === 'ended' && typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id)) {
+        e = b.entries.find((x) => x.kind === 'approval' && x.status === 'block' && !x.state && x.approvalId === ev.approval_id) || null;
+      }
       if (!e) {
         e = baseEntry(ctx, 'approval', 'a:' + ctx.seq, 'wait', 'Approval: ' + (tool || 'tool'));
         if (tool) e.tool = tool;

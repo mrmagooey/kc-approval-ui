@@ -823,3 +823,84 @@ async fn run_events_are_tagged_with_the_runs_own_id() {
     assert_eq!(of("run.started").len(), 2);
     assert_eq!(of("run.ended")[0]["run_id"], rid);
 }
+
+#[tokio::test]
+async fn ended_turn_accepts_only_late_task_approval_and_open_tool_events() {
+    let (f, a, _b, _c) = setup().await;
+    let t = turn(&f, json!({"owner": "alice"})).await;
+    publish(
+        &f,
+        &t,
+        json!({"kind": "tool.started", "call_id": "c1", "call_index": 1, "tool": "t"}),
+    )
+    .await;
+    publish(
+        &f,
+        &t,
+        json!({"kind": "approval.pending", "approval_id": "a1"}),
+    )
+    .await;
+    ctl(
+        &f,
+        "activity_end_turn",
+        json!({"turn_id": t, "outcome": "completed"}),
+    )
+    .await;
+    let late = |ev: Value| {
+        let f = &f;
+        let t = &t;
+        async move {
+            ctl_raw(f, "activity_publish", json!({"turn_id": t, "event": ev}))
+                .await
+                .0
+        }
+    };
+    // Dropped kinds.
+    assert_eq!(
+        late(json!({"kind": "model.started", "model_call": 1, "model": "m"})).await,
+        409
+    );
+    assert_eq!(
+        late(json!({"kind": "tool.started", "call_id": "c9", "call_index": 9, "tool": "t"})).await,
+        409
+    );
+    // tool.finished for a call that was never open is dropped.
+    assert_eq!(
+        late(json!({"kind": "tool.finished", "call_id": "c9", "call_index": 9, "tool": "t", "ok": true})).await,
+        409
+    );
+    // Accepted kinds.
+    assert_eq!(
+        late(json!({"kind": "tool.finished", "call_id": "c1", "call_index": 1, "tool": "t", "ok": true})).await,
+        200
+    );
+    assert_eq!(
+        late(json!({"kind": "approval.resolved", "approval_id": "a1", "decision": "approved"}))
+            .await,
+        200
+    );
+    assert_eq!(
+        late(json!({"kind": "task.settled", "task_id": "k1", "outcome": "succeeded"})).await,
+        200
+    );
+    let (_, v) = get(&f, &a, &format!("/v1/activity/turns/{t}")).await;
+    let kinds: Vec<&str> = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "turn.started",
+            "tool.started",
+            "approval.pending",
+            "turn.ended",
+            "tool.finished",
+            "approval.resolved",
+            "task.settled"
+        ]
+    );
+    assert_eq!(v["turn"]["state"], "ended");
+}

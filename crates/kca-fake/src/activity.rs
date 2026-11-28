@@ -215,6 +215,10 @@ pub async fn get_one(State(s): S, headers: HeaderMap, Path(turn_id): Path<String
 
 /// Stores `event` (`{kind, run_id?, ...fields}`) on a turn, assigns its id, updates the summary counters and
 /// broadcasts it. `raw` replaces the SSE `data:` text (test-only). Returns the event id.
+fn has_kind(events: &[StoredEvent], kind: &str) -> bool {
+    events.iter().any(|e| e.value["kind"] == kind)
+}
+
 pub fn publish_locked(
     s: &Shared,
     g: &mut Inner,
@@ -233,6 +237,30 @@ pub fn publish_locked(
     let Some(t) = g.activity.turns.iter_mut().find(|t| t.id == turn_id) else {
         return Err("unknown turn");
     };
+    // Core erratum E8: an ended turn still in retention accepts only task.settled, approval.resolved and
+    // tool.finished for a call still open in it; every other kind is dropped. (`turn.ended` itself is
+    // published after the summary flips, so the first one passes.)
+    if t.summary["state"] == "ended"
+        && !(kind == "turn.ended" && !has_kind(&t.events, "turn.ended"))
+    {
+        let open_call = |call: Option<&str>| {
+            let Some(call) = call else { return false };
+            let has = |k: &str| {
+                t.events
+                    .iter()
+                    .any(|e| e.value["kind"] == k && e.value["call_id"].as_str() == Some(call))
+            };
+            has("tool.started") && !has("tool.finished")
+        };
+        let ok = match kind.as_str() {
+            "task.settled" | "approval.resolved" => true,
+            "tool.finished" => open_call(env.get("call_id").and_then(Value::as_str)),
+            _ => false,
+        };
+        if !ok {
+            return Err("turn ended: event dropped");
+        }
+    }
     let id = format!("{epoch}-{seq}");
     // Core's tap tags run.started (and run.ended) with the run's OWN id; a run's nesting is `parent_run_id`.
     if kind == "run.started" {

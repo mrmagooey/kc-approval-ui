@@ -217,3 +217,15 @@ test('now_line', () => {
   assert.equal(F.nowLine({ entries: [run({ kind: 'model', station: 'model', label: 'm1', tool: undefined })], model: 'm1', context: 5 }, T0).meter, '5%');
   assert.equal(F.nowLine({ entries: [run({ tool: 'x'.repeat(1e6) })] }, T0).what.length < 140, true);
 });
+
+test('nameless_tool_closed_by_turn_end_has_one_no_result_note', () => {
+  const s = text(E({ tool: undefined, label: 'tool (no result recorded)' }));
+  assert.equal(s, 'Network: tool (no result recorded)');
+});
+
+test('model_row_closed_by_turn_end_shows_no_result_note', () => {
+  assert.equal(
+    text(E({ kind: 'model', station: 'model', label: 'm1 (no result recorded)', tokens: { in: null, out: null } })),
+    'Model: m1  in n/a out n/a (no result recorded)',
+  );
+});
