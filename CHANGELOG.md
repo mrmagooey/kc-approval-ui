@@ -2,6 +2,7 @@
 
 ## Unreleased / 0.1.0
 
+- Tools tab: list, view, re-pin image, edit manifest (JSON), create and delete tools through kubeclaw's admin registry with the user's own grants, a reviewed save with a semantic diff, an etag-based lost-update check, BFF routes `/api/tools*` (1 MiB body limit on the write route only), `kca-fake` registry endpoints and controls.
 - Activity tab: a station map and feed of turns from kubeclaw-core's activity hub (needs core with `/v1/activity/*`), BFF
   pass-through routes `/api/activity/*`, lot-map port under MIT (see THIRD_PARTY_NOTICES.md), `kca-fake` activity endpoints.
 - Parked approval announcements: a pending card whose request was announced in the conversation (`announced: true`)

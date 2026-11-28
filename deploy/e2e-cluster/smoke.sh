@@ -9,7 +9,10 @@
 # WARNING: this MUTATES the disposable kubeclaw-e2e minikube profile's database: it seeds a bootstrap admin
 # (approval-admin, as the core structured_approvals e2e does) and a fixture channel/principal/tool grant, sets that
 # principal's password, flips tool_manifest.requires_approval for http_get, and writes conversations and authz_audit rows.
-# The trap resets the flag and deletes the fixture's conversations; the seeded rows and audit rows stay. NEVER point it at
+# When the coordinator serves the registry tools API it also creates, re-pins and deletes a throwaway tool kca_smoke_<hex>,
+# creates the user kca-smoke-tools-ro and the role kca-smoke-tools-read (read admin:tools) with its permission and binding.
+# The trap resets the flag, deletes the fixture's conversations, the tool and the role; the seeded rows, the user kca-smoke-tools-ro
+# (no grants left) and audit rows stay. NEVER point it at
 # kubeclaw-local or any install you care about: it refuses to start on a profile other than kubeclaw-e2e unless
 # KCA_SMOKE_PROFILE is set, and refuses kubeclaw-local in all cases.
 #
@@ -25,6 +28,8 @@
 #     Playwright's Chromium installed (`npx playwright install chromium`);
 #   * no concurrent core e2e run: /tmp/kubeclaw-test.lock (scripts/test.sh's flock) is free and no gate.sh or recorded
 #     port-forward of this profile is alive. The script HOLDS that lock while it runs, so a core run waits for it;
+#   * for the Tools tab part: core main 0e7c750f or later images. When the coordinator answers 404 for /admin/registry/tools the
+#     tools part is skipped with a message and the rest of the smoke still runs;
 #   * for the Activity tab part: a core checkout with the activity hub (point KCA_CORE_DIR at it) whose images
 #     run in the profile. When the coordinator answers 404 for /v1/activity/turns the activity part is skipped with a
 #     message and the rest of the smoke still runs.
@@ -79,6 +84,11 @@ WORK=""
 PIDS=()
 GATED=0
 SEEDED=0
+TOOL=""
+TOOL_CREATED=0
+TOOLS_ROLE=0
+TOOLS_RO_USER="kca-smoke-tools-ro"
+TOOLS_ROLE_NAME="kca-smoke-tools-read"
 ADMIN_TOKEN=""
 ADMIN_ADDR=""
 cleanup() {
@@ -93,6 +103,17 @@ cleanup() {
   if [ "$SEEDED" = 1 ]; then
     psql_scalar "DELETE FROM conversation WHERE channel_instance_id = '${CHANNEL}'" >/dev/null 2>&1 \
       || log "CLEANUP FAILED: could not delete the conversations of channel ${CHANNEL}"
+  fi
+  # The tools scenario's throwaway tool (through the admin API with the admin token, before that session is revoked below) and
+  # the read-only role (its permission and binding cascade; the user row stays, with no grants).
+  if [ "$TOOL_CREATED" = 1 ] && [ -n "$TOOL" ] && [ -n "$ADMIN_TOKEN" ] && [ -n "$ADMIN_ADDR" ] && [ -n "$WORK" ]; then
+    printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN" >"$WORK/admin.hdr"
+    tcode="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -X DELETE -H @"$WORK/admin.hdr" "$ADMIN_ADDR/admin/registry/tools/$TOOL")"
+    case "$tcode" in 2??|404) ;; *) log "CLEANUP FAILED: DELETE /admin/registry/tools/$TOOL answered $tcode; delete the tool by hand" ;; esac
+  fi
+  if [ "$TOOLS_ROLE" = 1 ]; then
+    psql_scalar "DELETE FROM role WHERE name = '$TOOLS_ROLE_NAME'" >/dev/null 2>&1 \
+      || log "CLEANUP FAILED: could not delete the role $TOOLS_ROLE_NAME; delete it by hand"
   fi
   # Revoke the admin session we logged in with (best effort).
   if [ -n "$ADMIN_TOKEN" ] && [ -n "$ADMIN_ADDR" ] && [ -n "$WORK" ]; then
@@ -318,6 +339,13 @@ log "running Playwright project 'real' against $UI_ORIGIN"
   npx playwright test --project=real --trace off 9>&- ) \
   || { log "Playwright failed; channel-http log tail:"; tail -n 20 "$WORK/channel-http.log" >&2; log "ui log tail:"; tail -n 20 "$WORK/ui.log" >&2; die "the real Playwright project failed"; }
 
+# token-tap.js overwrites its file on every successful POST /authenticate, and the tools scenario below logs in through the UI
+# too. Keep the Playwright session's token (the one step 12 checks) before it is overwritten.
+if [ "${KCA_SMOKE_NO_TAP:-}" != 1 ]; then
+  [ -s "$TOKEN_FILE" ] || die "token-tap captured no session token during the Playwright run: the UI never logged in through it"
+  cp "$TOKEN_FILE" "$WORK/ui-session-token.approval" || die "copying the tapped session token failed"
+fi
+
 # ---- 11. the audit row: structured_approvals.rs:169-184 (audit_count, audit_via), expectations of :280-282 ----------------
 cnt="$(psql_scalar "SELECT count(*) FROM authz_audit WHERE id > ${HW} AND resource = 'approval:http_get' AND reason = 'approved' AND verdict = 'allow' AND verb = 'invoke'")" || die "audit count query failed"
 [ "$cnt" = 1 ] || die "expected exactly one new approval:http_get approved/allow audit row after id $HW, found '$cnt'"
@@ -325,14 +353,134 @@ via="$(psql_scalar "SELECT via FROM authz_audit WHERE id > ${HW} AND resource = 
 [ "$via" = "api" ] || die "audit via is '$via', want 'api' (the decision must have gone through the user API)"
 log "PASS audit: one approval:http_get approved/allow row, via api"
 
+# ---- 11b. the Tools tab: the UI's BFF against core's real registry (spec 8.4) ------------------------------------------
+# Skip rule: the coordinator answers 401 without a token on /admin/registry/tools when it serves the registry tools API, 404
+# on an older image. A throwaway tool kca_smoke_<hex> is created, re-pinned, read back, read by a read-only user and deleted;
+# the trap deletes it (and the read-only role) if a step dies. Core serves manifests with defaults and in its own key order,
+# so manifests are never compared as bytes, only through the etag the BFF derives from what core served.
+ui_login() { # USER PW JAR: POST /auth/login through the UI, 204 expected
+  KCA_U="$1" KCA_P="$2" node -e 'process.stdout.write(JSON.stringify({username:process.env.KCA_U,password:process.env.KCA_P}))' >"$WORK/ui-login.json" \
+    || die "tools: building the UI login body for $1 failed"
+  local c
+  c="$(curl -s -o "$WORK/out.json" -w '%{http_code}' --max-time 20 -X POST -c "$3" -H "Origin: $UI_ORIGIN" \
+    -H 'content-type: application/json' --data-binary @"$WORK/ui-login.json" "$UI_ORIGIN/auth/login" || true)"
+  rm -f "$WORK/ui-login.json"
+  [ "$c" = 204 ] || die "tools: UI login as $1 answered HTTP $c, want 204"
+}
+ui_call() { # JAR METHOD PATH [BODYFILE]: body to $WORK/out.json, prints the status
+  local jar="$1" method="$2" path="$3" body="${4:-}" args=()
+  [ -z "$body" ] || args=(-H 'content-type: application/json' --data-binary @"$body")
+  curl -s -o "$WORK/out.json" -w '%{http_code}' --max-time 30 -X "$method" -b "$jar" -H "Origin: $UI_ORIGIN" ${args[@]+"${args[@]}"} "$UI_ORIGIN$path" || true
+}
+jfield() { # FILE JS-EXPRESSION over the parsed JSON `o`; prints a string as is, anything else as JSON
+  node -e 'const o=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const v=(new Function("o","return ("+process.argv[2]+")"))(o);process.stdout.write(typeof v==="string"?v:JSON.stringify(v))' "$1" "$2"
+}
+# put_body OUTFILE MANIFESTFILE IMAGE|- ETAG|null: {"manifest":<file, image replaced unless "-">,"etag":<etag or null>}
+put_body() {
+  node -e 'const fs=require("fs");const m=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));if(process.argv[2]!=="-")m.image=process.argv[2];
+    const e=process.argv[3];fs.writeFileSync(process.argv[4],JSON.stringify({manifest:m,etag:e==="null"?null:e}))' "$2" "$3" "$4" "$1" \
+    || die "tools: building a PUT body failed"
+}
+tools_expect() { # WHAT GOT WANT
+  [ "$2" = "$3" ] || die "tools: $1 answered HTTP $2, want $3 (body: $(head -c 300 "$WORK/out.json" 2>/dev/null))"
+}
+
+tools_scenario() {
+  local jar_admin="$WORK/jar-tools-admin" jar_ro="$WORK/jar-tools-ro" c e1 e2 e3 sha1 sha2 img1 img2 grant_tag ro_pw
+  # 1. the admin account signs in through the UI
+  ui_login "$ADMIN" "$ADMIN_PW" "$jar_admin"
+  c="$(ui_call "$jar_admin" GET /api/tools)"; tools_expect "GET /api/tools as $ADMIN" "$c" 200
+  log "PASS tools: $ADMIN signed in through the UI and lists tools"
+
+  # 2. create a throwaway tool (digest-pinned image, schema with top-level type object)
+  TOOL="kca_smoke_$(node -e 'process.stdout.write(require("crypto").randomBytes(4).toString("hex"))')"
+  sha1="$(printf 'kca-smoke' | sha256sum | cut -d' ' -f1)"; sha2="$(printf 'kca-smoke-2' | sha256sum | cut -d' ' -f1)"
+  [[ "$sha1" =~ ^[0-9a-f]{64}$ && "$sha2" =~ ^[0-9a-f]{64}$ ]] || die "tools: could not compute the image digests"
+  img1="registry.invalid/kca-smoke@sha256:$sha1"; img2="registry.invalid/kca-smoke@sha256:$sha2"
+  KCA_T="$TOOL" KCA_I="$img1" node -e 'process.stdout.write(JSON.stringify({name:process.env.KCA_T,image:process.env.KCA_I,description:"kca smoke throwaway",
+    args_json_schema:{type:"object",properties:{}},credentials:[],timeout_seconds:60,needs_workspace:false}))' >"$WORK/tool-manifest.json" \
+    || die "tools: building the manifest failed"
+  put_body "$WORK/put-create.json" "$WORK/tool-manifest.json" - null
+  TOOL_CREATED=1   # before the write, so the trap removes it even if the answer is lost
+  c="$(ui_call "$jar_admin" PUT "/api/tools/$TOOL" "$WORK/put-create.json")"; tools_expect "PUT /api/tools/$TOOL (create)" "$c" 201
+  log "PASS tools: created $TOOL (201)"
+
+  # 3. read it back; a PUT of exactly what core served, with its etag, changes nothing (same etag afterwards)
+  c="$(ui_call "$jar_admin" GET "/api/tools/$TOOL")"; tools_expect "GET /api/tools/$TOOL" "$c" 200
+  e1="$(jfield "$WORK/out.json" 'o.etag')" || die "tools: the detail answer has no etag"
+  [[ "$e1" =~ ^[0-9a-f]{64}$ ]] || die "tools: the detail etag is not 64 hex characters: '$e1'"
+  jfield "$WORK/out.json" 'o.manifest' >"$WORK/served-manifest.json" || die "tools: the detail answer has no manifest"
+  [ "$(jfield "$WORK/served-manifest.json" 'o.image')" = "$img1" ] || die "tools: the stored image differs from the one created"
+  put_body "$WORK/put-same.json" "$WORK/served-manifest.json" - "$e1"
+  c="$(ui_call "$jar_admin" PUT "/api/tools/$TOOL" "$WORK/put-same.json")"; tools_expect "round-trip PUT of the served manifest" "$c" 200
+  c="$(ui_call "$jar_admin" GET "/api/tools/$TOOL")"; tools_expect "GET after the round trip" "$c" 200
+  e2="$(jfield "$WORK/out.json" 'o.etag')" || die "tools: no etag after the round trip"
+  [ "$e2" = "$e1" ] || die "tools: the round trip changed the etag ($e1 -> $e2): the manifest as served is not accepted back unchanged"
+  log "PASS tools: round trip keeps the etag"
+
+  # 4. re-pin: new image, new etag; the stale etag is a conflict
+  put_body "$WORK/put-repin.json" "$WORK/served-manifest.json" "$img2" "$e1"
+  c="$(ui_call "$jar_admin" PUT "/api/tools/$TOOL" "$WORK/put-repin.json")"; tools_expect "re-pin PUT" "$c" 200
+  c="$(ui_call "$jar_admin" GET "/api/tools/$TOOL")"; tools_expect "GET after the re-pin" "$c" 200
+  [ "$(jfield "$WORK/out.json" 'o.manifest.image')" = "$img2" ] || die "tools: the re-pin did not store the new image"
+  e3="$(jfield "$WORK/out.json" 'o.etag')" || die "tools: no etag after the re-pin"
+  [ -n "$e3" ] && [ "$e3" != "$e1" ] || die "tools: the etag did not change after the re-pin"
+  c="$(ui_call "$jar_admin" PUT "/api/tools/$TOOL" "$WORK/put-repin.json")"; tools_expect "PUT with the stale etag" "$c" 409
+  [ "$(jfield "$WORK/out.json" 'o.code')" = "edit_conflict" ] || die "tools: the stale PUT's code is not edit_conflict: $(head -c 300 "$WORK/out.json")"
+  log "PASS tools: re-pin changed image and etag; the stale etag is 409 edit_conflict"
+
+  # 5. a read-only user: lists and reads, but core refuses the write (403)
+  ro_pw="$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')"
+  if ! printf '%s\n' "$ro_pw" | KUBECLAW_ADMIN_TOKEN="$ADMIN_TOKEN" "$ADMINCLI" --url "$ADMIN_ADDR" user create --username "$TOOLS_RO_USER" --password-stdin \
+      >"$WORK/ro-create.log" 2>&1; then
+    grep -qi 'already exists' "$WORK/ro-create.log" || die "tools: user create $TOOLS_RO_USER failed: $(cat "$WORK/ro-create.log")"
+  fi
+  printf '%s\n' "$ro_pw" | KUBECLAW_ADMIN_TOKEN="$ADMIN_TOKEN" "$ADMINCLI" --url "$ADMIN_ADDR" user set-password --username "$TOOLS_RO_USER" \
+    >"$WORK/ro-password.log" 2>&1 || die "tools: user set-password for $TOOLS_RO_USER failed: $(cat "$WORK/ro-password.log")"
+  # The grant as core's test helper grant() does it (admin_registry.rs:46): role, role_permission (read, admin:tools), role_binding
+  # to the user. The flag is set first so the trap removes a half-made role.
+  TOOLS_ROLE=1
+  grant_tag="$(psql_scalar "WITH r AS (INSERT INTO role (name) VALUES ('$TOOLS_ROLE_NAME') RETURNING id), \
+    rp AS (INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'read', 'admin:tools' FROM r RETURNING role_id) \
+    INSERT INTO role_binding (role_id, subject_kind, subject_id) \
+    SELECT id, 'user', (SELECT id::text FROM \"user\" WHERE username = '$TOOLS_RO_USER') FROM r")" || die "tools: granting admin:tools read to $TOOLS_RO_USER failed"
+  [ "$grant_tag" = "INSERT 0 1" ] || die "tools: the grant statement answered '$grant_tag', want 'INSERT 0 1'"
+  ui_login "$TOOLS_RO_USER" "$ro_pw" "$jar_ro"
+  c="$(ui_call "$jar_ro" GET /api/tools)"; tools_expect "GET /api/tools as $TOOLS_RO_USER" "$c" 200
+  grep -q "\"$TOOL\"" "$WORK/out.json" || die "tools: the read-only user's list does not contain $TOOL"
+  put_body "$WORK/put-ro.json" "$WORK/served-manifest.json" - "$e3"
+  c="$(ui_call "$jar_ro" PUT "/api/tools/$TOOL" "$WORK/put-ro.json")"; tools_expect "PUT as the read-only user" "$c" 403
+  log "PASS tools: the read-only user lists the tool and gets 403 on a write"
+  ui_call "$jar_ro" POST /auth/logout >/dev/null
+
+  # 6. delete with the current etag; then the tool is gone
+  c="$(ui_call "$jar_admin" GET "/api/tools/$TOOL")"; tools_expect "GET before the delete" "$c" 200
+  e3="$(jfield "$WORK/out.json" 'o.etag')" || die "tools: no etag before the delete"
+  c="$(ui_call "$jar_admin" DELETE "/api/tools/$TOOL?etag=$e3")"; tools_expect "DELETE /api/tools/$TOOL" "$c" 204
+  [ ! -s "$WORK/out.json" ] || die "tools: the DELETE answer has a body: $(head -c 300 "$WORK/out.json")"
+  c="$(ui_call "$jar_admin" GET "/api/tools/$TOOL")"; tools_expect "GET after the delete" "$c" 404
+  log "PASS tools: deleted $TOOL (204), then 404"
+
+  ui_call "$jar_admin" POST /auth/logout >/dev/null
+}
+
+TOOLS=0
+code="$(http_code "$ADMIN_ADDR/admin/registry/tools")"
+case "$code" in
+  401) TOOLS=1 ;;
+  404) log "core does not serve /admin/registry/tools (an image older than the registry tools API): skipping the tools part" ;;
+  *) die "GET /admin/registry/tools without a token answered $code, want 401 or 404" ;;
+esac
+if [ "$TOOLS" = 1 ]; then tools_scenario; fi
+
 # ---- 12. logout revoked the UI's session upstream ------------------------------------------------------------------------
 # First the check itself: the token the UI held must now get 401. Then a control: a fresh direct login (POST /authenticate,
 # structured_approvals.rs:236-248) must be accepted by /v1/approvals, so the 401 means revocation, not a broken endpoint or user.
 if [ "${KCA_SMOKE_NO_TAP:-}" = 1 ]; then
   log "SKIP logout-revocation check (KCA_SMOKE_NO_TAP=1: the UI's token was not captured)"
 else
-  [ -s "$TOKEN_FILE" ] || die "token-tap captured no session token: the UI never logged in through it"
-  printf 'Authorization: Bearer %s\n' "$(cat "$TOKEN_FILE")" >"$WORK/ui.hdr"
+  [ -s "$WORK/ui-session-token.approval" ] || die "no session token was kept from the Playwright run: the UI never logged in through the tap"
+  printf 'Authorization: Bearer %s\n' "$(cat "$WORK/ui-session-token.approval")" >"$WORK/ui.hdr"
   code="$(http_code -H @"$WORK/ui.hdr" "$ADMIN_ADDR/v1/approvals")"
   [ "$code" = 401 ] || die "after the UI's logout the old session token got HTTP $code from GET /v1/approvals, want 401"
   log "PASS logout: the UI's old session token is refused upstream (401)"
