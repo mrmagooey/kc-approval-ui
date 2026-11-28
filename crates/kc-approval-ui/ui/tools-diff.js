@@ -160,6 +160,7 @@
     SKELETON,
     skeletonText,
     imageLooksPinned,
+    PIN_NOTE,
     imageSummary,
     nameAdvice,
     canonicalJson,

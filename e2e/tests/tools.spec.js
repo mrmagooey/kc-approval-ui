@@ -427,3 +427,492 @@ test('a 403 after the probe hides the tab', async ({ page, stack }) => {
   await expect(T(page, 'tab-pending')).toHaveAttribute('aria-selected', 'true');
   await expect(T(page, 'deeplink-notice')).toHaveText('You do not have access to tools.');
 });
+
+// ---- writes: re-pin, editor, review, save outcomes, delete (Task 7) ---------------------------------------------------
+
+const D = require('../../crates/kc-approval-ui/ui/tools-diff.js');
+const PIN_NOTE = 'This does not look like a digest-pinned image (name@sha256:<64 hex>). kubeclaw will refuse it if it is not.';
+const RACE = 'kubeclaw checks that nobody else changed this tool when you save. A change made at the very same moment can still be overwritten.';
+const LOST = 'Unsaved changes are lost if you leave this page.';
+const digest = (c) => `registry.invalid/alpha@sha256:${c.repeat(64)}`;
+
+const stored = async (stack) => (await stack.controlGet('/control/tools')).tools;
+const storedOne = async (stack, name) => (await stored(stack)).find((t) => t.name === name);
+const admin = (page, stack) => signIn(page, stack, 'boss', 'admin');
+
+async function openDetail(page, name) {
+  await page.goto('/#tool=' + name);
+  await expect(T(page, 'tool-heading')).toHaveText(name);
+}
+
+// Opens the editor on a tool, applies `change` to the parsed manifest, fills the text and clicks Review changes.
+async function editAndReview(page, name, change) {
+  await openDetail(page, name);
+  await T(page, 'tool-edit').click();
+  const m = JSON.parse(await T(page, 'tool-json-input').inputValue());
+  change(m);
+  await T(page, 'tool-json-input').fill(JSON.stringify(m, null, 2));
+  await T(page, 'tool-review-btn').click();
+}
+
+test('repin from a list row shows the advisory warning and a reviewed save', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await T(page, 'tab-tools').click();
+  await T(page, 'tool-row').first().getByTestId('tool-repin').click();
+  await expect(T(page, 'tool-heading')).toHaveText('alpha');
+  const loaded = await page.evaluate(async () => (await (await fetch('/api/tools/alpha')).json()).manifest);
+  const input = T(page, 'tool-image-input');
+  await expect(input).toBeVisible();
+  await expect(T(page, 'tool-review-btn')).toBeDisabled();
+  await input.fill('registry.invalid/alpha:latest');
+  await expect(T(page, 'tool-image-warning')).toHaveText(PIN_NOTE);
+  await expect(T(page, 'tool-image-warning')).toHaveAttribute('role', 'status');
+  await expect(T(page, 'tool-review-btn')).toBeEnabled();
+  await input.fill(digest('a'));
+  await expect(T(page, 'tool-review-btn')).toBeDisabled();
+  await input.fill('');
+  await expect(T(page, 'tool-review-btn')).toBeDisabled();
+  await input.fill(digest('b'));
+  await expect(T(page, 'tool-image-warning')).toBeHidden();
+  await expect(T(page, 'tool-review-btn')).toBeEnabled();
+  await T(page, 'tool-review-btn').click();
+  await expect(T(page, 'tool-review')).toBeVisible();
+  await expect(T(page, 'tool-review').getByRole('heading', { level: 3 })).toHaveText('Review changes');
+  await expect(T(page, 'tool-review').getByRole('heading', { level: 3 })).toBeFocused();
+  const sens = T(page, 'tool-review-sensitive');
+  await expect(sens).toContainText(digest('a'));
+  await expect(sens).toContainText(digest('b'));
+  await expect(T(page, 'tool-review')).toContainText(RACE);
+  await expect(T(page, 'tool-save')).toBeDisabled();
+  await T(page, 'tool-ack').check();
+  await expect(T(page, 'tool-save')).toBeEnabled();
+  await T(page, 'tool-back').click();
+  await expect(input).toHaveValue(digest('b'));
+  await input.fill(digest('c'));
+  await T(page, 'tool-review-btn').click();
+  await expect(T(page, 'tool-ack')).not.toBeChecked();
+  await expect(T(page, 'tool-save')).toBeDisabled();
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'toast')).toHaveText('Saved alpha.');
+  await expect(T(page, 'tool-heading')).toHaveText('alpha');
+  await expect(T(page, 'tool-json')).toContainText(digest('c'));
+  expect((await stats(stack)).puts).toBe(1);
+  // The sent manifest is the loaded one (as core serves it) with only the image changed.
+  const after = await storedOne(stack, 'alpha');
+  expect(after).toEqual({ ...loaded, image: digest('c') });
+});
+
+test('json edit lists changed fields and refuses bad drafts inline', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await editAndReview(page, 'alpha', (m) => {
+    m.timeout_seconds = 4242;
+    m.requires_approval = true;
+  });
+  await expect(T(page, 'tool-review-other')).toContainText('timeout_seconds');
+  await expect(T(page, 'tool-review-other')).not.toContainText('4242');
+  const sens = T(page, 'tool-review-sensitive');
+  await expect(sens).toContainText('requires_approval');
+  await expect(sens).toContainText('false');
+  await expect(sens).toContainText('true');
+  await T(page, 'tool-back').click();
+  const input = T(page, 'tool-json-input');
+  await expect(input).toHaveAttribute('spellcheck', 'false');
+  expect((await input.getAttribute('aria-label')).length).toBeGreaterThan(0);
+  await expect(T(page, 'tool-editor')).toContainText(LOST);
+  // Keys reordered only: nothing to save.
+  const m = await page.evaluate(async () => (await (await fetch('/api/tools/alpha')).json()).manifest);
+  const reordered = Object.fromEntries(Object.keys(m).sort().reverse().map((k) => [k, m[k]]));
+  await input.fill(JSON.stringify(reordered));
+  await T(page, 'tool-review-btn').click();
+  await expect(T(page, 'tool-review-empty')).toHaveText('No changes to save.');
+  await expect(T(page, 'tool-save')).toBeDisabled();
+  await T(page, 'tool-back').click();
+  const flat = await stats(stack);
+  const refuse = async (text, message) => {
+    await input.fill(text);
+    await T(page, 'tool-review-btn').click();
+    const err = T(page, 'tool-json-error');
+    await expect(err).toHaveAttribute('role', 'alert');
+    if (message instanceof RegExp) await expect(err).toHaveText(message);
+    else await expect(err).toHaveText(message);
+    await expect(T(page, 'tool-review')).toHaveCount(0);
+  };
+  await refuse('{"name": ', /^Not valid JSON: /);
+  await refuse('[1]', 'The manifest must be a JSON object.');
+  await refuse('{"name": "alpha", "name": "alpha"}', 'Duplicate key "name". Remove one.');
+  await refuse(JSON.stringify({ ...m, name: 'other' }), "A tool's name cannot be changed here. Use New tool to create one under another name.");
+  await refuse(JSON.stringify(m).replace('"timeout_seconds":60', '"timeout_seconds":1e400'), 'Number out of range: 1e400');
+  await refuse('{"name": "alpha", "a": {"b": 1, "b": 2}}', 'Duplicate key "b". Remove one.');
+  expect(await stats(stack)).toEqual(flat);
+});
+
+test('a core 400 from the editor shows inline with its field and keeps the draft', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await editAndReview(page, 'alpha', (m) => {
+    m.image = 'bad';
+  });
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  const err = T(page, 'tool-save-error');
+  await expect(err).toHaveAttribute('role', 'alert');
+  await expect(err).toContainText('must match');
+  await expect(err).toContainText('image');
+  await expect(T(page, 'tool-json-input')).toBeVisible();
+  expect(await T(page, 'tool-json-input').inputValue()).toContain('"image": "bad"');
+  await T(page, 'tool-review-btn').click();
+  await expect(T(page, 'tool-review')).toBeVisible();
+  await T(page, 'tool-back').click();
+  await expect(T(page, 'tool-json-input')).toBeVisible();
+  expect(await T(page, 'tool-json-input').inputValue()).toContain('"image": "bad"');
+  // Core's own validation 400s carry no field: the message alone is shown.
+  await stack.control('/control/fail_next', { path: '/admin/registry/tools/alpha', method: 'PUT', status: 400, body: { code: 'bad_request', message: 'core says no' } });
+  await T(page, 'tool-review-btn').click();
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'tool-save-error')).toHaveText('core says no');
+  expect(await T(page, 'tool-json-input').inputValue()).toContain('"image": "bad"');
+});
+
+test('create shows the skeleton and lists every set sensitive field', async ({ page, stack }) => {
+  await admin(page, stack);
+  await T(page, 'tab-tools').click();
+  await T(page, 'tool-new').click();
+  await expect(T(page, 'tool-json-input')).toHaveValue(D.skeletonText());
+  const m = JSON.parse(D.skeletonText());
+  m.name = 'newtool';
+  m.image = `registry.invalid/newtool@sha256:${HEX}`;
+  m.description = 'fresh';
+  m.credentials = ['cred-one', 'cred-two'];
+  m.exec = { command: ['sh', '-c', 'true'] };
+  await T(page, 'tool-json-input').fill(JSON.stringify(m, null, 2));
+  await T(page, 'tool-review-btn').click();
+  await expect(T(page, 'tool-review').getByRole('heading', { level: 3 })).toHaveText('Review new tool');
+  const sens = T(page, 'tool-review-sensitive');
+  await expect(sens).toContainText('(not set: defaults to false, calls are not held for approval)');
+  await expect(sens).toContainText('["cred-one","cred-two"]');
+  await expect(sens).toContainText('{"command":["sh","-c","true"]}');
+  await expect(sens).toContainText(m.image);
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'toast')).toHaveText('Created newtool.');
+  await expect(T(page, 'tool-heading')).toHaveText('newtool');
+  expect(new URL(page.url()).hash).toBe('#tool=newtool');
+  await T(page, 'tools-all').click();
+  await expect(T(page, 'tool-row')).toHaveCount(1);
+  await expect(T(page, 'tool-row').first().getByTestId('tool-name')).toHaveText('newtool');
+});
+
+test('creating an existing name shows the exists banner and Open it', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await T(page, 'tab-tools').click();
+  await T(page, 'tool-new').click();
+  await T(page, 'tool-json-input').fill(JSON.stringify(tool('alpha', { description: 'second' }), null, 2));
+  await T(page, 'tool-review-btn').click();
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'tool-banner')).toHaveText(/A tool named alpha already exists\./);
+  await expect(T(page, 'tool-banner')).toHaveAttribute('role', 'alert');
+  expect((await storedOne(stack, 'alpha')).description).toBe('The alpha tool');
+  await T(page, 'tool-open-existing').click();
+  await expect(T(page, 'tool-heading')).toHaveText('alpha');
+  expect(new URL(page.url()).hash).toBe('#tool=alpha');
+  await expect(T(page, 'tool-json')).toContainText('The alpha tool');
+});
+
+test('reserved name shows the advisory note then core\'s 400', async ({ page, stack }) => {
+  await admin(page, stack);
+  await T(page, 'tab-tools').click();
+  await T(page, 'tool-new').click();
+  await T(page, 'tool-json-input').fill(JSON.stringify(tool('kubeclaw_x'), null, 2));
+  await T(page, 'tool-review-btn').click();
+  await expect(T(page, 'tool-json-note').first()).toContainText('reserved');
+  await expect(T(page, 'tool-json-note').first()).toHaveAttribute('role', 'status');
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'tool-save-error')).toContainText('reserved');
+  await expect(T(page, 'tool-json-input')).toBeVisible();
+});
+
+test('conflict: a change behind our back shows the banner, Reload latest and the draft', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await editAndReview(page, 'alpha', (m) => {
+    m.description = 'my draft text';
+  });
+  await stack.control('/control/tools_mutate', { name: 'alpha', patch: { timeout_seconds: 99 } });
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'tool-banner')).toContainText('This tool was changed by someone else after you opened it.');
+  await expect(T(page, 'tool-banner')).toHaveAttribute('role', 'alert');
+  expect((await storedOne(stack, 'alpha')).description).toBe('The alpha tool');
+  await T(page, 'tool-reload').click();
+  await expect(T(page, 'tool-json')).toContainText('"timeout_seconds": 99');
+  const draft = T(page, 'tool-draft');
+  await expect(draft.locator('summary')).toHaveText('Your draft');
+  await draft.locator('summary').click();
+  await expect(draft).toContainText('my draft text');
+  await expect(draft.locator('textarea, input')).toHaveCount(0);
+});
+
+test('gone: removal behind our back offers Recreate it', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  const gone = async () => {
+    await editAndReview(page, 'alpha', (m) => {
+      m.description = 'recreated text';
+    });
+    await stack.control('/control/tools_remove', { name: 'alpha' });
+    await T(page, 'tool-ack').check();
+    await T(page, 'tool-save').click();
+    await expect(T(page, 'tool-banner')).toContainText('This tool was deleted after you opened it.');
+  };
+  await gone();
+  await T(page, 'tool-to-list').click();
+  await expect(T(page, 'tools-empty')).toBeVisible();
+  await seed(stack, [tool('alpha')]);
+  await gone();
+  const putsBefore = (await stats(stack)).puts;
+  await T(page, 'tool-recreate').click();
+  expect(await T(page, 'tool-json-input').inputValue()).toContain('recreated text');
+  await T(page, 'tool-review-btn').click();
+  await expect(T(page, 'tool-review').getByRole('heading', { level: 3 })).toHaveText('Review new tool');
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'toast')).toHaveText('Created alpha.');
+  expect((await stats(stack)).puts).toBe(putsBefore + 1);
+  expect((await storedOne(stack, 'alpha')).description).toBe('recreated text');
+});
+
+test('delete needs the exact name and handles conflict and referenced', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha'), tool('beta'), tool('gamma'), tool('delta')]);
+  await admin(page, stack);
+  await openDetail(page, 'alpha');
+  await T(page, 'tool-delete').click();
+  const panel = T(page, 'tool-delete-panel');
+  await expect(panel).toContainText('Deleting alpha removes it from kubeclaw. Type the tool name to confirm.');
+  await expect(panel.getByRole('heading')).toBeFocused();
+  const confirm = T(page, 'tool-delete-confirm');
+  await expect(confirm).toBeDisabled();
+  for (const v of ['Alpha', 'alpha ', 'alph']) {
+    await T(page, 'tool-delete-input').fill(v);
+    await expect(confirm).toBeDisabled();
+  }
+  await T(page, 'tool-delete-cancel').click();
+  await expect(panel).toHaveCount(0);
+  await T(page, 'tool-delete').click();
+  await T(page, 'tool-delete-input').fill('alpha');
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  await expect(T(page, 'toast')).toHaveText('Deleted alpha.');
+  await expect(T(page, 'tool-row')).toHaveCount(3);
+  expect((await stored(stack)).map((t) => t.name)).not.toContain('alpha');
+  // changed behind our back
+  await openDetail(page, 'beta');
+  await T(page, 'tool-delete').click();
+  await stack.control('/control/tools_mutate', { name: 'beta', patch: { description: 'moved on' } });
+  await T(page, 'tool-delete-input').fill('beta');
+  await T(page, 'tool-delete-confirm').click();
+  await expect(T(page, 'tool-banner')).toContainText('This tool changed after you opened it. Reload and check before deleting.');
+  expect((await stored(stack)).map((t) => t.name)).toContain('beta');
+  await T(page, 'tool-reload').click();
+  await expect(T(page, 'tool-json')).toContainText('moved on');
+  // referenced
+  await stack.control('/control/tools_set_referenced', { name: 'gamma', referenced: true });
+  await openDetail(page, 'gamma');
+  await T(page, 'tool-delete').click();
+  await T(page, 'tool-delete-input').fill('gamma');
+  await T(page, 'tool-delete-confirm').click();
+  await expect(T(page, 'tool-banner')).toContainText('the tool is still referenced and cannot be deleted');
+  // removed behind our back
+  await openDetail(page, 'delta');
+  await T(page, 'tool-delete').click();
+  await stack.control('/control/tools_remove', { name: 'delta' });
+  await T(page, 'tool-delete-input').fill('delta');
+  await T(page, 'tool-delete-confirm').click();
+  await expect(T(page, 'tool-banner')).toContainText('That tool was already deleted.');
+  await T(page, 'tool-to-list').click();
+  await expect(T(page, 'tool-row')).toHaveCount(2);
+});
+
+test('read_only user save shows core\'s 403 message and the bodiless fallback', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await signIn(page, stack, 'reader', 'read');
+  await editAndReview(page, 'alpha', (m) => {
+    m.description = 'nope';
+  });
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'tool-save-error')).toContainText('requires the');
+  await expect(T(page, 'tab-tools')).toBeVisible();
+  await stack.control('/control/set_bare_403', { on: true });
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'tool-save-error')).toHaveText('You can view tools but not change them.');
+  await expect(T(page, 'tab-tools')).toBeVisible();
+  expect((await storedOne(stack, 'alpha')).description).toBe('The alpha tool');
+});
+
+test('warnings after a save are listed until dismissed', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await editAndReview(page, 'alpha', (m) => {
+    m.requires_approval = true;
+    m.parallel_safe = true;
+  });
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'toast')).toHaveText('Saved alpha.');
+  const w = T(page, 'tool-warnings');
+  await expect(w).toContainText('kubeclaw warnings');
+  await expect(w).toContainText('parallel_safe has no effect while requires_approval is true');
+  await w.getByRole('button').click();
+  await expect(w).toHaveCount(0);
+});
+
+test('hostile warning text stays inert', async ({ page, stack }) => {
+  const evil = '</script><img src=x onerror=alert(1)>‮';
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await editAndReview(page, 'alpha', (m) => {
+    m.description = evil;
+    m.requires_approval = true;
+    m.parallel_safe = true;
+  });
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'tool-warnings')).toBeVisible();
+  await expect(T(page, 'tool-json')).toContainText(evil.replace('‮', '\\u202E'));
+  await expect(page.locator('#tools-view img')).toHaveCount(0);
+  await expect(page.locator('#tools-view script')).toHaveCount(0);
+  expect((await storedOne(stack, 'alpha')).description).toBe(evil);
+});
+
+test('a draft over one MiB shows the 413 message', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await openDetail(page, 'alpha');
+  await T(page, 'tool-edit').click();
+  await page.evaluate(() => {
+    const ta = document.querySelector('[data-testid="tool-json-input"]');
+    const m = JSON.parse(ta.value);
+    m.description = 'x'.repeat(1100 * 1024);
+    ta.value = JSON.stringify(m, null, 2);
+  });
+  await T(page, 'tool-review-btn').click();
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'tool-save-error')).toHaveText('Manifest too large (max 1 MiB)');
+  expect((await storedOne(stack, 'alpha')).description).toBe('The alpha tool');
+});
+
+test('an unknown outcome reads may or may not have been saved', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  let mode = 'abort';
+  await page.route('**/api/tools/alpha', (route) => {
+    if (route.request().method() !== 'PUT') return route.continue();
+    if (mode === 'abort') return route.abort();
+    if (mode === '408') return route.fulfill({ status: 408, contentType: 'application/json', body: '{"code":"request_timeout","message":"slow"}' });
+    if (mode === '502') return route.fulfill({ status: 502, contentType: 'application/json', body: '{"code":"upstream_unavailable","message":"down"}' });
+    return route.fulfill({ status: 403, contentType: 'application/json', body: '{"code":"origin_mismatch","message":"bad origin"}' });
+  });
+  await editAndReview(page, 'alpha', (m) => {
+    m.description = 'x';
+  });
+  await T(page, 'tool-ack').check();
+  const err = T(page, 'tool-save-error');
+  const unknown = 'kubeclaw did not answer in time. The change may or may not have been saved; reload the tool to check.';
+  await T(page, 'tool-save').click();
+  await expect(err).toHaveText(unknown);
+  mode = '408';
+  await T(page, 'tool-save').click();
+  await expect(err).toHaveText(unknown);
+  mode = '502';
+  await T(page, 'tool-save').click();
+  await expect(err).toHaveText('kubeclaw is unavailable. Nothing was saved.');
+  mode = '403';
+  await T(page, 'tool-save').click();
+  await expect(err).toHaveText('Request refused. Reload the page.');
+  await expect(T(page, 'tab-tools')).toBeVisible();
+});
+
+test('unsaved draft is lost on reload', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await openDetail(page, 'alpha');
+  await T(page, 'tool-edit').click();
+  await T(page, 'tool-json-input').fill('{"name": "alpha", "draft": true}');
+  await page.reload();
+  await expect(T(page, 'tool-heading')).toHaveText('alpha');
+  await expect(T(page, 'tool-json')).toBeVisible();
+  await expect(T(page, 'tool-json-input')).toHaveCount(0);
+});
+
+test('a slow save answer after leaving the editor is ignored', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await editAndReview(page, 'alpha', (m) => {
+    m.description = 'late';
+  });
+  await stack.control('/control/tools_set_put_delay', { ms: 1200 });
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'tool-save')).toBeDisabled();
+  await page.evaluate(() => {
+    location.hash = '#tools';
+  });
+  await expect(T(page, 'tool-row')).toHaveCount(1);
+  await page.waitForTimeout(1800);
+  await expect(T(page, 'toast')).toHaveCount(0);
+  await expect(T(page, 'tool-review')).toHaveCount(0);
+  await expect(T(page, 'tool-heading')).toHaveCount(0);
+  await expect(T(page, 'tool-row')).toHaveCount(1);
+  await expect(T(page, 'tools-list-view')).toBeVisible();
+});
+
+test('a save without a follow-up etag reloads the tool', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await editAndReview(page, 'alpha', (m) => {
+    m.description = 'reloaded text';
+  });
+  // The compare GET passes, the follow-up GET after the PUT fails: the BFF answers etag null.
+  await stack.control('/control/fail_next', { path: '/admin/registry/tools/alpha', method: 'GET', skip: 1, status: 500 });
+  const gets = (await stats(stack)).gets;
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'toast')).toHaveText('Saved alpha.');
+  await expect(T(page, 'tool-json')).toContainText('reloaded text');
+  expect((await stats(stack)).gets).toBe(gets + 2);
+  // The reload gave a usable etag: a second edit saves without a conflict.
+  await T(page, 'tool-edit').click();
+  await T(page, 'tool-json-input').fill((await T(page, 'tool-json-input').inputValue()).replace('reloaded text', 'again'));
+  await T(page, 'tool-review-btn').click();
+  await T(page, 'tool-ack').check();
+  await T(page, 'tool-save').click();
+  await expect(T(page, 'toast').last()).toHaveText('Saved alpha.');
+  expect((await storedOne(stack, 'alpha')).description).toBe('again');
+});
+
+test('a slow delete answer after leaving the page is ignored', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha'), tool('beta')]);
+  await admin(page, stack);
+  await openDetail(page, 'alpha');
+  await T(page, 'tool-delete').click();
+  await T(page, 'tool-delete-input').fill('alpha');
+  await stack.control('/control/tools_set_get_delay', { ms: 1000 });
+  await T(page, 'tool-delete-confirm').click();
+  await expect(T(page, 'tool-delete-confirm')).toBeDisabled();
+  await page.evaluate(() => {
+    location.hash = '#tool=beta';
+  });
+  await stack.control('/control/tools_set_get_delay', { ms: 0 });
+  await expect(T(page, 'tool-heading')).toHaveText('beta');
+  await page.waitForTimeout(1500);
+  await expect(T(page, 'tool-heading')).toHaveText('beta');
+  await expect(T(page, 'toast')).toHaveCount(0);
+});
