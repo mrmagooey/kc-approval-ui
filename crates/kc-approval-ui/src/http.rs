@@ -32,6 +32,11 @@ const APP_JS: &str = include_str!("../ui/app.js");
 const LOGIN_JS: &str = include_str!("../ui/login.js");
 const RENDER_JS: &str = include_str!("../ui/render.js");
 const RELIST_JS: &str = include_str!("../ui/relist.js");
+const ACTIVITY_STATIONS_JS: &str = include_str!("../ui/activity-stations.js");
+const ACTIVITY_BOARD_JS: &str = include_str!("../ui/activity-board.js");
+const ACTIVITY_FEED_JS: &str = include_str!("../ui/activity-feed.js");
+const ACTIVITY_MAP_JS: &str = include_str!("../ui/activity-map.js");
+const ACTIVITY_JS: &str = include_str!("../ui/activity.js");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 
 #[derive(Clone)]
@@ -202,6 +207,23 @@ pub(crate) fn build(state: AppState, extra: Router<AppState>, limit: Duration) -
         .route("/render.js", get(|| async { asset(JS, RENDER_JS) }))
         .route("/relist.js", get(|| async { asset(JS, RELIST_JS) }))
         .route(
+            "/activity-stations.js",
+            get(|| async { asset(JS, ACTIVITY_STATIONS_JS) }),
+        )
+        .route(
+            "/activity-board.js",
+            get(|| async { asset(JS, ACTIVITY_BOARD_JS) }),
+        )
+        .route(
+            "/activity-feed.js",
+            get(|| async { asset(JS, ACTIVITY_FEED_JS) }),
+        )
+        .route(
+            "/activity-map.js",
+            get(|| async { asset(JS, ACTIVITY_MAP_JS) }),
+        )
+        .route("/activity.js", get(|| async { asset(JS, ACTIVITY_JS) }))
+        .route(
             "/style.css",
             get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }),
         )
@@ -274,6 +296,11 @@ mod tests {
             ("/login.js", JS),
             ("/render.js", JS),
             ("/relist.js", JS),
+            ("/activity-stations.js", JS),
+            ("/activity-board.js", JS),
+            ("/activity-feed.js", JS),
+            ("/activity-map.js", JS),
+            ("/activity.js", JS),
             ("/style.css", "text/css; charset=utf-8"),
             ("/", "text/html; charset=utf-8"),
             ("/login", "text/html; charset=utf-8"),
@@ -301,10 +328,60 @@ mod tests {
                 assert!(open.contains("src=\"/"), "inline script: {open}");
             }
         }
-        for js in [APP_JS, LOGIN_JS, RENDER_JS, RELIST_JS] {
+        for js in served_js() {
             assert!(!js.contains("innerHTML") && !js.contains("outerHTML"));
             assert!(!js.contains("insertAdjacentHTML") && !js.contains("document.write"));
             assert!(!js.contains("eval(") && !js.contains("new Function"));
+            assert!(!js.contains("setAttribute('style'") && !js.contains("setAttribute(\"style\""));
+        }
+    }
+
+    fn served_js() -> [&'static str; 9] {
+        [
+            APP_JS,
+            LOGIN_JS,
+            RENDER_JS,
+            RELIST_JS,
+            ACTIVITY_STATIONS_JS,
+            ACTIVITY_BOARD_JS,
+            ACTIVITY_FEED_JS,
+            ACTIVITY_MAP_JS,
+            ACTIVITY_JS,
+        ]
+    }
+
+    #[test]
+    fn ports_carry_the_mit_header() {
+        const HEADER: &str = "Ported from lot-map (MIT, Copyright Aleksei Volodin)";
+        for js in [ACTIVITY_MAP_JS, ACTIVITY_FEED_JS] {
+            let head: String = js.chars().take(400).collect();
+            assert!(head.contains(HEADER), "port lacks the header");
+        }
+        for js in [ACTIVITY_BOARD_JS, ACTIVITY_STATIONS_JS] {
+            let head: String = js.chars().take(400).collect();
+            assert!(!head.contains(HEADER), "original file claims to be a port");
+        }
+    }
+
+    #[test]
+    fn index_loads_the_activity_scripts_in_order() {
+        let order = [
+            "/relist.js",
+            "/activity-stations.js",
+            "/activity-board.js",
+            "/activity-feed.js",
+            "/activity-map.js",
+            "/activity.js",
+            "/app.js",
+        ];
+        let mut at = INDEX_HTML.find("src=\"/render.js\"").expect("render.js");
+        for p in order {
+            let tag = format!("src=\"{p}\"");
+            let i = INDEX_HTML
+                .find(&tag)
+                .unwrap_or_else(|| panic!("{p} missing"));
+            assert!(i > at, "{p} out of order");
+            at = i;
         }
     }
 

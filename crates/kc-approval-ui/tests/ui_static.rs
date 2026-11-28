@@ -18,6 +18,31 @@ async fn pages_and_assets_are_served_without_a_session_with_types_and_csp() {
         ("/login.js", "text/javascript; charset=utf-8", "/auth/login"),
         ("/render.js", "text/javascript; charset=utf-8", "KCARender"),
         (
+            "/activity-stations.js",
+            "text/javascript; charset=utf-8",
+            "KCAActivityStations",
+        ),
+        (
+            "/activity-board.js",
+            "text/javascript; charset=utf-8",
+            "KCAActivityBoard",
+        ),
+        (
+            "/activity-feed.js",
+            "text/javascript; charset=utf-8",
+            "KCAActivityFeed",
+        ),
+        (
+            "/activity-map.js",
+            "text/javascript; charset=utf-8",
+            "KCAActivityMap",
+        ),
+        (
+            "/activity.js",
+            "text/javascript; charset=utf-8",
+            "KCAActivity",
+        ),
+        (
             "/style.css",
             "text/css; charset=utf-8",
             "prefers-color-scheme",

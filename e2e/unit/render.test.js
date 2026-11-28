@@ -395,19 +395,59 @@ test('deepLinkId accepts only #approval=<[A-Za-z0-9_-]{1,128}>', () => {
   }
 });
 
+const UUID = '0123abcd-4567-89ab-cdef-0123456789ab';
+
+test('activityLinkId accepts #activity and #turn=<uuid> only', () => {
+  assert.deepEqual(R.activityLinkId('#activity'), { view: 'list' });
+  assert.deepEqual(R.activityLinkId('#turn=' + UUID), { view: 'turn', id: UUID });
+  assert.deepEqual(R.activityLinkId('#turn=' + UUID.toUpperCase()), { view: 'turn', id: UUID });
+  for (const v of ['', '#', '#turn=', '#turn=' + UUID.slice(1), '#turn=' + UUID + '0', '#turn=' + UUID + 'x', '#turn=' + UUID + '&x=1',
+    '#activity=1', '#activity#turn=' + UUID, '#approval=x', '#Activity', 'activity', '#activity\n', '#turn=' + UUID + '\n', null, undefined, 5, {}]) {
+    assert.equal(R.activityLinkId(v), null, JSON.stringify(v));
+  }
+});
+
+test('analyzeText builds the wire-faithful tree and never uses JSON.parse for display', () => {
+  const ok = R.analyzeText('{"a":1,"a":2,"b":["x",null]}');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.analysis.tree.t, 'obj');
+  assert.deepEqual(ok.analysis.tree.entries.map((e) => e.key.text), ['"a"', '"a"', '"b"']);
+  assert.equal(ok.analysis.tree.entries[1].value.text, '2');
+  assert.equal(ok.analysis.reviewable, true);
+  const big = R.analyzeText(JSON.stringify({ s: 'x'.repeat(5 * 1024) }));
+  assert.equal(big.ok, true);
+  assert.equal(big.analysis.collapsed, 1);
+  for (const bad of ['{', '', 'nope', '{"a":1,}']) assert.equal(R.analyzeText(bad).ok, false, bad);
+  assert.equal(R.analyzeText(5).ok, false);
+});
+
 test('login.js and render.js agree on the deep link regex', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const dir = path.join(__dirname, '../../crates/kc-approval-ui/ui');
   const lit = (file) => {
-    const m = /\/\^#approval=(\([^/]*\)|[^/]*)\$\//.exec(fs.readFileSync(path.join(dir, file), 'utf8'));
-    assert.ok(m, file + ' has the regex');
-    return new RegExp('^#approval=' + m[1].replace(/^\(|\)$/g, '') + '$');
+    const src = fs.readFileSync(path.join(dir, file), 'utf8');
+    const found = src.match(/\/\^#\(\?:approval=[^\n]*\$\//g) || [];
+    return found;
   };
-  const re = lit('login.js');
-  assert.equal(lit('render.js').source, re.source);
-  for (const v of ['#approval=abc-123_X', '#approval=' + 'a'.repeat(128), '', '#approval=', '#approval=' + 'a'.repeat(129),
-    '#approval=a/b', '#approval=a b', '#approval=abc\n', '#other=abc']) {
-    assert.equal(re.test(v), R.deepLinkId(v) !== null, JSON.stringify(v));
+  const inLogin = lit('login.js');
+  assert.equal(inLogin.length, 1, 'login.js has exactly one combined literal');
+  const src = inLogin[0];
+  const re = new RegExp(src.slice(1, -1));
+  // render.js builds the same set from two literals: the approval one and the activity one.
+  const rsrc = fs.readFileSync(path.join(dir, 'render.js'), 'utf8');
+  assert.ok(rsrc.includes('/^#approval=([A-Za-z0-9_-]{1,128})$/'));
+  assert.ok(rsrc.includes('/^#turn=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/'));
+  assert.ok(rsrc.includes("hash === '#activity'"));
+  assert.ok(src.includes('approval=[A-Za-z0-9_-]{1,128}') && src.includes('|activity|turn=') && src.includes('{8}-') && src.includes('{12}'));
+  const corpus = [
+    '#approval=abc-123_X', '#approval=' + 'a'.repeat(128), '#approval=' + 'a'.repeat(129), '#approval=', '#approval=a/b', '#approval=a b',
+    '#approval=abc\n', '#other=abc', '', '#', '#activity', '#Activity', '#activity\n', '#activity#activity', '#activity=1', '#activity ',
+    '#turn=' + UUID, '#turn=' + UUID.toUpperCase(), '#turn=' + UUID.slice(1), '#turn=' + UUID + '0', '#turn=' + UUID + 'x',
+    '#turn=' + UUID + '&x=1', '#turn=' + UUID + '\n', '#turn=' + UUID + '#turn=' + UUID, '#turn=', '#turn=' + UUID.replace(/-/g, ''),
+    '#activity#turn=' + UUID, '#approval=x#activity', 'activity', 'turn=' + UUID,
+  ];
+  for (const v of corpus) {
+    assert.equal(re.test(v), R.deepLinkId(v) !== null || R.activityLinkId(v) !== null, JSON.stringify(v));
   }
 });

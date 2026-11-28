@@ -4,6 +4,7 @@
   'use strict';
   const R = window.KCARender;
   const L = window.KCARelist;
+  const A = window.KCAActivity;
   const $ = (id) => document.getElementById(id);
 
   const WAIT_202_MS = 30000;
@@ -47,9 +48,11 @@
     // Signing out ends the stream too; that is not an expiry.
     // Keep a deep link across the sign-in. (login.js restores it; its regex must stay in sync with R.deepLinkId.)
     const link = R.deepLinkId(location.hash);
-    if (link) {
+    const act = R.activityLinkId(location.hash);
+    const keep = link ? '#approval=' + link : act ? (act.view === 'list' ? '#activity' : '#turn=' + act.id) : null;
+    if (keep) {
       try {
-        sessionStorage.setItem('kca.deeplink', '#approval=' + link);
+        sessionStorage.setItem('kca.deeplink', keep);
       } catch (_) {
         /* storage unavailable: the link is lost, nothing else */
       }
@@ -867,16 +870,62 @@
     return li;
   }
 
+  const VIEWS = ['pending', 'history', 'activity'];
+
   function showView(name) {
+    const was = app.view;
     app.view = name;
-    const hist = name === 'history';
-    $('pending-view').hidden = hist;
-    $('history-view').hidden = !hist;
-    for (const [id, on] of [['tab-pending', !hist], ['tab-history', hist]]) {
-      $(id).setAttribute('aria-selected', String(on));
-      $(id).tabIndex = on ? 0 : -1;
+    for (const v of VIEWS) {
+      $(v + '-view').hidden = v !== name;
+      $('tab-' + v).setAttribute('aria-selected', String(v === name));
+      $('tab-' + v).tabIndex = v === name ? 0 : -1;
     }
-    if (hist) loadHistory(true);
+    if (was === 'activity' && name !== 'activity') A.hide();
+    if (name === 'history') loadHistory(true);
+  }
+
+  // The hash drives the Activity tab; `#approval=<id>` shows Pending and is handled by handleDeepLink.
+  function route() {
+    const hash = location.hash;
+    const act = R.activityLinkId(hash);
+    if (act) {
+      showView('activity');
+      A.show(act);
+      return;
+    }
+    if (hash.startsWith('#turn=')) {
+      // A turn link with a bad id is "not found", without a request.
+      showView('activity');
+      A.show({ view: 'turn', id: null });
+      return;
+    }
+    if (R.deepLinkId(hash)) {
+      if (app.view !== 'pending') showView('pending');
+      if (app.ready) handleDeepLink();
+      return;
+    }
+    // No route: leaving the Activity tab by the back button shows Pending again.
+    if (app.view === 'activity') showView('pending');
+  }
+
+  function clearHash() {
+    try {
+      history.replaceState(null, '', location.pathname + location.search);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function pickTab(name) {
+    if (name === 'activity') {
+      if (location.hash === '#activity') {
+        showView('activity');
+        A.show({ view: 'list' });
+      } else location.hash = '#activity';
+      return;
+    }
+    clearHash();
+    showView(name);
   }
 
   // ---- start --------------------------------------------------------------------------------
@@ -906,17 +955,15 @@
     app.expiresAt = r.body.session_expires_at;
     $('me').textContent = S(app.me);
     $('session-end').textContent = 'session ends ' + fmtClock(app.expiresAt);
-    window.addEventListener('hashchange', () => {
-      if (app.ready) handleDeepLink();
-    });
+    A.init({ expired: () => goLogin(true) });
+    window.addEventListener('hashchange', route);
     $('logout').addEventListener('click', logout);
-    $('tab-pending').addEventListener('click', () => showView('pending'));
-    $('tab-history').addEventListener('click', () => showView('history'));
-    for (const id of ['tab-pending', 'tab-history']) {
-      $(id).addEventListener('keydown', (e) => {
+    for (const v of VIEWS) $('tab-' + v).addEventListener('click', () => pickTab(v));
+    for (const v of VIEWS) {
+      $('tab-' + v).addEventListener('keydown', (e) => {
         if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-          const next = id === 'tab-pending' ? 'history' : 'pending';
-          showView(next);
+          const next = VIEWS[(VIEWS.indexOf(v) + (e.key === 'ArrowRight' ? 1 : VIEWS.length - 1)) % VIEWS.length];
+          pickTab(next);
           $('tab-' + next).focus();
         }
       });
@@ -934,6 +981,7 @@
     setInterval(tick, 1000);
     tick();
     connect();
+    route();
   }
 
   start();

@@ -378,15 +378,36 @@
   }
 
   // The approval id of a `#approval=<id>` fragment, or null. Only [A-Za-z0-9_-]{1,128} is accepted.
-  // login.js repeats this regex (login.html loads only login.js): keep the two in sync; a unit test checks it.
+  // login.js repeats these fragments as one regex with `#activity` and `#turn=<uuid>` (login.html loads only login.js):
+  // keep them in sync; a unit test checks it.
   function deepLinkId(hash) {
     const m = /^#approval=([A-Za-z0-9_-]{1,128})$/.exec(typeof hash === 'string' ? hash : '');
     return m ? m[1] : null;
   }
 
+  // The activity routes: `#activity` (the list) or `#turn=<uuid>` (canonical 36-character form, any case; the id comes
+  // back lowercased). Anything else, including trailing characters and doubled fragments, is null.
+  function activityLinkId(hash) {
+    if (hash === '#activity') return { view: 'list' };
+    const m = /^#turn=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/.exec(typeof hash === 'string' ? hash : '');
+    return m ? { view: 'turn', id: m[1].toLowerCase() } : null;
+  }
+
+  // The render tree of arguments text (activity detail), built from the wire text: never JSON.parse for display.
+  function analyzeText(text) {
+    try {
+      if (typeof text !== 'string') return { ok: false, error: 'not text' };
+      return { ok: true, analysis: analyzeRaw(rawParse(text)) };
+    } catch (e) {
+      return { ok: false, error: String(e && e.message ? e.message : e) };
+    }
+  }
+
   return {
     resolutionText,
     deepLinkId,
+    activityLinkId,
+    analyzeText,
     sourceText,
     runText,
     clip,
