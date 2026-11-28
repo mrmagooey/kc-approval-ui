@@ -615,3 +615,11 @@ test('model_events_without_model_call_are_not_lost', () => {
   B.apply(b, ev('model.finished', { input_tokens: 1, output_tokens: 1 }, 3));
   assert.equal(b.entries.filter((e) => e.kind === 'model').length, 3);
 });
+
+test('approval_resolved_keeps_the_state_word', () => {
+  const b = run([
+    ev('approval.pending', { tool: 'x__y', approval_id: 'ap-1' }, 1),
+    ev('approval.resolved', { tool: 'x__y', approval_id: 'ap-1', state: 'expired' }, 2),
+  ]);
+  assert.equal(byId(b, 'a:ap-1').state, 'expired');
+});

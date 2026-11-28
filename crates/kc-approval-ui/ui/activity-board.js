@@ -302,6 +302,8 @@
       }
       e.status = ev.state === 'approved' ? 'ok' : 'block';
       e.endedAt = ctx.at;
+      const state = str(ev.state, 40);
+      if (state) e.state = state;
       refreshParked(b);
     },
 
