@@ -257,6 +257,40 @@ impl Upstream {
         Ok((status, read_capped(resp, "post").await?))
     }
 
+    /// Like `post_json`, for a PUT.
+    pub async fn put_json(
+        &self,
+        token: &SecretString,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(StatusCode, Bytes), UpstreamError> {
+        let resp = self
+            .req(reqwest::Method::PUT, path, token)?
+            .header(reqwest::header::ACCEPT, "application/json")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| log_err("put", e))?;
+        let status = resp.status();
+        Ok((status, read_capped(resp, "put").await?))
+    }
+
+    /// Like `get_json`, for a DELETE. An empty 204 body is `Ok(empty)`.
+    pub async fn delete(
+        &self,
+        token: &SecretString,
+        path: &str,
+    ) -> Result<(StatusCode, Bytes), UpstreamError> {
+        let resp = self
+            .req(reqwest::Method::DELETE, path, token)?
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|e| log_err("delete", e))?;
+        let status = resp.status();
+        Ok((status, read_capped(resp, "delete").await?))
+    }
+
     /// Opens `GET /v1/approvals/events`. Non-200 answers (401, 429 `too_many_streams`, ...) are
     /// errors; the stream ends at EOF, on a transport error or on an oversized event. There is no
     /// total timeout.

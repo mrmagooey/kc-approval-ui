@@ -23,6 +23,8 @@ use crate::upstream::Upstream;
 use crate::{activity, api};
 
 pub const BODY_LIMIT: usize = 16 * 1024;
+/// The body limit of the tools registry write routes (a manifest may carry a large schema).
+pub const TOOLS_BODY_LIMIT: usize = 1024 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CSP: &str = "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
@@ -189,13 +191,22 @@ pub fn router_with_timeout(state: AppState, limit: Duration) -> Router {
         auth::routes()
             .merge(api::routes())
             .merge(activity::routes()),
+        Router::new(),
         limit,
     )
 }
 
 /// The router with extra routes merged in and an explicit timeout. The 16 KiB body limit wraps the
-/// request body itself and covers every route, so it holds whichever extractor a handler uses.
-pub(crate) fn build(state: AppState, extra: Router<AppState>, limit: Duration) -> Router {
+/// request body itself and covers every static route and `extra`, so it holds whichever extractor
+/// a handler uses. `wide` carries its own 1 MiB limit; each router keeps its own layer through the
+/// merge, so a GET in `extra` and a PUT in `wide` may share a path. The shared layers (timeout,
+/// origin, headers, access log) wrap both, and the origin check runs before either limit.
+pub(crate) fn build(
+    state: AppState,
+    extra: Router<AppState>,
+    wide: Router<AppState>,
+    limit: Duration,
+) -> Router {
     let origin: Arc<str> = Arc::from(state.config.public_origin_str.as_str());
     let secure = state.config.secure;
     Router::new()
@@ -229,6 +240,7 @@ pub(crate) fn build(state: AppState, extra: Router<AppState>, limit: Duration) -
         )
         .merge(extra)
         .layer(RequestBodyLimitLayer::new(BODY_LIMIT))
+        .merge(wide.layer(RequestBodyLimitLayer::new(TOOLS_BODY_LIMIT)))
         .layer(middleware::from_fn_with_state(limit, timeout))
         .layer(middleware::from_fn_with_state(
             origin,
@@ -435,13 +447,37 @@ mod tests {
             .route("/api/activity/events/x", get(slow))
             .route("/slow", get(slow))
             .route("/auth/slow", get(slow))
+            .route("/api/shared/:n", get(|| async { "got" }))
+    }
+
+    fn wide() -> Router<AppState> {
+        use axum::routing::{post, put};
+        async fn raw(req: Request) -> StatusCode {
+            match axum::body::to_bytes(req.into_body(), usize::MAX).await {
+                Ok(_) => StatusCode::OK,
+                Err(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            }
+        }
+        Router::new()
+            .route("/api/wide", post(raw))
+            .route("/api/shared/:n", put(raw).delete(raw))
     }
 
     fn test_router(limit: Duration) -> Router {
-        build(state("https://a.example.com"), extra(), limit)
+        build(state("https://a.example.com"), extra(), wide(), limit)
     }
 
     async fn post_body(path: &str, n: usize, chunked: bool) -> StatusCode {
+        send_body("POST", path, n, chunked, Some("https://a.example.com")).await
+    }
+
+    async fn send_body(
+        method: &str,
+        path: &str,
+        n: usize,
+        chunked: bool,
+        origin: Option<&str>,
+    ) -> StatusCode {
         let body = if chunked {
             let half = Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'a'; n / 2]));
             let rest = Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![b'a'; n - n / 2]));
@@ -449,16 +485,85 @@ mod tests {
         } else {
             Body::from(vec![b'a'; n])
         };
+        let mut b = HttpRequest::builder().method(method).uri(path);
+        if let Some(o) = origin {
+            b = b.header("origin", o);
+        }
         test_router(REQUEST_TIMEOUT)
-            .oneshot(
-                HttpRequest::post(path)
-                    .header("origin", "https://a.example.com")
-                    .body(body)
-                    .unwrap(),
-            )
+            .oneshot(b.body(body).unwrap())
             .await
             .unwrap()
             .status()
+    }
+
+    #[tokio::test]
+    async fn wide_route_takes_one_mib_and_the_rest_stay_at_16_kib() {
+        for chunked in [false, true] {
+            assert_eq!(
+                post_body("/api/wide", TOOLS_BODY_LIMIT, chunked).await,
+                200,
+                "wide at limit, chunked={chunked}"
+            );
+            assert_eq!(
+                post_body("/api/wide", TOOLS_BODY_LIMIT + 1, chunked).await,
+                413,
+                "wide over limit, chunked={chunked}"
+            );
+            for path in ["/api/raw", "/api/bytes"] {
+                assert_eq!(
+                    post_body(path, BODY_LIMIT + 1, chunked).await,
+                    413,
+                    "{path} chunked={chunked}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_path_merges_get_and_put_with_their_own_limits() {
+        let o = Some("https://a.example.com");
+        let r = test_router(REQUEST_TIMEOUT)
+            .oneshot(
+                HttpRequest::get("/api/shared/x")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            send_body("PUT", "/api/shared/x", 17 * 1024, false, o).await,
+            200
+        );
+        assert_eq!(
+            send_body("DELETE", "/api/shared/x", 17 * 1024, true, o).await,
+            200
+        );
+        assert_eq!(
+            send_body("PUT", "/api/shared/x", TOOLS_BODY_LIMIT + 1, false, o).await,
+            413
+        );
+        assert_eq!(
+            send_body("PUT", "/api/shared/x", TOOLS_BODY_LIMIT + 1, true, o).await,
+            413
+        );
+        assert_eq!(post_body("/api/raw", 17 * 1024, false).await, 413);
+    }
+
+    #[tokio::test]
+    async fn origin_is_checked_before_the_body_limit() {
+        let r = test_router(REQUEST_TIMEOUT)
+            .oneshot(
+                HttpRequest::put("/api/shared/x")
+                    .header("content-length", (2 * TOOLS_BODY_LIMIT).to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
+        let b = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&b).contains("origin_mismatch"));
     }
 
     #[tokio::test]
