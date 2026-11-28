@@ -350,6 +350,10 @@ async fn get_returns_ordered_events_with_epoch_ids() {
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
     assert_eq!(evs[0]["kind"], "turn.started");
     assert_eq!(evs[0]["turn"]["turn_id"], t);
+    // turn.started carries the summary as it was at creation; the GET summary is current.
+    assert_eq!(evs[0]["turn"]["model_calls"], 0);
+    assert_eq!(evs[0]["turn"]["open_tools"], 0);
+    assert_eq!(evs[0]["turn"]["level"], "detail");
     assert_eq!(evs[1]["turn_id"], t);
     assert!(evs[1]["at"].as_str().unwrap().ends_with('Z'));
     let s = &v["turn"];
@@ -742,4 +746,37 @@ async fn raw_data_is_sent_verbatim_on_the_stream() {
     assert_eq!(fr.event, "model.started");
     assert_eq!(fr.data, "not json");
     assert!(fr.id.is_some());
+}
+
+#[tokio::test]
+async fn conversation_kind_and_unowned_turns() {
+    let (f, a, _b, _c) = setup().await;
+    let t = turn(&f, json!({"owner": "alice", "conversation_kind": "group"})).await;
+    let (_, v) = get(&f, &a, &format!("/v1/activity/turns/{t}")).await;
+    assert_eq!(v["turn"]["conversation_kind"], "group");
+    assert_eq!(v["events"][0]["turn"]["conversation_kind"], "group");
+    let t2 = turn(&f, json!({"owner": "alice"})).await;
+    let (_, v) = get(&f, &a, &format!("/v1/activity/turns/{t2}")).await;
+    assert_eq!(v["turn"]["conversation_kind"], "unknown");
+    let (st, _) = ctl_raw(
+        &f,
+        "activity_create_turn",
+        json!({"owner": "alice", "conversation_kind": "dm"}),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // owner: null is an unowned turn: invisible until a level is granted.
+    let t3 = turn(&f, json!({"owner": null})).await;
+    let (st, _) = get(&f, &a, &format!("/v1/activity/turns/{t3}")).await;
+    assert_eq!(st, 404);
+    ctl(
+        &f,
+        "activity_set_level",
+        json!({"turn_id": t3, "user": "alice", "level": "status"}),
+    )
+    .await;
+    let (st, v) = get(&f, &a, &format!("/v1/activity/turns/{t3}")).await;
+    assert_eq!(st, 200);
+    assert!(v["turn"]["owner"].is_null());
 }

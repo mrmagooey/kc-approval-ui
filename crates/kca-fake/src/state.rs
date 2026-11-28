@@ -110,6 +110,8 @@ pub struct ActTurn {
     pub id: Uuid,
     pub owner: Uuid,
     pub summary: Value,
+    /// The summary as it was when the turn opened (what `turn.started` carries).
+    pub opened: Value,
     pub events: Vec<StoredEvent>,
     pub dropped: u64,
     /// Level per user; the owner defaults to `detail`, anyone else without an entry cannot see the turn.

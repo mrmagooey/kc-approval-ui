@@ -97,7 +97,10 @@ pub fn project_event(turn: &ActTurn, reader: Uuid, level: &str, ev: &Value) -> V
         }
     }
     if e["kind"] == "turn.started" {
-        e["turn"] = project_summary(turn, level);
+        // The summary as it was when the turn opened, not the current one.
+        let mut opened = turn.opened.clone();
+        opened["level"] = json!(level);
+        e["turn"] = opened;
     }
     e
 }

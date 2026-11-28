@@ -23,7 +23,7 @@
 //! | `GET /control/stream_count` | | `{count}` open streams |
 //! | `GET /control/logout_count` | | `{count}` successful `/admin/logout` calls |
 //! | `POST /control/idp` | `{next_error?: "authorize"\|"token"\|"", wrong_nonce?: bool, default_sub?, exp_in_secs?: i64}`; `next_error` and `wrong_nonce` are one-shot; `exp_in_secs` (default 300, may be negative) is sticky | `{}` |
-//! | `POST /control/activity_create_turn` | `{owner: username, kind?, channel_instance?, conversation_ref?, conversation_id?: uuid, parent_turn_id?, run?: {id, profile, mode}, level?: "status"\|"detail", window?, model?}`: opens an activity turn (running) and publishes `turn.started`; `level` is the owner's level (default detail), `window` is `context_window_tokens` (default 200000), `conversation_id` defaults to a fresh UUID | `{turn_id}` |
+//! | `POST /control/activity_create_turn` | `{owner: username\|null, kind?, conversation_kind?: "direct"\|"group"\|"unknown" (default unknown), channel_instance?, conversation_ref?, conversation_id?: uuid, parent_turn_id?, run?: {id, profile, mode}, level?: "status"\|"detail", window?, model?}`: opens an activity turn (running) and publishes `turn.started`, which carries the summary as it was at creation (the GET and snapshot summaries stay current); `owner: null` makes an unowned turn only a granted user (`activity_set_level`) can see; `level` is the owner's level (default detail), `window` is `context_window_tokens` (default 200000), `conversation_id` defaults to a fresh UUID | `{turn_id}` |
 //! | `POST /control/activity_publish` | `{turn_id, event: {kind, run_id?, ...fields}, raw_data?}`: stores and broadcasts an event; the fake adds `id` (`<epoch>-<seq>`), `turn_id`, `at` and updates the summary (`model.finished` adds `model_calls`/tokens/`last_input_tokens`, `tool.started`/`tool.finished` move `open_tools`, `approval.pending`/`approval.resolved` move `pending_approvals`). `raw_data` (test-only) is sent as the SSE `data:` instead of the JSON, to exercise non-JSON relay; 404 unknown turn, 400 bad event | `{id}` |
 //! | `POST /control/activity_end_turn` | `{turn_id, outcome}`: outcome one of completed, failed, refused, cancelled, timed_out; publishes `turn.ended`; 409 when already ended | `{}` |
 //! | `POST /control/activity_evict` | `{turn_id}`: removes the turn and broadcasts `turn.evicted` to everyone who could see it | `{}` |
@@ -477,8 +477,9 @@ fn level_ok(l: &str) -> bool {
 
 #[derive(Deserialize)]
 struct ActCreate {
-    owner: String,
+    owner: Option<String>,
     kind: Option<String>,
+    conversation_kind: Option<String>,
     channel_instance: Option<String>,
     conversation_ref: Option<String>,
     conversation_id: Option<String>,
@@ -504,9 +505,21 @@ async fn act_create_turn(State(s): S, Json(b): Json<ActCreate>) -> Response {
     {
         return fail(StatusCode::BAD_REQUEST, "parent_turn_id is not a UUID");
     }
+    let ckind = b.conversation_kind.unwrap_or_else(|| "unknown".into());
+    if !matches!(ckind.as_str(), "direct" | "group" | "unknown") {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "conversation_kind must be direct, group or unknown",
+        );
+    }
     let mut g = s.lock();
-    let Some(owner) = g.users.iter().find(|u| u.username == b.owner).map(|u| u.id) else {
-        return fail(StatusCode::NOT_FOUND, "unknown owner");
+    // `owner: null` is a turn nobody owns (only users granted a level see it).
+    let owner = match &b.owner {
+        None => Uuid::nil(),
+        Some(name) => match g.users.iter().find(|u| &u.username == name) {
+            Some(u) => u.id,
+            None => return fail(StatusCode::NOT_FOUND, "unknown owner"),
+        },
     };
     let id = Uuid::new_v4();
     let level = b.level.unwrap_or_else(|| "detail".into());
@@ -515,7 +528,7 @@ async fn act_create_turn(State(s): S, Json(b): Json<ActCreate>) -> Response {
         "parent_turn_id": b.parent_turn_id, "run": b.run,
         "channel_instance": b.channel_instance.unwrap_or_else(|| "web-1".into()),
         "conversation_id": conv, "conversation_ref": b.conversation_ref.unwrap_or_else(|| "room-1".into()),
-        "conversation_kind": "unknown", "owner": b.owner,
+        "conversation_kind": ckind, "owner": b.owner,
         "model": b.model.unwrap_or_else(|| "fake-model".into()),
         "state": "running", "outcome": null,
         "started_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -523,13 +536,19 @@ async fn act_create_turn(State(s): S, Json(b): Json<ActCreate>) -> Response {
         "context_window_tokens": b.window.unwrap_or(200_000), "last_input_tokens": null,
         "open_tools": 0, "pending_approvals": 0, "dropped": 0, "level": level,
     });
+    let b_levels = if b.owner.is_some() {
+        [(owner, level)].into()
+    } else {
+        Default::default()
+    };
     g.activity.turns.push(ActTurn {
         id,
         owner,
         summary: summary.clone(),
+        opened: summary.clone(),
         events: vec![],
         dropped: 0,
-        level_by_user: [(owner, level)].into(),
+        level_by_user: b_levels,
     });
     match publish_locked(
         &s,
