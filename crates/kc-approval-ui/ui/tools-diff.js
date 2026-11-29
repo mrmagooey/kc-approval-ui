@@ -61,8 +61,9 @@
     return notes;
   }
 
-  // serde_json's default recursion limit, which core's JSON extractor uses: deeper drafts are refused here.
-  const MAX_DEPTH = 128;
+  // serde_json accepts 127 levels of nesting (its default recursion limit is 128); the BFF wraps the manifest in a
+  // {manifest: ...} envelope, which takes one, so a draft may nest 126 levels. Deeper drafts are refused here.
+  const MAX_DEPTH = 126;
 
   // Walks the wire-faithful tree iteratively: nesting beyond MAX_DEPTH, the first duplicate member name and the first
   // number lexeme that would not survive JSON.parse and JSON.stringify (non-finite, or an integer beyond +-(2^53 - 1)).

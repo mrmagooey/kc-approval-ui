@@ -349,9 +349,10 @@ async fn put_tool(
     if status.is_server_error() {
         return ApiError::upstream_outcome_unknown().into_response();
     }
-    if !status.is_success() {
+    if status.is_client_error() {
         return ApiError::from_upstream(status, &ubytes).into_response();
     }
+    // Only 200/201 mean the write was applied; any other 1xx/2xx/3xx answer leaves the outcome unknown.
     let Some(Value::Object(mut obj)) = (status == StatusCode::OK || status == StatusCode::CREATED)
         .then(|| serde_json::from_slice::<Value>(&ubytes).ok())
         .flatten()
@@ -408,7 +409,11 @@ async fn delete_tool(
         Ok((status, _)) if status.is_server_error() => {
             ApiError::upstream_outcome_unknown().into_response()
         }
-        Ok((status, b)) => ApiError::from_upstream(status, &b).into_response(),
+        Ok((status, b)) if status.is_client_error() => {
+            ApiError::from_upstream(status, &b).into_response()
+        }
+        // Any other answer (200, 202, 3xx...) is not the expected 204: the delete may or may not have happened.
+        Ok(_) => ApiError::upstream_outcome_unknown().into_response(),
     }
 }
 

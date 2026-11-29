@@ -249,7 +249,7 @@ and get core's 403 on save.
 - **Re-pin image** is the structured action (change only the image digest). The **JSON editor** is the secondary action for
   everything else and is deliberately raw: a **structured full-manifest form is not provided**.
 - **Review before save.** Every save (edit, re-pin, create) goes through a review step with a semantic diff against what the
-  tool was when you opened it, and sensitive changes need an explicit acknowledgement before Save is enabled.
+  tool was when you opened it, and every save needs an explicit acknowledgement ("I reviewed these changes") before Save is enabled.
 - **Etag and the residual race.** Opening a tool returns an etag (the SHA-256 of the exact manifest bytes core served). A
   save sends it back; the BFF re-reads the tool and refuses with `edit_conflict` when it changed. Core has no conditional
   write, so a change by another writer in the instant between the BFF's check and its write is overwritten (last write wins
@@ -258,7 +258,7 @@ and get core's 403 on save.
   been saved": reload before retrying.
 - **Image digests are advisory only.** The UI checks that an image looks like `repo@sha256:<64 hex>`; it does not resolve
   tags, pull the image, or verify provenance or signatures.
-- **Limits.** A manifest may be at most 1 MiB; the list shows 50 tools per page; a name over 64 characters is listed but not
+- **Limits.** A save request (the whole `{manifest, etag}` body) may be at most 1 MiB; the list shows 50 tools per page; a name over 64 characters is listed but not
   manageable. Tool names are `^[a-z0-9_]{1,64}$`.
 - **Audit.** kubeclaw logs admin writes against the signing-in account (the user's own, never a shared one).
 
@@ -295,7 +295,7 @@ and get core's 403 on save.
   retried every 60 s. The header shows "polling".
 - **Activity streams.** One stream per open Activity tab (a turn view or the list), counted against core's 4 streams per
   principal; over the cap the tab polls every 3 s and retries the stream every 60 s.
-- **Request bodies.** 16 KiB everywhere, except `PUT /api/tools/:name`, which takes 1 MiB (a manifest).
+- **Request bodies.** 16 KiB everywhere, except `PUT /api/tools/:name`, which takes 1 MiB (the whole `{manifest, etag}` body).
 - **Tabs.** At most 16 open tabs per user; the 17th gets `429 too_many_tabs`.
 - **Sessions.** A session lasts a fixed 1 hour from login, with no renewal (it matches KubeClaw's), and a user has at most
   5 sessions (a 6th signs the oldest out).
@@ -315,11 +315,11 @@ All routes need a session. `GET /api/me`, `GET /api/approvals`, `GET /api/approv
 (SSE; ids must be UUIDs, else 400 `invalid_conversation` or 404 `not_found`). The tool registry is reached through
 `GET /api/tools?limit=&cursor=`, `GET /api/tools/:name` (the manifest plus its `etag`), `PUT /api/tools/:name` (body
 `{manifest, etag}`; `etag: null` creates, 201; 200 on update) and `DELETE /api/tools/:name?etag=` (204). Their own codes are
-`invalid_limit`, `invalid_cursor`, `name_mismatch`, `edit_conflict`, `gone`, `exists` and `bad_request`; a write whose
+`invalid_limit`, `invalid_cursor`, `not_found`, `name_mismatch`, `edit_conflict`, `gone`, `exists` and `bad_request`; a write whose
 outcome is unknown is a 502 `upstream_outcome_unknown` ("the change may or may not have been applied"), an ended session a
 401 `session_expired`, and an oversize `PUT` body a 413 with an empty body; core's 403 and validation errors pass through.
-Upstream statuses (200, 201, 202, 204, 404, 409, 400, 403,
-429) pass through; error bodies are reduced to `{code, message, state?, field?}`; an unreachable coordinator is a 502
+Upstream statuses (200, 201, 404, 409, 400, 403,
+429) pass through (204 only for a delete); error bodies are reduced to `{code, message, state?, field?}`; an unreachable coordinator is a 502
 `upstream_unavailable`. `GET /healthz` is unauthenticated and used by the probes.
 
 ## Tests

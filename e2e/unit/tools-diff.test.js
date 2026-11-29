@@ -245,11 +245,10 @@ test('skeleton_has_the_seven_required_members', () => {
 test('parse_draft_bounds_nesting_depth', () => {
   const m = { kind: 'create' };
   const nest = (levels) => '{"name":"t","a":' + '['.repeat(levels - 1) + ']'.repeat(levels - 1) + '}'; // root object is level 1
-  assert.equal(D.parseDraft(nest(128), m).ok, true);
-  assert.deepEqual(D.parseDraft(nest(129), m), { ok: false, error: 'Too deeply nested (max 128 levels)' });
+  assert.equal(D.parseDraft(nest(126), m).ok, true);
+  assert.deepEqual(D.parseDraft(nest(127), m), { ok: false, error: 'Too deeply nested (max 126 levels)' });
   const huge = '{"name":"t","a":' + '['.repeat(200000) + ']'.repeat(200000) + '}';
-  const r = D.parseDraft(huge, m);
-  assert.equal(r.ok, false);
+  assert.deepEqual(D.parseDraft(huge, m), { ok: false, error: 'Too deeply nested (max 126 levels)' });
 });
 
 test('parse_draft_keeps_fractional_precision_loss_as_the_stored_double', () => {

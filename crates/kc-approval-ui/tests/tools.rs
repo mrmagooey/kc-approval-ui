@@ -624,7 +624,7 @@ async fn core_400_passes_through_with_message_and_field() {
         let (st, v) = put_json(&e, &c, name, json!({"manifest": m, "etag": null})).await;
         assert_eq!((st, code_of(&v)), (400, "bad_request"), "{v}");
         assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
-        assert!(v["field"].is_string(), "{field}: {v}");
+        assert_eq!(v["field"], field, "{v}");
     }
     let mut tag_only = manifest("alpha");
     tag_only["image"] = json!("registry.invalid/alpha:latest");
@@ -1073,6 +1073,11 @@ async fn write_stub(mode: &'static str) -> String {
                 axum::Json(json!({"code": "unavailable", "message": "busy"})),
             )
                 .into_response(),
+            "200" | "202" | "302" => (
+                axum::http::StatusCode::from_u16(mode.parse().unwrap()).unwrap(),
+                axum::Json(json!({"name": "x", "image": "i"})),
+            )
+                .into_response(),
             _ => {
                 let s = futures::stream::iter(vec![
                     Ok(bytes::Bytes::from_static(b"{\"na")),
@@ -1140,4 +1145,101 @@ async fn a_write_that_fails_after_it_was_sent_is_outcome_unknown_not_unavailable
             );
         }
     }
+}
+
+#[tokio::test]
+async fn an_unexpected_success_or_redirect_status_to_a_write_is_outcome_unknown() {
+    let tag = hex(b"{\"name\":\"x\",\"image\":\"i\"}");
+    // (mode, put?) : PUT is applied only on 200/201, DELETE only on 204.
+    for (mode, is_put) in [("202", true), ("302", true), ("200", false), ("202", false)] {
+        let e = env(Opts {
+            admin_url: Some(write_stub(mode).await),
+            ..Opts::default()
+        })
+        .await;
+        let (c, _) = e.login("alice", "pw").await;
+        let (st, v) = if is_put {
+            let m = json!({"name": "x", "image": "i"});
+            put_json(&e, &c, "x", json!({"manifest": m, "etag": tag})).await
+        } else {
+            del(&e, &c, "x", &tag).await
+        };
+        assert_eq!(
+            (st, code_of(&v)),
+            (502, "upstream_outcome_unknown"),
+            "{mode} put={is_put}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_compare_get_blocks_the_write() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice", "admin").await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let et = etag(&e, &c, "alpha").await;
+    let before = stats(&e).await;
+    let mut m = manifest("alpha");
+    m["description"] = json!("changed");
+    for is_put in [true, false] {
+        e.ctl(
+            "fail_next",
+            json!({"path": "/admin/registry/tools/alpha", "method": "GET", "status": 500}),
+        )
+        .await;
+        let (st, _) = if is_put {
+            put_json(&e, &c, "alpha", json!({"manifest": m, "etag": et})).await
+        } else {
+            del(&e, &c, "alpha", &et).await
+        };
+        assert_eq!(st, 500, "put={is_put}");
+        let (_, puts, deletes) = stats(&e).await;
+        assert_eq!((puts, deletes), (before.1, before.2), "put={is_put}");
+    }
+    assert_eq!(
+        json_get(&e, &c, "/api/tools/alpha").await.1["manifest"]["description"],
+        "the alpha tool"
+    );
+
+    // An unreachable coordinator: the compare cannot happen, so the write is refused as unavailable.
+    let dead = env(Opts {
+        admin_url: Some("http://127.0.0.1:1".into()),
+        ..Opts::default()
+    })
+    .await;
+    let (id, _) = dead.state.sessions.create(
+        uuid::Uuid::new_v4(),
+        "alice",
+        kc_approval_ui::secret::SecretString::new("t"),
+    );
+    let cookie = format!("kca_session={}", id.as_str());
+    let (st, v) = put_json(&dead, &cookie, "alpha", json!({"manifest": m, "etag": et})).await;
+    assert_eq!((st, code_of(&v)), (502, "upstream_unavailable"));
+    let (st, v) = del(&dead, &cookie, "alpha", &et).await;
+    assert_eq!((st, code_of(&v)), (502, "upstream_unavailable"));
+}
+
+#[tokio::test]
+async fn unauthenticated_writes_are_401_and_touch_nothing() {
+    let e = env(Opts::default()).await;
+    seed(&e, vec![manifest("alpha")]).await;
+    let before = e.tools_stats().await;
+    let r = e
+        .http
+        .put(e.url("/api/tools/alpha"))
+        .header("origin", &e.origin)
+        .json(&json!({"manifest": manifest("alpha"), "etag": null}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = e
+        .http
+        .delete(e.url("/api/tools/alpha?etag=abc"))
+        .header("origin", &e.origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(e.tools_stats().await, before);
 }
