@@ -254,7 +254,8 @@ and get core's 403 on save.
   save sends it back; the BFF re-reads the tool and refuses with `edit_conflict` when it changed. Core has no conditional
   write, so a change by another writer in the instant between the BFF's check and its write is overwritten (last write wins
   in that window), and the etag returned after a save may reflect another writer's save. Outcomes where the answer was lost
-  (a timeout, a broken connection) are shown as "may or may not have been saved": reload before retrying.
+  (a timeout, a broken connection, an unusable answer; code `upstream_outcome_unknown`, 502) are shown as "may or may not have
+  been saved": reload before retrying.
 - **Image digests are advisory only.** The UI checks that an image looks like `repo@sha256:<64 hex>`; it does not resolve
   tags, pull the image, or verify provenance or signatures.
 - **Limits.** A manifest may be at most 1 MiB; the list shows 50 tools per page; a name over 64 characters is listed but not
@@ -314,8 +315,10 @@ All routes need a session. `GET /api/me`, `GET /api/approvals`, `GET /api/approv
 (SSE; ids must be UUIDs, else 400 `invalid_conversation` or 404 `not_found`). The tool registry is reached through
 `GET /api/tools?limit=&cursor=`, `GET /api/tools/:name` (the manifest plus its `etag`), `PUT /api/tools/:name` (body
 `{manifest, etag}`; `etag: null` creates, 201; 200 on update) and `DELETE /api/tools/:name?etag=` (204). Their own codes are
-`invalid_limit`, `invalid_cursor`, `name_mismatch`, `edit_conflict`, `gone`, `exists` and `bad_request`; core's 403 and
-validation errors pass through. Upstream statuses (200, 202, 404, 409, 400,
+`invalid_limit`, `invalid_cursor`, `name_mismatch`, `edit_conflict`, `gone`, `exists` and `bad_request`; a write whose
+outcome is unknown is a 502 `upstream_outcome_unknown` ("the change may or may not have been applied"), an ended session a
+401 `session_expired`, and an oversize `PUT` body a 413 with an empty body; core's 403 and validation errors pass through.
+Upstream statuses (200, 201, 202, 204, 404, 409, 400, 403,
 429) pass through; error bodies are reduced to `{code, message, state?, field?}`; an unreachable coordinator is a 502
 `upstream_unavailable`. `GET /healthz` is unauthenticated and used by the probes.
 

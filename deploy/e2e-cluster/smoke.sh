@@ -386,7 +386,7 @@ tools_expect() { # WHAT GOT WANT
 }
 
 tools_scenario() {
-  local jar_admin="$WORK/jar-tools-admin" jar_ro="$WORK/jar-tools-ro" c e1 e2 e3 sha1 sha2 img1 img2 grant_tag ro_pw
+  local ro_exists jar_admin="$WORK/jar-tools-admin" jar_ro="$WORK/jar-tools-ro" c e1 e2 e3 sha1 sha2 img1 img2 grant_tag ro_pw
   # 1. the admin account signs in through the UI
   ui_login "$ADMIN" "$ADMIN_PW" "$jar_admin"
   c="$(ui_call "$jar_admin" GET /api/tools)"; tools_expect "GET /api/tools as $ADMIN" "$c" 200
@@ -431,10 +431,14 @@ tools_scenario() {
 
   # 5. a read-only user: lists and reads, but core refuses the write (403)
   ro_pw="$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')"
-  if ! printf '%s\n' "$ro_pw" | KUBECLAW_ADMIN_TOKEN="$ADMIN_TOKEN" "$ADMINCLI" --url "$ADMIN_ADDR" user create --username "$TOOLS_RO_USER" --password-stdin \
-      >"$WORK/ro-create.log" 2>&1; then
-    grep -qi 'already exists' "$WORK/ro-create.log" || die "tools: user create $TOOLS_RO_USER failed: $(cat "$WORK/ro-create.log")"
-  fi
+  # The user stays between runs (core answers 409 "taken" on a second create): create it only when absent.
+  ro_exists="$(psql_scalar "SELECT count(*) FROM \"user\" WHERE username = '$TOOLS_RO_USER'")" || die "tools: looking up $TOOLS_RO_USER failed"
+  case "$ro_exists" in
+    0) printf '%s\n' "$ro_pw" | KUBECLAW_ADMIN_TOKEN="$ADMIN_TOKEN" "$ADMINCLI" --url "$ADMIN_ADDR" user create --username "$TOOLS_RO_USER" --password-stdin \
+         >"$WORK/ro-create.log" 2>&1 || die "tools: user create $TOOLS_RO_USER failed: $(cat "$WORK/ro-create.log")" ;;
+    1) ;;
+    *) die "tools: unexpected user count '$ro_exists' for $TOOLS_RO_USER" ;;
+  esac
   printf '%s\n' "$ro_pw" | KUBECLAW_ADMIN_TOKEN="$ADMIN_TOKEN" "$ADMINCLI" --url "$ADMIN_ADDR" user set-password --username "$TOOLS_RO_USER" \
     >"$WORK/ro-password.log" 2>&1 || die "tools: user set-password for $TOOLS_RO_USER failed: $(cat "$WORK/ro-password.log")"
   # The grant as core's test helper grant() does it (admin_registry.rs:46): role, role_permission (read, admin:tools), role_binding
@@ -446,10 +450,14 @@ tools_scenario() {
     SELECT id, 'user', (SELECT id::text FROM \"user\" WHERE username = '$TOOLS_RO_USER') FROM r")" || die "tools: granting admin:tools read to $TOOLS_RO_USER failed"
   [ "$grant_tag" = "INSERT 0 1" ] || die "tools: the grant statement answered '$grant_tag', want 'INSERT 0 1'"
   ui_login "$TOOLS_RO_USER" "$ro_pw" "$jar_ro"
-  c="$(ui_call "$jar_ro" GET /api/tools)"; tools_expect "GET /api/tools as $TOOLS_RO_USER" "$c" 200
+  c="$(ui_call "$jar_ro" GET "/api/tools?limit=200")"; tools_expect "GET /api/tools?limit=200 as $TOOLS_RO_USER" "$c" 200
   grep -q "\"$TOOL\"" "$WORK/out.json" || die "tools: the read-only user's list does not contain $TOOL"
+  c="$(ui_call "$jar_ro" GET "/api/tools/$TOOL")"; tools_expect "GET /api/tools/$TOOL as $TOOLS_RO_USER" "$c" 200
   put_body "$WORK/put-ro.json" "$WORK/served-manifest.json" - "$e3"
   c="$(ui_call "$jar_ro" PUT "/api/tools/$TOOL" "$WORK/put-ro.json")"; tools_expect "PUT as the read-only user" "$c" 403
+  grep -q '"manifest"' "$WORK/out.json" && die "tools: the 403 body for the read-only user contains a manifest"
+  c="$(ui_call "$jar_admin" GET "/api/tools/$TOOL")"; tools_expect "GET after the refused write" "$c" 200
+  [ "$(jfield "$WORK/out.json" 'o.etag')" = "$e3" ] || die "tools: the etag changed after the read-only user's refused write"
   log "PASS tools: the read-only user lists the tool and gets 403 on a write"
   ui_call "$jar_ro" POST /auth/logout >/dev/null
 
