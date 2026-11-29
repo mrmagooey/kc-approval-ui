@@ -2,7 +2,7 @@
 //!
 //! | endpoint | body | answers |
 //! |---|---|---|
-//! | `POST /control/add_user` | `{username?, password?, sub?}`: `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>` | `{user_id, username}` |
+//! | `POST /control/add_user` | `{username?, password?, sub?, tools_grant?, volumes_admin?}`: `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>`; `tools_grant` is the user's grant on `admin:tools`, `"none"` (default), `"read"` or `"admin"` (else 400); `volumes_admin` (default false) is whether the user holds `admin:volumes` | `{user_id, username}` |
 //! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, rationale?, announced?, turn_id?, channel_instance?, conversation_ref?, agent_run?, parked?}`; `agent_run` is `{id, profile, mode}` and, with `parked`, is served as `agent_run` and `parked` (left out when absent, like a turn's own call); `rationale` is a string or an explicit `null`, and is left out of every JSON when not given (an older core); `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
 //! | `POST /control/set_announced` | `{id, announced}`: sets the `announced` member (every approval JSON has it, default false; `create_approval` also takes an optional `announced`); 404 unknown. Sends a reset event so clients re-list | `{}` |
 //! | `POST /control/set_rationale` | `{id, rationale?}`: replaces a pending approval's rationale as `create_approval` takes it (a string, an explicit `null`, or absent to omit the member from every later JSON, like an older core); 404 unknown, 409 not pending. Events are not sent; follow with `emit_reset` to make clients re-list | `{}` |
@@ -15,8 +15,19 @@
 //! | `POST /control/set_keepalive` | `{ms}` for streams opened from now on (default 15000) | `{}` |
 //! | `POST /control/set_stream_delay` | `{ms}`: event stream requests answer after this delay (default 0) | `{}` |
 //! | `GET /control/stream_requests` | | `{count}` event stream requests received, answered or not |
-//! | `POST /control/fail_next` | `{path, status, code?, message?, body?, retry_after?, bare?}`: queues one failure (FIFO per path) for the next request to that exact path. `status` is 400..=599. `bare` gives an empty body; `body` replaces the JSON body; else `{code (default injected_failure), message}`; `retry_after` (secs) sets `Retry-After` | `{}` |
+//! | `POST /control/fail_next` | `{path, status, code?, message?, body?, retry_after?, bare?, method?, skip?}`: queues one failure (FIFO per path) for the next request to that exact path. `method` (exact HTTP method; absent = any) restricts the entry to that method: per path the first entry whose method matches is the one considered, other methods pass untouched. `skip` (default 0) is how many matching requests pass before the failure is delivered. `status` is 400..=599. `bare` gives an empty body; `body` replaces the JSON body; else `{code (default injected_failure), message}`; `retry_after` (secs) sets `Retry-After` | `{}` |
 //! | `GET /control/injected_count` | | `{count}` failures delivered from the `fail_next` queues |
+//! | `POST /control/set_tools_grant` | `{username, grant: "none"\|"read"\|"admin"}`: the user's grant on `admin:tools`, live; 404 unknown user, 400 bad grant | `{}` |
+//! | `POST /control/set_bare_403` | `{on: bool}`: every 403 of the tools routes (grant and volumes refusals) has an empty body | `{}` |
+//! | `POST /control/tools_seed` | `{manifests: [..]}`: stores each manifest verbatim (no validation, so invalid images or long names can be seeded), upsert by its string `name`; 400 when one has none | `{}` |
+//! | `GET /control/tools` | | `{tools: [..]}` the stored manifests as seeded or PUT (not normalised), sorted by name |
+//! | `POST /control/tools_set_referenced` | `{name, referenced: bool}`: while referenced, `DELETE` of that tool answers 409 `conflict` (the name need not exist) | `{}` |
+//! | `GET /control/tools_stats` | | `{gets, lists, puts, deletes}` requests that passed the grant check, per route kind (a 403 does not count; a PUT counts whether or not validation then fails) |
+//! | `POST /control/tools_mutate` | `{name, patch}`: shallow merge of the patch members into the stored manifest, a `null` member removes it; 404 unknown | `{}` |
+//! | `POST /control/tools_remove` | `{name}`: removes the stored tool; 404 unknown | `{}` |
+//! | `POST /control/tools_set_get_delay` | `{ms}`: a tools list or detail `GET` sleeps this long after the grant check and the stats, before it reads the store (default 0) | `{}` |
+//! | `POST /control/tools_set_put_delay` | `{ms}`: a tools `PUT` sleeps this long after the grant check and the stats, before it is processed (default 0) | `{}` |
+//! | `POST /control/tools_set_warnings` | `{warnings?: [..]}`: every successful tools `PUT` answers exactly this `warnings` member (any JSON values, no clipping, so hostile or oversized text can be tested); absent or `null` restores the default | `{}` |
 //! | `POST /control/set_oidc_disabled` | `{disabled: bool}`: `type: oidc` then answers 501 `admin_oidc_disabled` | `{}` |
 //! | `POST /control/set_login_throttle` | `{after_failures, retry_after_secs}`: after that many consecutive failed logins for a username, `/authenticate` answers 429 `login_throttled` + `Retry-After` until the window passes; a success clears the count; `after_failures: 0` turns it off | `{}` |
 //! | `POST /control/emit_reset` | `{}`: every open stream sends `reset` and closes | `{}` |
@@ -52,6 +63,7 @@ use crate::activity::{publish_locked, viewers, DETAIL_FIELDS};
 use crate::state::{
     canonical_digest, new_epoch, ActEv, ActTurn, Approval, Ev, Injected, Shared, User,
 };
+use crate::tools::ToolsGrant;
 
 type S = State<Arc<Shared>>;
 
@@ -72,6 +84,29 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/control/stream_requests", get(stream_requests))
         .route("/control/injected_count", get(injected_count))
         .route("/control/fail_next", post(fail_next))
+        .route("/control/set_tools_grant", post(crate::tools::set_grant))
+        .route("/control/set_bare_403", post(crate::tools::set_bare_403))
+        .route("/control/tools_seed", post(crate::tools::seed))
+        .route("/control/tools", get(crate::tools::stored))
+        .route(
+            "/control/tools_set_referenced",
+            post(crate::tools::set_referenced),
+        )
+        .route("/control/tools_stats", get(crate::tools::stats))
+        .route("/control/tools_mutate", post(crate::tools::mutate))
+        .route("/control/tools_remove", post(crate::tools::remove))
+        .route(
+            "/control/tools_set_get_delay",
+            post(crate::tools::set_get_delay),
+        )
+        .route(
+            "/control/tools_set_put_delay",
+            post(crate::tools::set_put_delay),
+        )
+        .route(
+            "/control/tools_set_warnings",
+            post(crate::tools::set_warnings),
+        )
         .route("/control/set_oidc_disabled", post(set_oidc_disabled))
         .route("/control/set_login_throttle", post(set_login_throttle))
         .route("/control/emit_reset", post(emit_reset))
@@ -109,6 +144,9 @@ struct AddUser {
     username: Option<String>,
     password: Option<String>,
     sub: Option<String>,
+    tools_grant: Option<String>,
+    #[serde(default)]
+    volumes_admin: bool,
 }
 
 async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
@@ -116,6 +154,16 @@ async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
         (Some(u), _) => u,
         (None, Some(sub)) => format!("oidc:{}:{sub}", s.idp_url),
         (None, None) => return fail(StatusCode::BAD_REQUEST, "username or sub is required"),
+    };
+    let Some(tools_grant) = b
+        .tools_grant
+        .as_deref()
+        .map_or(Some(ToolsGrant::None), ToolsGrant::parse)
+    else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "tools_grant must be none, read or admin",
+        );
     };
     let mut g = s.lock();
     let id = Uuid::new_v4();
@@ -125,6 +173,8 @@ async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
         username: username.clone(),
         password: b.password,
         sub: b.sub,
+        tools_grant,
+        volumes_admin: b.volumes_admin,
     });
     Json(json!({"user_id": id, "username": username})).into_response()
 }
@@ -375,6 +425,9 @@ struct FailNext {
     retry_after: Option<u64>,
     #[serde(default)]
     bare: bool,
+    method: Option<String>,
+    #[serde(default)]
+    skip: usize,
 }
 
 async fn fail_next(State(s): S, Json(b): Json<FailNext>) -> Response {
@@ -394,6 +447,8 @@ async fn fail_next(State(s): S, Json(b): Json<FailNext>) -> Response {
             body: b.body,
             retry_after: b.retry_after,
             bare: b.bare,
+            method: b.method,
+            skip: b.skip,
         });
     ok()
 }

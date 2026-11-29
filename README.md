@@ -36,7 +36,7 @@ clear message.
 | Variable | Default | Meaning |
 |---|---|---|
 | `KCA_BIND` | `0.0.0.0:8080` | Listen address (`ip:port`). |
-| `KCA_PUBLIC_ORIGIN` | required | The exact external origin: `scheme://host[:port]`, no path, query, fragment or credentials. Every POST must carry this `Origin`; the OIDC `redirect_uri` is this plus `/auth/oidc/callback`. |
+| `KCA_PUBLIC_ORIGIN` | required | The exact external origin: `scheme://host[:port]`, no path, query, fragment or credentials. Every state-changing request (POST, PUT, DELETE) must carry this `Origin`; the OIDC `redirect_uri` is this plus `/auth/oidc/callback`. |
 | `KCA_ALLOW_INSECURE_HTTP` | `false` | `true` allows an `http://` `KCA_PUBLIC_ORIGIN` on a non-loopback host (see the security notes). `true` or `false` only. |
 | `KCA_TRUSTED_PROXY_HOPS` | `0` | Number of trusted proxies in front. With N > 0 the client IP (for the login limiter) is the N-th `X-Forwarded-For` entry from the right. |
 | `KCA_COORDINATOR_ADMIN_URL` | required | The coordinator admin listener, `http` or `https`, e.g. `https://coordinator.kubeclaw.svc:9002`. |
@@ -196,8 +196,16 @@ audit rows. On exit it resets the flag and deletes the fixture's conversations; 
 `kubectl` call is pinned with `--context kubeclaw-e2e` (the script never changes your current context), and it refuses to run
 against `kubeclaw-local`, or any profile other than kubeclaw-e2e unless `KCA_SMOKE_PROFILE` is set.
 
+When the coordinator serves `/admin/registry/tools` (401 without a token; a 404 prints a skip message and the rest still runs),
+the smoke also drives the Tools tab's BFF routes with `curl`: it signs in as `approval-admin` through the UI, creates a
+throwaway tool `kca_smoke_<hex>` (image `registry.invalid/kca-smoke@sha256:...`), checks that a round trip keeps the etag,
+re-pins it and gets 409 `edit_conflict` on the stale etag, checks that the read-only user `kca-smoke-tools-ro` can list but
+gets 403 on a write, and deletes the tool (204, then 404). **It writes** that tool, the user `kca-smoke-tools-ro` (random
+password, never printed) and the role `kca-smoke-tools-read` with its `admin:tools` read permission and its binding. **On
+exit it removes** the tool and the role; the user stays, with no grants.
+
 The UI reaches the coordinator's 9002 forward through `deploy/e2e-cluster/token-tap.js`, a pass-through proxy that records only
-the session token of the UI's `POST /authenticate`, so the logout check can use the UI's own token. `KCA_SMOKE_NO_TAP=1`
+the session token of the UI's `POST /authenticate`, so the logout check can use the UI's own token (copied right after the Playwright run, before the tools scenario signs in again). `KCA_SMOKE_NO_TAP=1`
 connects directly and skips that check.
 
 ## Activity tab
@@ -229,6 +237,31 @@ opened with `#turn=<id>`; an approval row links to the Pending card (`#approval=
 
 The map style is ported from lot-map (MIT, Aleksei Volodin), see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
+## Tools tab
+
+The Tools tab manages kubeclaw's **tool registry**: the list of tools, each one's manifest and its container image (pinned
+by digest). It manages tools only, nothing else in the registry. It goes through core's `/admin/registry/tools*` API with
+the signed-in user's own session, so **authorization is core's**: `admin:tools` read to see tools, `admin:tools` admin to
+create, change or delete them, and `admin:volumes` as well when a change widens the tool's volumes. A user without read
+access does not see the tab. The UI adds no permission checks of its own: **read-only users still see the edit controls**
+and get core's 403 on save.
+
+- **Re-pin image** is the structured action (change only the image digest). The **JSON editor** is the secondary action for
+  everything else and is deliberately raw: a **structured full-manifest form is not provided**.
+- **Review before save.** Every save (edit, re-pin, create) goes through a review step with a semantic diff against what the
+  tool was when you opened it, and every save needs an explicit acknowledgement ("I reviewed these changes") before Save is enabled.
+- **Etag and the residual race.** Opening a tool returns an etag (the SHA-256 of the exact manifest bytes core served). A
+  save sends it back; the BFF re-reads the tool and refuses with `edit_conflict` when it changed. Core has no conditional
+  write, so a change by another writer in the instant between the BFF's check and its write is overwritten (last write wins
+  in that window), and the etag returned after a save may reflect another writer's save. Outcomes where the answer was lost
+  (a timeout, a broken connection, an unusable answer; code `upstream_outcome_unknown`, 502) are shown as "may or may not have
+  been saved": reload before retrying.
+- **Image digests are advisory only.** The UI checks that an image looks like `repo@sha256:<64 hex>`; it does not resolve
+  tags, pull the image, or verify provenance or signatures.
+- **Limits.** A save request (the whole `{manifest, etag}` body) may be at most 1 MiB; the list shows 50 tools per page; a name over 64 characters is listed but not
+  manageable. Tool names are `^[a-z0-9_]{1,64}$`.
+- **Audit.** kubeclaw logs admin writes against the signing-in account (the user's own, never a shared one).
+
 ## Security notes
 
 - **Network reach.** The `kubeclaw.io/admin-client: "true"` label gives the pod network reach to the *whole* admin API
@@ -239,7 +272,7 @@ The map style is ported from lot-map (MIT, Aleksei Volodin), see [THIRD_PARTY_NO
 - **Tokens stay server-side.** Sessions are held in memory, keyed by a 256-bit random id, in a `HttpOnly`,
   `SameSite=Lax` cookie (`__Host-kca_session`, `Secure`, on https origins; `kca_session` on http). The OIDC login-state
   cookie is `__Host-kca_login` on https, `kca_login` on http.
-- **Request checks.** Every POST needs `Origin` equal to `KCA_PUBLIC_ORIGIN` (missing or `null` is 403) and, when present,
+- **Request checks.** Every state-changing request (POST, PUT, DELETE) needs `Origin` equal to `KCA_PUBLIC_ORIGIN` (missing or `null` is 403) and, when present,
   `Sec-Fetch-Site: same-origin`. Responses carry a strict CSP, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy:
   no-referrer`, `Cache-Control: no-store` on HTML and `/api/*`, and HSTS on https origins. There are no CORS headers.
 - **Untrusted text.** Tool arguments and reasons are rendered with `textContent`, control, bidi and zero-width characters
@@ -262,6 +295,7 @@ The map style is ported from lot-map (MIT, Aleksei Volodin), see [THIRD_PARTY_NO
   retried every 60 s. The header shows "polling".
 - **Activity streams.** One stream per open Activity tab (a turn view or the list), counted against core's 4 streams per
   principal; over the cap the tab polls every 3 s and retries the stream every 60 s.
+- **Request bodies.** 16 KiB everywhere, except `PUT /api/tools/:name`, which takes 1 MiB (the whole `{manifest, etag}` body).
 - **Tabs.** At most 16 open tabs per user; the 17th gets `429 too_many_tabs`.
 - **Sessions.** A session lasts a fixed 1 hour from login, with no renewal (it matches KubeClaw's), and a user has at most
   5 sessions (a 6th signs the oldest out).
@@ -278,17 +312,24 @@ Decisions made through this UI are decisions made through KubeClaw's user API, s
 All routes need a session. `GET /api/me`, `GET /api/approvals`, `GET /api/approvals/:id`,
 `POST /api/approvals/:id/decision` and `GET /api/events` (Server-Sent Events); the activity hub passes through at
 `GET /api/activity/turns?conversation=&limit=`, `GET /api/activity/turns/:turn_id` and `GET /api/activity/events?turn=`
-(SSE; ids must be UUIDs, else 400 `invalid_conversation` or 404 `not_found`). Upstream statuses (200, 202, 404, 409, 400,
-429) pass through; error bodies are reduced to `{code, message, state?, field?}`; an unreachable coordinator is a 502
+(SSE; ids must be UUIDs, else 400 `invalid_conversation` or 404 `not_found`). The tool registry is reached through
+`GET /api/tools?limit=&cursor=`, `GET /api/tools/:name` (the manifest plus its `etag`), `PUT /api/tools/:name` (body
+`{manifest, etag}`; `etag: null` creates, 201; 200 on update) and `DELETE /api/tools/:name?etag=` (204). Their own codes are
+`invalid_limit`, `invalid_cursor`, `not_found`, `name_mismatch`, `edit_conflict`, `gone`, `exists` and `bad_request`; a write whose
+outcome is unknown is a 502 `upstream_outcome_unknown` ("the change may or may not have been applied"), an ended session a
+401 `session_expired`, and an oversize `PUT` body a 413 with an empty body; core's 403 and validation errors pass through.
+Upstream statuses (200, 201, 404, 409, 400, 403,
+429) pass through (204 only for a delete); error bodies are reduced to `{code, message, state?, field?}`; an unreachable coordinator is a 502
 `upstream_unavailable`. `GET /healthz` is unauthenticated and used by the probes.
 
 ## Tests
 
 ```sh
 cargo test --workspace                       # unit and integration tests, against the in-process kca-fake
-cd e2e && npm ci && npm run unit                         # Node unit tests of the activity modules
-cd e2e && npx playwright test --project=fake             # browser end-to-end against the real binary and kca-fake (incl. activity.spec.js)
+cd e2e && npm ci && npm run unit                         # Node unit tests of the activity and tools modules (incl. e2e/unit/tools-diff.test.js)
+cd e2e && npx playwright test --project=fake             # browser end-to-end against the real binary and kca-fake (incl. activity.spec.js and tools.spec.js)
 ```
 
 `crates/kca-fake` is a contract-faithful fake of the coordinator admin API plus a fake OIDC IdP, with control endpoints
-for tests. The Playwright `baseURL` must equal `KCA_PUBLIC_ORIGIN` exactly.
+for tests (its registry tools endpoints and controls are in `crates/kca-fake/src/control.rs`). The BFF's tools routes are
+covered by `crates/kc-approval-ui/tests/tools.rs`. The Playwright `baseURL` must equal `KCA_PUBLIC_ORIGIN` exactly.

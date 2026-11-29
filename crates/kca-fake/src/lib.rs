@@ -1,5 +1,5 @@
 //! `kca-fake`: a contract-faithful fake of kubeclaw's coordinator admin API (`/authenticate`, `/admin/whoami`,
-//! `/admin/logout`, `/v1/approvals*`, `/v1/activity*`) and of an OIDC IdP, plus a JSON control surface for tests.
+//! `/admin/logout`, `/v1/approvals*`, `/v1/activity*`, `/admin/registry/tools*`) and of an OIDC IdP, plus a JSON control surface for tests.
 //!
 //! Three listeners on ephemeral ports: `admin_url` (the coordinator), `idp_url` (the IdP) and `control`
 //! (`/control/*`, never part of the product surface).
@@ -10,6 +10,7 @@ mod control;
 mod idp;
 mod json;
 mod state;
+mod tools;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

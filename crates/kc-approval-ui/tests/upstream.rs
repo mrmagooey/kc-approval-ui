@@ -178,6 +178,82 @@ async fn get_and_post_pass_every_status_through() {
 }
 
 #[tokio::test]
+async fn put_json_and_delete_pass_every_status_through() {
+    let (f, up) = setup().await;
+    ctl(
+        &f,
+        "add_user",
+        json!({"username": "alice", "password": "pw", "tools_grant": "admin"}),
+    )
+    .await;
+    ctl(
+        &f,
+        "add_user",
+        json!({"username": "bob", "password": "pw", "tools_grant": "none"}),
+    )
+    .await;
+    let t = up.authenticate_local("alice", &pw("pw")).await.unwrap();
+    let bob = up.authenticate_local("bob", &pw("pw")).await.unwrap();
+    let manifest = json!({
+        "name": "x",
+        "image": format!("registry.example/tool@sha256:{}", "a".repeat(64)),
+        "description": "d",
+        "args_json_schema": {"type": "object"},
+        "credentials": [],
+        "timeout_seconds": 30,
+        "needs_workspace": false,
+    });
+    let path = "/admin/registry/tools/x";
+
+    let (s, b) = up.put_json(&t, path, &manifest).await.unwrap();
+    assert_eq!(s, StatusCode::CREATED);
+    let got: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(got["name"], "x");
+    let (s, _) = up.put_json(&t, path, &manifest).await.unwrap();
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, _) = up.put_json(&bob, path, &manifest).await.unwrap();
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = up.delete(&bob, path).await.unwrap();
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, b) = up.delete(&t, path).await.unwrap();
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(b.is_empty());
+    let (s, b) = up.delete(&t, path).await.unwrap();
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let j: Value = serde_json::from_slice(&b).unwrap();
+    assert!(j.get("code").is_some(), "core's body passes raw: {j}");
+
+    ctl(
+        &f,
+        "fail_next",
+        json!({"path": path, "status": 500, "body": {"code": "boom", "message": "raw"}, "method": "PUT"}),
+    )
+    .await;
+    let (s, b) = up.put_json(&t, path, &manifest).await.unwrap();
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    let j: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(j["code"], "boom");
+
+    let cfg = Config::from_vars(|k| match k {
+        "KCA_PUBLIC_ORIGIN" => Some("http://127.0.0.1:1".into()),
+        "KCA_COORDINATOR_ADMIN_URL" => Some("http://127.0.0.1:1".into()),
+        _ => None,
+    })
+    .unwrap();
+    let dead = Upstream::new(&cfg).unwrap();
+    assert_eq!(
+        dead.put_json(&t, path, &manifest).await.unwrap_err(),
+        UpstreamError::Unavailable
+    );
+    assert_eq!(
+        dead.delete(&t, path).await.unwrap_err(),
+        UpstreamError::Unavailable
+    );
+}
+
+#[tokio::test]
 async fn events_stream_snapshot_then_live_events_and_typed_refusals() {
     let (f, up) = setup().await;
     ctl(

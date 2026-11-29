@@ -60,18 +60,40 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/activity/turns", get(crate::activity::list))
         .route("/v1/activity/turns/:turn_id", get(crate::activity::get_one))
         .route("/v1/activity/events", get(crate::activity::events))
+        .route("/admin/registry/tools", get(crate::tools::list))
+        .route(
+            "/admin/registry/tools/:name",
+            get(crate::tools::get_one)
+                .put(crate::tools::put)
+                .delete(crate::tools::delete),
+        )
         .layer(middleware::from_fn_with_state(shared.clone(), fail_next))
         .with_state(shared)
 }
 
-/// `/control/fail_next`: the next request to that exact path answers the queued failure instead.
+/// `/control/fail_next`: the next request to that exact path (and method, when the entry names one) answers the queued
+/// failure instead. Per path, the first entry whose method matches is the one considered; while its `skip` is above
+/// zero a matching request passes through and the entry's `skip` drops by one.
 async fn fail_next(State(s): S, req: Request, next: Next) -> Response {
     let hit = {
         let mut g = s.lock();
-        g.fail_next
-            .get_mut(req.uri().path())
-            .and_then(|q| (!q.is_empty()).then(|| q.remove(0)))
-            .inspect(|_| g.injected_count += 1)
+        let method = req.method().as_str().to_string();
+        let taken = g.fail_next.get_mut(req.uri().path()).and_then(|q| {
+            let i = q.iter().position(|f| {
+                f.method
+                    .as_deref()
+                    .is_none_or(|m| m.eq_ignore_ascii_case(&method))
+            })?;
+            if q[i].skip > 0 {
+                q[i].skip -= 1;
+                return None;
+            }
+            Some(q.remove(i))
+        });
+        if taken.is_some() {
+            g.injected_count += 1;
+        }
+        taken
     };
     let Some(f) = hit else {
         return next.run(req).await;

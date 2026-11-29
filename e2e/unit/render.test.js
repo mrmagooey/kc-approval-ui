@@ -407,6 +407,17 @@ test('activityLinkId accepts #activity and #turn=<uuid> only', () => {
   }
 });
 
+test('toolsLinkId table', () => {
+  assert.deepEqual(R.toolsLinkId('#tools'), { view: 'list' });
+  assert.deepEqual(R.toolsLinkId('#tool=a'), { view: 'tool', name: 'a' });
+  assert.deepEqual(R.toolsLinkId('#tool=x_1'), { view: 'tool', name: 'x_1' });
+  assert.deepEqual(R.toolsLinkId('#tool=' + 'a'.repeat(64)), { view: 'tool', name: 'a'.repeat(64) });
+  for (const v of ['#tool=', '#tool=A', '#tool=a-b', '#tool=' + 'a'.repeat(65), '#tools ', '#tools#tools', '#tool=a#tool=b', '#tool=a\n',
+    '#tools=1', 'tools', '', '#', '#Tools', null, undefined, 5, {}]) {
+    assert.equal(R.toolsLinkId(v), null, JSON.stringify(v));
+  }
+});
+
 test('analyzeText builds the wire-faithful tree and never uses JSON.parse for display', () => {
   const ok = R.analyzeText('{"a":1,"a":2,"b":["x",null]}');
   assert.equal(ok.ok, true);
@@ -440,14 +451,18 @@ test('login.js and render.js agree on the deep link regex', () => {
   assert.ok(rsrc.includes('/^#turn=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/'));
   assert.ok(rsrc.includes("hash === '#activity'"));
   assert.ok(src.includes('approval=[A-Za-z0-9_-]{1,128}') && src.includes('|activity|turn=') && src.includes('{8}-') && src.includes('{12}'));
+  assert.ok(src.includes('|tools|tool=[a-z0-9_]{1,64}'));
+  assert.ok(rsrc.includes("hash === '#tools'") && rsrc.includes('/^#tool=([a-z0-9_]{1,64})$/'));
   const corpus = [
     '#approval=abc-123_X', '#approval=' + 'a'.repeat(128), '#approval=' + 'a'.repeat(129), '#approval=', '#approval=a/b', '#approval=a b',
     '#approval=abc\n', '#other=abc', '', '#', '#activity', '#Activity', '#activity\n', '#activity#activity', '#activity=1', '#activity ',
     '#turn=' + UUID, '#turn=' + UUID.toUpperCase(), '#turn=' + UUID.slice(1), '#turn=' + UUID + '0', '#turn=' + UUID + 'x',
     '#turn=' + UUID + '&x=1', '#turn=' + UUID + '\n', '#turn=' + UUID + '#turn=' + UUID, '#turn=', '#turn=' + UUID.replace(/-/g, ''),
     '#activity#turn=' + UUID, '#approval=x#activity', 'activity', 'turn=' + UUID,
+    '#tools', '#tool=a', '#tool=x_1', '#tool=' + 'a'.repeat(64), '#tool=', '#tool=A', '#tool=a-b', '#tool=' + 'a'.repeat(65), '#tools ',
+    '#tools#tools', '#tool=a#tool=b', '#tool=a\n', '#tools=1', 'tools',
   ];
   for (const v of corpus) {
-    assert.equal(re.test(v), R.deepLinkId(v) !== null || R.activityLinkId(v) !== null, JSON.stringify(v));
+    assert.equal(re.test(v), R.deepLinkId(v) !== null || R.activityLinkId(v) !== null || R.toolsLinkId(v) !== null, JSON.stringify(v));
   }
 });

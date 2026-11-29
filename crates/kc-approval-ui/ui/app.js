@@ -5,6 +5,7 @@
   const R = window.KCARender;
   const L = window.KCARelist;
   const A = window.KCAActivity;
+  const T = window.KCATools;
   const $ = (id) => document.getElementById(id);
 
   const WAIT_202_MS = 30000;
@@ -25,6 +26,7 @@
     loggingOut: false,
     probing: false,
     view: 'pending',
+    tools: { access: 'unknown' }, // 'unknown' until the probe answers, then 'yes' or 'no' (no keeps the tab hidden)
     history: { filter: 'all', cursor: null, loading: false, gen: 0, userMore: 0 },
   };
 
@@ -46,11 +48,23 @@
     app.leaving = true;
     if (app.es) app.es.close();
     A.hide();
+    T.hide();
     // Signing out ends the stream too; that is not an expiry.
     // Keep a deep link across the sign-in. (login.js restores it; its regex must stay in sync with R.deepLinkId.)
     const link = R.deepLinkId(location.hash);
     const act = R.activityLinkId(location.hash);
-    const keep = link ? '#approval=' + link : act ? (act.view === 'list' ? '#activity' : '#turn=' + act.id) : null;
+    const tl = R.toolsLinkId(location.hash);
+    const keep = link
+      ? '#approval=' + link
+      : act
+        ? act.view === 'list'
+          ? '#activity'
+          : '#turn=' + act.id
+        : tl
+          ? tl.view === 'list'
+            ? '#tools'
+            : '#tool=' + tl.name
+          : null;
     if (keep) {
       try {
         sessionStorage.setItem('kca.deeplink', keep);
@@ -871,7 +885,10 @@
     return li;
   }
 
-  const VIEWS = ['pending', 'history', 'activity'];
+  const VIEWS = ['pending', 'history', 'activity', 'tools'];
+
+  // The tabs a keyboard user can reach: the Tools tab is skipped while it is hidden.
+  const visibleViews = () => VIEWS.filter((v) => !$('tab-' + v).hidden);
 
   function showView(name) {
     const was = app.view;
@@ -882,6 +899,7 @@
       $('tab-' + v).tabIndex = v === name ? 0 : -1;
     }
     if (was === 'activity' && name !== 'activity') A.hide();
+    if (was === 'tools' && name !== 'tools') T.hide();
     if (name === 'history') loadHistory(true);
   }
 
@@ -902,13 +920,27 @@
       A.show({ view: 'turn', id: null });
       return;
     }
+    const tl = R.toolsLinkId(hash) || (hash.startsWith('#tool=') ? { view: 'tool', name: null } : null);
+    if (tl) {
+      if (app.tools.access === 'no') {
+        if (app.view !== 'pending') showView('pending');
+        setLinkNotice('You do not have access to tools.');
+        return;
+      }
+      setLinkNotice('');
+      showView('tools');
+      // While the probe is running the panel says so; the probe's answer routes again.
+      if (app.tools.access === 'unknown') T.loading();
+      else T.show(tl);
+      return;
+    }
     if (R.deepLinkId(hash)) {
       if (app.view !== 'pending') showView('pending');
       if (app.ready) handleDeepLink();
       return;
     }
-    // No route: leaving the Activity tab by the back button shows Pending again.
-    if (app.view === 'activity') showView('pending');
+    // No route: leaving the Activity or Tools tab by the back button shows Pending again.
+    if (app.view === 'activity' || app.view === 'tools') showView('pending');
     // A hash that is not a link (any more) also drops a fetch still in flight for the previous approval link.
     if (app.ready) handleDeepLink();
   }
@@ -929,8 +961,24 @@
       } else location.hash = '#activity';
       return;
     }
+    if (name === 'tools') {
+      if (location.hash === '#tools') {
+        showView('tools');
+        T.show({ view: 'list' });
+      } else location.hash = '#tools';
+      return;
+    }
     clearHash();
     showView(name);
+  }
+
+  // One probe after sign-in decides whether the Tools tab exists at all.
+  async function probeTools() {
+    const result = await T.probe();
+    if (app.leaving) return;
+    app.tools.access = result === 'no' ? 'no' : 'yes';
+    $('tab-tools').hidden = result === 'no';
+    if (R.toolsLinkId(location.hash) || location.hash.startsWith('#tool=')) route();
   }
 
   // ---- start --------------------------------------------------------------------------------
@@ -961,13 +1009,24 @@
     $('me').textContent = S(app.me);
     $('session-end').textContent = 'session ends ' + fmtClock(app.expiresAt);
     A.init({ expired: () => goLogin(true) });
+    T.init({
+      expired: () => goLogin(true),
+      toast,
+      // A 403 after the probe said yes: the grant is gone; hide the tab as a probe 403 would.
+      denied: () => {
+        app.tools.access = 'no';
+        $('tab-tools').hidden = true;
+        route();
+      },
+    });
     window.addEventListener('hashchange', route);
     $('logout').addEventListener('click', logout);
     for (const v of VIEWS) $('tab-' + v).addEventListener('click', () => pickTab(v));
     for (const v of VIEWS) {
       $('tab-' + v).addEventListener('keydown', (e) => {
         if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
-          const next = VIEWS[(VIEWS.indexOf(v) + (e.key === 'ArrowRight' ? 1 : VIEWS.length - 1)) % VIEWS.length];
+          const vis = visibleViews();
+          const next = vis[(vis.indexOf(v) + (e.key === 'ArrowRight' ? 1 : vis.length - 1)) % vis.length];
           pickTab(next);
           $('tab-' + next).focus();
         }
@@ -986,6 +1045,7 @@
     setInterval(tick, 1000);
     tick();
     connect();
+    probeTools();
     route();
   }
 

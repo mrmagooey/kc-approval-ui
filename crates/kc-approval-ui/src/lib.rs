@@ -11,4 +11,5 @@ pub mod hub;
 pub mod limiter;
 pub mod secret;
 pub mod session;
+pub mod tools;
 pub mod upstream;

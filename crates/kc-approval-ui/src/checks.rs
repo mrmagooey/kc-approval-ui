@@ -87,6 +87,12 @@ mod tests {
             .route("/auth/logout", post(|| async { "ok" }))
             .route("/api/approvals/x/decision", post(|| async { "ok" }))
             .route("/api/me", get(|| async { "ok" }))
+            .route(
+                "/api/tools/x",
+                get(|| async { "ok" })
+                    .put(|| async { "ok" })
+                    .delete(|| async { "ok" }),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 Arc::<str>::from(ORIGIN),
                 require_same_origin_post,
@@ -125,6 +131,51 @@ mod tests {
             );
             assert_eq!(status("POST", uri, &[("origin", ORIGIN)]).await, 200);
         }
+    }
+
+    #[tokio::test]
+    async fn put_and_delete_origin_rules() {
+        let u = "/api/tools/x";
+        for m in ["PUT", "DELETE"] {
+            assert_eq!(status(m, u, &[]).await, 403, "{m} missing");
+            assert_eq!(status(m, u, &[("origin", "null")]).await, 403, "{m}");
+            assert_eq!(
+                status(m, u, &[("origin", "https://evil.example")]).await,
+                403,
+                "{m}"
+            );
+            assert_eq!(
+                status(m, u, &[("origin", "https://approve.example.com:8443")]).await,
+                403,
+                "{m}"
+            );
+            assert_eq!(status(m, u, &[("origin", ORIGIN)]).await, 200, "{m}");
+            let with = |s: &'static str| [("origin", ORIGIN), ("sec-fetch-site", s)];
+            assert_eq!(status(m, u, &with("same-origin")).await, 200, "{m}");
+            for s in ["cross-site", "same-site", "none"] {
+                assert_eq!(status(m, u, &with(s)).await, 403, "{m} {s}");
+            }
+            assert_eq!(
+                status(m, u, &[("origin", ORIGIN), ("origin", ORIGIN)]).await,
+                403,
+                "{m} dup origin"
+            );
+            assert_eq!(
+                status(
+                    m,
+                    u,
+                    &[
+                        ("origin", ORIGIN),
+                        ("sec-fetch-site", "same-origin"),
+                        ("sec-fetch-site", "same-origin")
+                    ]
+                )
+                .await,
+                403,
+                "{m} dup sec-fetch-site"
+            );
+        }
+        assert_eq!(status("GET", u, &[]).await, 200);
     }
 
     #[tokio::test]

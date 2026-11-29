@@ -378,7 +378,7 @@
   }
 
   // The approval id of a `#approval=<id>` fragment, or null. Only [A-Za-z0-9_-]{1,128} is accepted.
-  // login.js repeats these fragments as one regex with `#activity` and `#turn=<uuid>` (login.html loads only login.js):
+  // login.js repeats these fragments as one regex with `#activity`, `#turn=<uuid>`, `#tools` and `#tool=<name>` (login.html loads only login.js):
   // keep them in sync; a unit test checks it.
   function deepLinkId(hash) {
     const m = /^#approval=([A-Za-z0-9_-]{1,128})$/.exec(typeof hash === 'string' ? hash : '');
@@ -391,6 +391,13 @@
     if (hash === '#activity') return { view: 'list' };
     const m = /^#turn=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/.exec(typeof hash === 'string' ? hash : '');
     return m ? { view: 'turn', id: m[1].toLowerCase() } : null;
+  }
+
+  // The tools routes: `#tools` (the list) or `#tool=<name>` (a name matching [a-z0-9_]{1,64}). Anything else is null.
+  function toolsLinkId(hash) {
+    if (hash === '#tools') return { view: 'list' };
+    const m = /^#tool=([a-z0-9_]{1,64})$/.exec(typeof hash === 'string' ? hash : '');
+    return m ? { view: 'tool', name: m[1] } : null;
   }
 
   // The render tree of arguments text (activity detail), built from the wire text: never JSON.parse for display.
@@ -407,6 +414,7 @@
     resolutionText,
     deepLinkId,
     activityLinkId,
+    toolsLinkId,
     analyzeText,
     sourceText,
     runText,

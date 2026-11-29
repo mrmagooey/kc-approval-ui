@@ -57,6 +57,16 @@ impl ApiError {
         )
     }
 
+    /// A write whose outcome is not known: the request may have reached core before it failed or its answer was
+    /// unusable. Unlike `upstream_unavailable`, it does not promise that nothing was stored.
+    pub fn upstream_outcome_unknown() -> Self {
+        Self::new(
+            StatusCode::BAD_GATEWAY,
+            "upstream_outcome_unknown",
+            "kubeclaw did not give a usable answer; the change may or may not have been applied",
+        )
+    }
+
     pub fn session_expired() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,
