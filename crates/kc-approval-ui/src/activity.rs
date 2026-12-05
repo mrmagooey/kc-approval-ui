@@ -140,9 +140,15 @@ pub(crate) fn last_event_id(headers: &HeaderMap) -> Option<String> {
 
 /// The `id:` to relay: only stored kinds carry one (the parser's id is sticky, so a control
 /// event would otherwise inherit the previous event's), and only when it is well formed.
+#[cfg(test)]
 pub(crate) fn relay_id(name: &str, id: Option<&str>) -> Option<String> {
+    relay_id_in(&STORED, name, id)
+}
+
+/// `relay_id` for a stream with its own set of stored (numbered) kinds; a stream with none carries no `id:` at all.
+pub(crate) fn relay_id_in(stored: &[&str], name: &str, id: Option<&str>) -> Option<String> {
     let id = id?;
-    (STORED.contains(&name) && valid_id(id)).then(|| id.to_string())
+    (stored.contains(&name) && valid_id(id)).then(|| id.to_string())
 }
 
 async fn turns(State(st): State<AppState>, s: AuthedSession, RawQuery(q): RawQuery) -> Response {
@@ -201,12 +207,32 @@ async fn events(
         Some(q) => format!("/v1/activity/events?{q}"),
         None => "/v1/activity/events".to_string(),
     };
+    relay(
+        &st,
+        &s,
+        &path,
+        last_event_id(&headers).as_deref(),
+        &RELAYED,
+        &STORED,
+    )
+    .await
+}
+
+/// Relays the upstream event stream at `path` to one browser tab: only the events named in `relayed` are forwarded (an unknown
+/// name is dropped), and only the `stored` kinds may carry an `id:`. The tab ends with the session, the idle watchdog or a
+/// shutdown, and a 401 from upstream ends the session. Shared by the activity and the delegated approvals streams.
+pub(crate) async fn relay(
+    st: &AppState,
+    s: &AuthedSession,
+    path: &str,
+    last: Option<&str>,
+    relayed: &'static [&'static str],
+    stored: &'static [&'static str],
+) -> Response {
     let cfg = st.stream_cfg.clone();
-    let last = last_event_id(&headers);
     let connect = tokio::time::timeout(
         cfg.header_timeout,
-        st.upstream
-            .events_raw_at(&s.session.token, &path, last.as_deref()),
+        st.upstream.events_raw_at(&s.session.token, path, last),
     )
     .await;
     let mut up = match connect {
@@ -244,7 +270,7 @@ async fn events(
                     Some(StreamItem::Activity) => last_seen = Instant::now(),
                     Some(StreamItem::Event(e)) => {
                         last_seen = Instant::now();
-                        if !RELAYED.contains(&e.event.as_str()) {
+                        if !relayed.contains(&e.event.as_str()) {
                             continue;
                         }
                         if e.data.len() > MAX_EVENT_DATA {
@@ -258,7 +284,7 @@ async fn events(
                             yield Ok(sse("session_expired", "{}"));
                             break;
                         }
-                        let rid = relay_id(&e.event, e.id.as_deref());
+                        let rid = relay_id_in(stored, &e.event, e.id.as_deref());
                         yield Ok(event(&e.event, &e.data, &parsed, rid.as_deref()));
                     }
                 },

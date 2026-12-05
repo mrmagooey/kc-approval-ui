@@ -5,6 +5,7 @@ pub mod api;
 pub mod auth;
 pub mod checks;
 pub mod config;
+pub mod delegated;
 pub mod errors;
 pub mod http;
 pub mod hub;

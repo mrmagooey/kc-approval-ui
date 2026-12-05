@@ -178,6 +178,8 @@ pub struct Approval {
     pub parked: bool,
     /// The notice was delivered to the conversation.
     pub announced: bool,
+    /// `{id, username}` of the delegate who decided it (resolution `delegate`); the member is left out of the JSON when `None`.
+    pub decided_by: Option<Value>,
 }
 
 impl Approval {
@@ -195,6 +197,9 @@ impl Approval {
             "created_at": self.created_at, "expires_at": self.expires_at, "decided_at": self.decided_at,
             "announced": self.announced,
         });
+        if let Some(d) = &self.decided_by {
+            v["decided_by"] = d.clone();
+        }
         if let Some(r) = &self.rationale {
             v["rationale"] = json!(r);
         }
@@ -272,6 +277,9 @@ pub struct ToolsStats {
 
 pub struct Inner {
     pub users: Vec<User>,
+    /// Delegated access: grants, the switch that makes the routes unknown (an older core), the (delegate, tool) pairs whose
+    /// delegate holds no `invoke` on the tool, and the decisions recorded through the delegated decision route.
+    pub delegated: crate::delegated::DelegatedState,
     pub tokens: HashMap<String, TokenInfo>,
     pub approvals: Vec<Approval>,
     pub codes: HashMap<String, CodeInfo>,
@@ -325,6 +333,7 @@ impl Shared {
         Shared {
             inner: Mutex::new(Inner {
                 users: vec![],
+                delegated: Default::default(),
                 tokens: HashMap::new(),
                 approvals: vec![],
                 codes: HashMap::new(),

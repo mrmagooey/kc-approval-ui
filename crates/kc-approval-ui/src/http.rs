@@ -20,7 +20,7 @@ use crate::hub::{HubConfig, Hubs};
 use crate::limiter::{LoginLimiter, OidcStartLimiter};
 use crate::session::{Sessions, SESSION_TTL, SWEEP_INTERVAL};
 use crate::upstream::Upstream;
-use crate::{activity, api, tools};
+use crate::{activity, api, delegated, tools};
 
 pub const BODY_LIMIT: usize = 16 * 1024;
 /// The body limit of the tools registry write routes (a manifest may carry a large schema).
@@ -41,6 +41,7 @@ const ACTIVITY_MAP_JS: &str = include_str!("../ui/activity-map.js");
 const ACTIVITY_JS: &str = include_str!("../ui/activity.js");
 const TOOLS_DIFF_JS: &str = include_str!("../ui/tools-diff.js");
 const TOOLS_JS: &str = include_str!("../ui/tools.js");
+const DELEGATED_JS: &str = include_str!("../ui/delegated.js");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 
 #[derive(Clone)]
@@ -161,7 +162,10 @@ async fn access_log(req: Request, next: Next) -> Response {
 /// error body.
 async fn timeout(State(limit): State<Duration>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if matches!(path, "/api/events" | "/api/activity/events") {
+    if matches!(
+        path,
+        "/api/events" | "/api/activity/events" | delegated::EVENTS_PATH
+    ) {
         return next.run(req).await;
     }
     let api = path == "/api" || path.starts_with("/api/");
@@ -193,6 +197,7 @@ pub fn router_with_timeout(state: AppState, limit: Duration) -> Router {
         auth::routes()
             .merge(api::routes())
             .merge(activity::routes())
+            .merge(delegated::routes())
             .merge(tools::read_routes()),
         tools::write_routes(),
         limit,
@@ -239,6 +244,7 @@ pub(crate) fn build(
         .route("/activity.js", get(|| async { asset(JS, ACTIVITY_JS) }))
         .route("/tools-diff.js", get(|| async { asset(JS, TOOLS_DIFF_JS) }))
         .route("/tools.js", get(|| async { asset(JS, TOOLS_JS) }))
+        .route("/delegated.js", get(|| async { asset(JS, DELEGATED_JS) }))
         .route(
             "/style.css",
             get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }),
@@ -320,6 +326,7 @@ mod tests {
             ("/activity.js", JS),
             ("/tools-diff.js", JS),
             ("/tools.js", JS),
+            ("/delegated.js", JS),
             ("/style.css", "text/css; charset=utf-8"),
             ("/", "text/html; charset=utf-8"),
             ("/login", "text/html; charset=utf-8"),
@@ -355,7 +362,7 @@ mod tests {
         }
     }
 
-    fn served_js() -> [&'static str; 11] {
+    fn served_js() -> [&'static str; 12] {
         [
             APP_JS,
             LOGIN_JS,
@@ -368,6 +375,7 @@ mod tests {
             ACTIVITY_JS,
             TOOLS_DIFF_JS,
             TOOLS_JS,
+            DELEGATED_JS,
         ]
     }
 
@@ -383,6 +391,7 @@ mod tests {
             ACTIVITY_STATIONS_JS,
             TOOLS_DIFF_JS,
             TOOLS_JS,
+            DELEGATED_JS,
         ] {
             let head: String = js.chars().take(400).collect();
             assert!(!head.contains(HEADER), "original file claims to be a port");
@@ -400,6 +409,7 @@ mod tests {
             "/activity.js",
             "/tools-diff.js",
             "/tools.js",
+            "/delegated.js",
             "/app.js",
         ];
         let mut at = INDEX_HTML.find("src=\"/render.js\"").expect("render.js");
@@ -461,6 +471,8 @@ mod tests {
             .route("/api/events", get(slow))
             .route("/api/activity/events", get(slow))
             .route("/api/activity/events/x", get(slow))
+            .route("/api/delegated/approvals/events", get(slow))
+            .route("/api/delegated/approvals/events/x", get(slow))
             .route("/slow", get(slow))
             .route("/auth/slow", get(slow))
             .route("/api/shared/:n", get(|| async { "got" }))
@@ -630,6 +642,11 @@ mod tests {
         assert_eq!(timed("/api/events/x").await.status(), 404);
         assert_eq!(timed("/api/activity/events").await.status(), 200);
         assert_eq!(timed("/api/activity/events/x").await.status(), 408);
+        assert_eq!(timed("/api/delegated/approvals/events").await.status(), 200);
+        assert_eq!(
+            timed("/api/delegated/approvals/events/x").await.status(),
+            408
+        );
         assert_eq!(timed("/api/slow").await.status(), 408);
     }
 

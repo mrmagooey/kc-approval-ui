@@ -8,6 +8,12 @@
 //! | `POST /control/set_rationale` | `{id, rationale?}`: replaces a pending approval's rationale as `create_approval` takes it (a string, an explicit `null`, or absent to omit the member from every later JSON, like an older core); 404 unknown, 409 not pending. Events are not sent; follow with `emit_reset` to make clients re-list | `{}` |
 //! | `POST /control/set_arguments` | `{id, arguments?, arguments_raw?}`: replaces a pending approval's arguments (as `create_approval` takes them) and recomputes its digest; 404 unknown, 409 not pending, 400 invalid | `{arguments_sha256}` |
 //! | `POST /control/resolve` | `{id, state, resolution}`: state one of approved, denied, expired, cancelled; resolution one of channel, api, admin, timeout, turn_cancelled, record_failed, coordinator_restart (else 400) | `{}` (409 if not pending) |
+//! | `POST /control/delegated_grant` | `{delegate: username, target: username, scopes: [..], reason?, expires_at?: RFC 3339, created_at?: RFC 3339, revoked?: bool, delegate_integration?: bool, target_integration?: bool}`: an access grant (scopes among approvals_read, approvals_decide, activity, runs_read, usage_read, audit_read, else 400; 404 unknown user; default reason "e2e"). It is active until revoked or expired and serves `/v1/delegated/*` for the delegate and `/v1/access-grants/mine` for the target | `{grant_id}` |
+//! | `POST /control/delegated_revoke` | `{grant_id}`: revokes it now (404 unknown); a delegated stream stops delivering the target's approvals at once | `{}` |
+//! | `POST /control/delegated_set_disabled` | `{disabled: bool}`: every `/v1/delegated/*` route and `/v1/access-grants/mine` answers a bare 404, like a core without delegated access | `{}` |
+//! | `POST /control/delegated_set_tool_grant` | `{delegate: username, tool, allowed: bool}`: whether the delegate's own grants cover `invoke` on the tool (default true for every tool); with false, `can_decide` is false for it and a decision is `403 tool_grant_required` | `{}` |
+//! | `GET /control/delegated_decisions` | | `{items: [{approval_id, decision, arguments_sha256, delegate}]}` every decision the delegated decision route recorded, oldest first |
+//! | `POST /control/resolve` with `resolution: "delegate"` and `decided_by: username` | | records the delegate's name on the approval (the owner's `decided_by`) |
 //! | `POST /control/expire_token` | `{token}` | `{}` |
 //! | `POST /control/set_token_ttl` | `{ttl_ms}` for tokens issued from now on (default 1 h) | `{}` |
 //! | `POST /control/set_stream_cap` | `{cap}` per principal (default 4) | `{}` |
@@ -75,6 +81,17 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/control/set_announced", post(set_announced))
         .route("/control/set_arguments", post(set_arguments))
         .route("/control/resolve", post(resolve))
+        .route("/control/delegated_grant", post(crate::delegated::grant))
+        .route("/control/delegated_revoke", post(crate::delegated::revoke))
+        .route(
+            "/control/delegated_set_disabled",
+            post(crate::delegated::set_disabled),
+        )
+        .route(
+            "/control/delegated_set_tool_grant",
+            post(crate::delegated::set_tool_grant),
+        )
+        .route("/control/delegated_decisions", get(crate::delegated::decisions))
         .route("/control/expire_token", post(expire_token))
         .route("/control/set_token_ttl", post(set_token_ttl))
         .route("/control/set_stream_cap", post(set_stream_cap))
@@ -244,6 +261,7 @@ async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response
         agent_run: b.agent_run,
         parked: b.parked,
         announced: b.announced,
+        decided_by: None,
     };
     let (id, view) = (a.id, a.view(false));
     g.approvals.push(a);
@@ -335,11 +353,13 @@ struct Resolve {
     id: Uuid,
     state: String,
     resolution: String,
+    /// With resolution `delegate`: the username of the delegate who decided (shown as `decided_by` to the owner).
+    decided_by: Option<String>,
 }
 
 async fn resolve(State(s): S, Json(b): Json<Resolve>) -> Response {
     const STATES: [&str; 4] = ["approved", "denied", "expired", "cancelled"];
-    const RESOLUTIONS: [&str; 7] = [
+    const RESOLUTIONS: [&str; 8] = [
         "channel",
         "api",
         "admin",
@@ -347,6 +367,7 @@ async fn resolve(State(s): S, Json(b): Json<Resolve>) -> Response {
         "turn_cancelled",
         "record_failed",
         "coordinator_restart",
+        "delegate",
     ];
     if !STATES.contains(&b.state.as_str()) || !RESOLUTIONS.contains(&b.resolution.as_str()) {
         return fail(StatusCode::BAD_REQUEST, "invalid state or resolution");
@@ -354,6 +375,19 @@ async fn resolve(State(s): S, Json(b): Json<Resolve>) -> Response {
     let mut g = s.lock();
     if !g.approvals.iter().any(|a| a.id == b.id) {
         return fail(StatusCode::NOT_FOUND, "unknown approval");
+    }
+    if let Some(name) = &b.decided_by {
+        let Some(by) = g
+            .users
+            .iter()
+            .find(|u| &u.username == name)
+            .map(|u| json!({"id": u.id, "username": u.username}))
+        else {
+            return fail(StatusCode::NOT_FOUND, "unknown decided_by user");
+        };
+        if let Some(a) = g.approvals.iter_mut().find(|a| a.id == b.id && a.state == "pending") {
+            a.decided_by = Some(by);
+        }
     }
     match s.resolve_locked(&mut g, b.id, &b.state, &b.resolution) {
         Some(_) => ok(),

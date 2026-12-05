@@ -49,6 +49,11 @@ async fn pages_and_assets_are_served_without_a_session_with_types_and_csp() {
         ),
         ("/tools.js", "text/javascript; charset=utf-8", "KCATools"),
         (
+            "/delegated.js",
+            "text/javascript; charset=utf-8",
+            "KCADelegated",
+        ),
+        (
             "/style.css",
             "text/css; charset=utf-8",
             "prefers-color-scheme",

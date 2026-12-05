@@ -1,0 +1,325 @@
+//! The delegated-access proxy routes and the delegated approvals stream relay against `kca-fake`, over real HTTP. Every wait is
+//! bounded.
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+
+const ZERO: &str = "00000000-0000-0000-0000-000000000000";
+
+/// Owner `alice`, delegate `bob` with `scopes` on her, and bob's session cookie.
+async fn setup(e: &Env, scopes: Value) -> (String, String) {
+    e.add_user("alice", "pw").await;
+    e.add_user("bob", "pw").await;
+    e.ctl(
+        "delegated_grant",
+        json!({"delegate": "bob", "target": "alice", "scopes": scopes, "reason": "covering"}),
+    )
+    .await;
+    let (c, _) = e.login("bob", "pw").await;
+    let (a, _) = e.login("alice", "pw").await;
+    (c, a)
+}
+
+async fn json_get(e: &Env, cookie: &str, path: &str) -> (u16, Value) {
+    let r = e.get(path, cookie).send().await.unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+async fn decide(e: &Env, cookie: &str, id: &str, body: Value) -> (u16, Value) {
+    let r = e
+        .post(&format!("/api/delegated/approvals/{id}/decision"), cookie)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or_default())
+}
+
+fn stream_request(e: &Env, cookie: &str) -> reqwest::RequestBuilder {
+    e.get("/api/delegated/approvals/events", cookie)
+        .timeout(Duration::from_secs(60))
+        .header("accept", "text/event-stream")
+}
+
+async fn open_stream(e: &Env, cookie: &str) -> Sse {
+    let r = tokio::time::timeout(WAIT, stream_request(e, cookie).send())
+        .await
+        .expect("stream response")
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    Sse::new(r)
+}
+
+#[tokio::test]
+async fn every_route_needs_a_session() {
+    let e = env(Opts::default()).await;
+    for path in [
+        "/api/delegated/users",
+        "/api/delegated/approvals",
+        &format!("/api/delegated/approvals/{ZERO}"),
+        "/api/delegated/approvals/events",
+        "/api/access-grants/mine",
+    ] {
+        let r = e.http.get(e.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), 401, "{path}");
+        let j: Value = r.json().await.unwrap();
+        assert_eq!(j["code"], "session_expired", "{path}");
+    }
+    let r = e
+        .http
+        .post(e.url(&format!("/api/delegated/approvals/{ZERO}/decision")))
+        .header("origin", &e.origin)
+        .json(&json!({"decision": "approve", "arguments_sha256": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+}
+
+#[tokio::test]
+async fn users_and_mine_pass_through() {
+    let e = env(Opts::default()).await;
+    let (bob, alice) = setup(&e, json!(["approvals_decide", "usage_read"])).await;
+    let (st, v) = json_get(&e, &bob, "/api/delegated/users").await;
+    assert_eq!(st, 200);
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    assert_eq!(v["items"][0]["user"]["username"], "alice");
+    assert_eq!(v["items"][0]["scopes"], json!(["approvals_decide", "usage_read"]));
+    // Bob acts for nobody he has no grant for, and nobody has a grant on him.
+    let (_, mine) = json_get(&e, &bob, "/api/access-grants/mine").await;
+    assert_eq!(mine["items"], json!([]));
+    let (_, none) = json_get(&e, &alice, "/api/delegated/users").await;
+    assert_eq!(none["items"], json!([]));
+    let (st, mine) = json_get(&e, &alice, "/api/access-grants/mine").await;
+    assert_eq!(st, 200);
+    assert_eq!(mine["items"][0]["delegate"]["username"], "bob");
+    assert_eq!(mine["items"][0]["reason"], "covering");
+    assert_eq!(mine["items"][0]["active"], true);
+}
+
+#[tokio::test]
+async fn list_and_get_whitelist_the_query_and_hide_arguments_unless_decidable() {
+    let e = env(Opts::default()).await;
+    let (bob, alice) = setup(&e, json!(["approvals_decide"])).await;
+    let (id, sha) = e.approval("alice", "files__delete", json!({"p": 1})).await;
+    // Alice has no grant on bob: she sees none of it, and her own approvals are not on this route.
+    let (_, none) = json_get(&e, &alice, "/api/delegated/approvals?state=pending").await;
+    assert_eq!(none["items"], json!([]));
+
+    let (st, v) = json_get(
+        &e,
+        &bob,
+        "/api/delegated/approvals?evil=1&state=pending&user=alice&user=x&limit=5",
+    )
+    .await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    let item = &v["items"][0];
+    assert_eq!(item["id"], id);
+    assert_eq!(item["user"]["username"], "alice");
+    assert_eq!(item["can_decide"], true);
+    assert_eq!(item["arguments"], json!({"p": 1}));
+    assert_eq!(item["arguments_sha256"], sha);
+
+    let (st, one) = json_get(&e, &bob, &format!("/api/delegated/approvals/{id}")).await;
+    assert_eq!((st, one["can_decide"].clone()), (200, json!(true)));
+
+    // A read-only grant: no arguments, no digest, `can_decide` false.
+    e.add_user("carol", "pw").await;
+    e.ctl(
+        "delegated_grant",
+        json!({"delegate": "carol", "target": "alice", "scopes": ["approvals_read"]}),
+    )
+    .await;
+    let (carol, _) = e.login("carol", "pw").await;
+    let (_, v) = json_get(&e, &carol, "/api/delegated/approvals?state=pending").await;
+    let item = &v["items"][0];
+    assert_eq!(item["can_decide"], false);
+    assert!(item.get("arguments").is_none() && item.get("arguments_sha256").is_none());
+
+    // An unknown user filter is core's 404; a malformed id never reaches core.
+    let (st, v) = json_get(&e, &bob, "/api/delegated/approvals?user=nobody").await;
+    assert_eq!((st, v["code"].as_str()), (404, Some("not_found")));
+    let (st, v) = json_get(&e, &bob, "/api/delegated/approvals/not-a-uuid").await;
+    assert_eq!((st, v["code"].as_str()), (404, Some("not_found")));
+    let (st, _) = json_get(&e, &bob, &format!("/api/delegated/approvals/{ZERO}")).await;
+    assert_eq!(st, 404);
+}
+
+#[tokio::test]
+async fn decision_outcomes_pass_through_and_are_recorded_as_the_delegates() {
+    let e = env(Opts::default()).await;
+    let (bob, alice) = setup(&e, json!(["approvals_decide"])).await;
+    let (id, sha) = e.approval("alice", "files__delete", json!({"p": 1})).await;
+
+    // 400 from here: missing or non-string fields.
+    for bad in [
+        json!({"decision": "approve"}),
+        json!({"decision": 1, "arguments_sha256": "x"}),
+        json!([]),
+    ] {
+        let (st, v) = decide(&e, &bob, &id, bad).await;
+        assert_eq!((st, v["code"].as_str()), (400, Some("bad_request")));
+    }
+    // 400 from core.
+    let (st, v) = decide(&e, &bob, &id, json!({"decision": "maybe", "arguments_sha256": sha})).await;
+    assert_eq!((st, v["code"].as_str()), (400, Some("invalid_decision")));
+    // 409 arguments_mismatch.
+    let (st, v) = decide(
+        &e,
+        &bob,
+        &id,
+        json!({"decision": "approve", "arguments_sha256": "0".repeat(64)}),
+    )
+    .await;
+    assert_eq!((st, v["code"].as_str()), (409, Some("arguments_mismatch")));
+    // 404: not a grant of this delegate's, a malformed id, an unknown id.
+    let (st, _) = decide(&e, &alice, &id, json!({"decision": "approve", "arguments_sha256": sha})).await;
+    assert_eq!(st, 404);
+    let (st, _) = decide(&e, &bob, "nope", json!({"decision": "approve", "arguments_sha256": sha})).await;
+    assert_eq!(st, 404);
+    let (st, _) = decide(&e, &bob, ZERO, json!({"decision": "approve", "arguments_sha256": sha})).await;
+    assert_eq!(st, 404);
+    // 403 tool_grant_required, for approve and deny alike.
+    e.ctl(
+        "delegated_set_tool_grant",
+        json!({"delegate": "bob", "tool": "files__delete", "allowed": false}),
+    )
+    .await;
+    let (st, v) = decide(&e, &bob, &id, json!({"decision": "deny", "arguments_sha256": sha})).await;
+    assert_eq!((st, v["code"].as_str()), (403, Some("tool_grant_required")));
+    e.ctl(
+        "delegated_set_tool_grant",
+        json!({"delegate": "bob", "tool": "files__delete", "allowed": true}),
+    )
+    .await;
+    // 200, with the digest the delegate was shown; then 409 not_pending with the state.
+    let (st, v) = decide(&e, &bob, &id, json!({"decision": "approve", "arguments_sha256": sha})).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!((v["state"].as_str(), v["resolution"].as_str()), (Some("approved"), Some("delegate")));
+    assert_eq!(v["decided_by"]["username"], "bob");
+    let (st, v) = decide(&e, &bob, &id, json!({"decision": "approve", "arguments_sha256": sha})).await;
+    assert_eq!((st, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("approved")));
+
+    let seen = e
+        .http
+        .get(format!("{}/control/delegated_decisions", e.fake.control))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        seen["items"],
+        json!([{"approval_id": id, "decision": "approve", "arguments_sha256": sha, "delegate": "bob"}])
+    );
+    // The owner's own list shows who decided.
+    let (_, own) = json_get(&e, &alice, "/api/approvals").await;
+    assert_eq!(own["items"][0]["resolution"], "delegate");
+    assert_eq!(own["items"][0]["decided_by"]["username"], "bob");
+}
+
+#[tokio::test]
+async fn a_core_without_the_routes_answers_404_for_each_of_them() {
+    let e = env(Opts::default()).await;
+    let (bob, _) = setup(&e, json!(["approvals_decide"])).await;
+    e.ctl("delegated_set_disabled", json!({"disabled": true})).await;
+    for path in [
+        "/api/delegated/users",
+        "/api/delegated/approvals",
+        &format!("/api/delegated/approvals/{ZERO}"),
+        "/api/access-grants/mine",
+    ] {
+        let (st, v) = json_get(&e, &bob, path).await;
+        assert_eq!(st, 404, "{path}");
+        assert_eq!(v["code"], "upstream_error", "{path}");
+    }
+    let r = stream_request(&e, &bob).send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    let (st, _) = decide(&e, &bob, ZERO, json!({"decision": "approve", "arguments_sha256": "x"})).await;
+    assert_eq!(st, 404);
+    // The ordinary approvals of the signed-in user still work.
+    let (st, _) = json_get(&e, &bob, "/api/approvals").await;
+    assert_eq!(st, 200);
+}
+
+#[tokio::test]
+async fn stream_checks_accept_and_fetch_site() {
+    let e = env(Opts::default()).await;
+    let (bob, _) = setup(&e, json!(["approvals_read"])).await;
+    let r = e
+        .get("/api/delegated/approvals/events", &bob)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = stream_request(&e, &bob)
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+#[tokio::test]
+async fn stream_relays_snapshot_created_and_resolved_for_visible_owners_only() {
+    let e = env(Opts::default()).await;
+    let (bob, _) = setup(&e, json!(["approvals_decide"])).await;
+    e.add_user("dave", "pw").await; // no grant for bob
+    let (before, _) = e.approval("alice", "files__delete", json!({"p": 0})).await;
+    e.approval("dave", "files__delete", json!({"p": 9})).await;
+
+    let mut tab = open_stream(&e, &bob).await;
+    let snap = tab.expect("snapshot").await;
+    assert_eq!(ids(&snap), vec![before.clone()]);
+    assert_eq!(snap["items"][0]["can_decide"], true);
+
+    // Dave's approvals are never delivered; alice's are, with the digest the delegate may decide on.
+    e.approval("dave", "files__delete", json!({"p": 8})).await;
+    let (id, sha) = e.approval("alice", "mail__send", json!({"p": 1})).await;
+    let created = tab.expect("approval.created").await;
+    assert_eq!(created["id"], id);
+    assert_eq!(created["user"]["username"], "alice");
+    assert_eq!(created["arguments_sha256"], sha);
+
+    let (st, _) = decide(&e, &bob, &id, json!({"decision": "deny", "arguments_sha256": sha})).await;
+    assert_eq!(st, 200);
+    let resolved = tab.expect("approval.resolved").await;
+    assert_eq!((resolved["id"].clone(), resolved["state"].clone()), (json!(id), json!("denied")));
+    // The delegate who decided sees it; `can_decide` is over.
+    assert_eq!(resolved["decided_by"]["username"], "bob");
+    assert_eq!(resolved["can_decide"], false);
+
+    // A grant revoked while the stream is open stops delivery at once.
+    let users = json_get(&e, &bob, "/api/delegated/users").await.1;
+    let gid = users["items"][0]["grant_id"].as_str().unwrap().to_string();
+    e.ctl("delegated_revoke", json!({"grant_id": gid})).await;
+    e.approval("alice", "files__delete", json!({"p": 2})).await;
+    tab.quiet_for(Duration::from_millis(400)).await;
+}
+
+#[tokio::test]
+async fn stream_ends_with_the_session_and_relays_reset() {
+    let e = env(Opts::default()).await;
+    let (bob, _) = setup(&e, json!(["approvals_read"])).await;
+    let mut tab = open_stream(&e, &bob).await;
+    tab.expect("snapshot").await;
+    e.ctl("emit_reset", json!({})).await;
+    tab.expect("reset").await;
+    tab.ends().await;
+
+    // Signing out ends an open stream with `session_expired`.
+    let mut tab = open_stream(&e, &bob).await;
+    tab.expect("snapshot").await;
+    let r = e.post("/auth/logout", &bob).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let seen = tab.ends().await;
+    assert!(seen.iter().any(|ev| ev.event == "session_expired"), "{seen:?}");
+}

@@ -67,6 +67,18 @@ pub fn router(shared: Arc<Shared>) -> Router {
                 .put(crate::tools::put)
                 .delete(crate::tools::delete),
         )
+        .route("/v1/delegated/users", get(crate::delegated::users))
+        .route("/v1/delegated/approvals", get(crate::delegated::list))
+        .route(
+            "/v1/delegated/approvals/events",
+            get(crate::delegated::events),
+        )
+        .route("/v1/delegated/approvals/:id", get(crate::delegated::get_one))
+        .route(
+            "/v1/delegated/approvals/:id/decision",
+            post(crate::delegated::decide),
+        )
+        .route("/v1/access-grants/mine", get(crate::delegated::mine))
         .layer(middleware::from_fn_with_state(shared.clone(), fail_next))
         .with_state(shared)
 }
@@ -232,9 +244,9 @@ struct ListQuery {
     cursor: Option<String>,
 }
 
-const STATES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
+pub(crate) const STATES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
 
-fn decode_cursor(c: &str) -> Option<(i64, Uuid)> {
+pub(crate) fn decode_cursor(c: &str) -> Option<(i64, Uuid)> {
     let bytes = URL_SAFE_NO_PAD.decode(c).ok()?;
     let parts: Vec<String> = serde_json::from_slice(&bytes).ok()?;
     let [ts, id] = <[String; 2]>::try_from(parts).ok()?;
