@@ -208,6 +208,50 @@ The UI reaches the coordinator's 9002 forward through `deploy/e2e-cluster/token-
 the session token of the UI's `POST /authenticate`, so the logout check can use the UI's own token (copied right after the Playwright run, before the tools scenario signs in again). `KCA_SMOKE_NO_TAP=1`
 connects directly and skips that check.
 
+## Two-UI real-cluster browser tests
+
+`e2e/tests/two-ui.spec.js` (fixture `e2e/tests/two-ui-cluster.js`, config `e2e/playwright.twoui.config.js`) drives this UI
+**together with the kc-web chat UI** (kc-http-channel's `kc-web-channel`, local-users mode) in separate browser pages,
+against the coordinator, fake LLM, registry and tool Jobs of kubeclaw-core's e2e cluster. Nothing is faked. It is opt-in and
+not part of `npm test`.
+
+```sh
+cd e2e && npm ci && KUBECLAW_E2E_CONTEXT=kubeclaw-e2e npm run twoui
+```
+
+- **Approve and deny while chatting.** The user asks for a gated tool in the chat UI; the call arrives in the Pending tab
+  with its tool and arguments while the chat shows core's notice and waits; Approve makes the tool's result appear in the
+  chat, from exactly one new Job. A second call is denied: the chat shows "The user declined this tool call." and no Job ran.
+- **Activity shows the chat's turn.** A chat message that calls the ungated `http_get` appears in the Activity list as a live
+  turn; its page shows the tool step and "answer sent", and the turn ends `completed`.
+- **A Tools page edit changes the next turn.** A call to an ungated tool runs straight through; the operator sets
+  `requires_approval` to true in the Tools tab's JSON editor (review, acknowledge, save); the user's next call to that tool
+  waits in the Pending tab and runs once approved.
+
+Prerequisites: the e2e cluster is up (`cd e2e && ./cluster-up.sh` in kubeclaw-core; the registry addon must hold
+`tool-http-get:e2e`, which that script pushes); `kubeclaw-coordinator`, `kubeclaw-admin` and `kubeclaw-store` are built in
+the core checkout's `target/debug` (`cargo build -p kubeclaw-coordinator -p kubeclaw-store`); `kc-web-channel` is built in
+the kc-http-channel checkout's `target/debug` (`cargo build -p kc-web-channel`); `kubectl`, and Playwright's Chromium. The
+fixture builds this repository's binary, starts both UIs on free loopback ports and its own `kubectl port-forward`s, and
+stops them all at the end.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `KUBECLAW_CORE_DIR` | `../kubeclaw-core` (next to this repository) | The kubeclaw-core checkout with the built binaries. |
+| `KC_HTTP_CHANNEL_DIR` | `../kc-http-channel` | The kc-http-channel checkout with the built `kc-web-channel`. |
+| `KUBECLAW_E2E_CONTEXT` | `kubeclaw-e2e` | The kubectl context. Passed to every `kubectl` call; the current context is never used or changed, and `kubeclaw-local` is refused. |
+| `KUBECLAW_E2E_NAMESPACE` | `kubeclaw-e2e` | The namespace of the core install. |
+
+**Warning: it writes to that cluster's database.** It seeds the admin `twoui-admin` (a fixed password, as core's own e2e
+admins have; this is the Tools page operator), the channel instance `twoui-web` (type `kc-web-local`), the principal
+`twoui-user` with grants on `http_get`, `twoui_gated` and `twoui_edit`, sets that user's password (random, never printed),
+re-registers core's shared `http_get` fixture tool as core's own tests do, and registers the tools `twoui_gated` (needs
+approval) and `twoui_edit` through the admin API. Those two use the same `tool-http-get` image as the registry addon serves
+it **by digest**, because the admin API (and so the Tools page) refuses the fixture's `:e2e` tag. On exit it deletes the two
+tools and the conversations of `twoui-web` and revokes its admin session; the seeded accounts, channel instance, role rows,
+approval history and audit rows stay. `seed-e2e-fixture` links the principal to the one channel identity `e2e-user`, so that
+is the chat UI's username, and only one such fixture can use a cluster at a time.
+
 ## Activity tab
 
 The Activity tab shows what kubeclaw is doing for you right now: a list of recent turns (grouped by conversation, subagent
@@ -328,6 +372,7 @@ Upstream statuses (200, 201, 404, 409, 400, 403,
 cargo test --workspace                       # unit and integration tests, against the in-process kca-fake
 cd e2e && npm ci && npm run unit                         # Node unit tests of the activity and tools modules (incl. e2e/unit/tools-diff.test.js)
 cd e2e && npx playwright test --project=fake             # browser end-to-end against the real binary and kca-fake (incl. activity.spec.js and tools.spec.js)
+cd e2e && KUBECLAW_E2E_CONTEXT=kubeclaw-e2e npm run twoui # opt-in: this UI and kc-web against a real core (see "Two-UI real-cluster browser tests")
 ```
 
 `crates/kca-fake` is a contract-faithful fake of the coordinator admin API plus a fake OIDC IdP, with control endpoints
