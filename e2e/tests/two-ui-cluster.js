@@ -182,7 +182,7 @@ async function startCluster() {
     // The delegate's access grants (the rows stay as history), then its binding and role.
     for (const id of undo.grants) {
       const r = admin(['access-grant', 'revoke', id]);
-      if (r.status !== 0 && !/not found/i.test(r.stderr)) failed.push(`revoke access grant ${id}: ${r.stderr.trim()}`);
+      if (r.status !== 0 && !/not found|not_found|404|already|revoked/i.test(r.stderr)) failed.push(`revoke access grant ${id}: ${r.stderr.trim()}`);
     }
     if (undo.delegateBinding) admin(['binding', 'delete', '--role', DELEGATE_ROLE, '--subject-kind', 'user', '--subject', DELEGATE]);
     if (undo.delegateRole) admin(['role', 'delete', DELEGATE_ROLE]);
@@ -408,6 +408,9 @@ async function startCluster() {
         revoke(id) {
           const r = admin(['access-grant', 'revoke', id]);
           if (r.status !== 0) throw new Error(`access-grant revoke ${id}: ${r.stderr}`);
+          // Revoked: teardown has nothing left to undo for it.
+          const at = undo.grants.indexOf(id);
+          if (at >= 0) undo.grants.splice(at, 1);
         },
       },
       tools: TOOLS,

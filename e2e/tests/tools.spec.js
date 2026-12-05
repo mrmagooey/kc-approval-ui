@@ -89,6 +89,8 @@ test('tab is hidden for none and visible for read and admin', async ({ page, sta
 test('keyboard rotation covers five tabs when Tools is visible and four when it is hidden', async ({ page, stack }) => {
   {
     await signIn(page, stack, 'reader', 'read');
+    await expect(T(page, 'tab-tools')).toBeVisible();
+    await expect(T(page, 'tab-delegated')).toBeVisible();
     await T(page, 'tab-activity').click();
     await T(page, 'tab-activity').press('ArrowRight');
     await expect(T(page, 'tab-tools')).toHaveAttribute('aria-selected', 'true');
@@ -105,6 +107,9 @@ test('keyboard rotation covers five tabs when Tools is visible and four when it 
     await expect(T(page, 'tab-tools')).toHaveAttribute('aria-selected', 'true');
     await page.context().clearCookies();
     await signIn(page, stack, 'nobody', 'none');
+    await expect(T(page, 'tab-delegated')).toBeVisible();
+    await expect(T(page, 'tab-tools')).toHaveAttribute('data-probed', '1');
+    await expect(T(page, 'tab-tools')).toBeHidden();
     await T(page, 'tab-activity').click();
     await T(page, 'tab-activity').press('ArrowRight');
     await expect(T(page, 'tab-delegated')).toHaveAttribute('aria-selected', 'true');

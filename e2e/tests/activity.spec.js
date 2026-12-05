@@ -125,7 +125,8 @@ test('tab_appears_and_arrow_keys_rotate_the_visible_tabs', async ({ page, stack 
   await selected('activity');
   await expect(T(page, 'tab-activity')).toBeFocused();
   await expect(page.locator('#activity-view')).toBeVisible();
-  // The Tools tab is hidden for this user; Acting for others is shown (the fake serves delegated access).
+  // The Tools tab is hidden for this user; Acting for others is shown (the fake serves delegated access) once its probe has answered.
+  await expect(T(page, 'tab-delegated')).toBeVisible();
   await page.keyboard.press('ArrowRight');
   await selected('delegated');
   await page.keyboard.press('ArrowRight');

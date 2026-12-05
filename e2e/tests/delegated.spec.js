@@ -351,31 +351,130 @@ test('with only ended grants, nobody can see you now', async ({ page, stack }) =
   await expect(T(page, 'mine-ended').getByTestId('mine-item')).toHaveCount(1);
 });
 
-test('a backend without the routes: the tab is hidden, the link shows empty states, and the rest of the UI works', async ({ page, stack }) => {
+test('a backend without the routes: the tab is hidden, a link to the page lands on Pending, and the rest of the UI works', async ({ page, stack }) => {
   await aliceAndBob(stack);
   await stack.control('/control/delegated_set_disabled', { disabled: true });
   const own = await approval(stack, 'bob', { tool: 'mail__send' });
   await signIn(page, stack, 'bob');
+  await expect(T(page, 'tab-delegated')).toHaveAttribute('data-probed', '1');
   await expect(T(page, 'tab-delegated')).toBeHidden();
   // Own approvals work as ever.
   await expect(T(page, 'card')).toHaveCount(1);
   await expect(T(page, 'card').getByTestId('tool')).toHaveText('mail__send');
-  // A link to the page shows plain empty states, not an error.
+  // A link to the page ends on Pending with a plain notice, as a Tools link does without access.
   await page.goto('/#delegated');
-  await expect(T(page, 'delegated-view')).toBeVisible();
-  await expect(T(page, 'people-empty')).toBeVisible();
-  await expect(T(page, 'mine-empty')).toBeVisible();
-  await expect(T(page, 'mine-error')).toBeHidden();
-  await expect(T(page, 'delegated-history-error')).toBeHidden();
-  await expect(T(page, 'delegated-notice')).toHaveText('Acting for others is not available on this server.');
-  await expect(T(page, 'delegated-conn')).toBeHidden();
+  await expect(T(page, 'tab-pending')).toHaveAttribute('aria-selected', 'true');
+  await expect(T(page, 'delegated-view')).toBeHidden();
+  await expect(T(page, 'deeplink-notice')).toHaveText('Acting for others is not available on this server.');
   // The other tabs still work, and an own request can still be approved.
-  await T(page, 'tab-pending').click();
   await expect(page.locator(`[data-testid=card][data-id="${own.id}"]`)).toBeVisible();
   await page.locator(`[data-testid=card][data-id="${own.id}"]`).getByTestId('approve').click();
   await expect(T(page, 'toasts')).toContainText('Approved: mail__send');
   await T(page, 'tab-history').click();
   await expect(T(page, 'history-item')).toHaveCount(1);
+});
+
+test('with many pending requests, Recently decided still lists what was decided', async ({ page, stack }) => {
+  await aliceAndBob(stack);
+  const decided = [];
+  for (let i = 0; i < 3; i += 1) decided.push(await approval(stack, 'alice', { tool: `old__tool${i}` }));
+  await stack.control('/control/resolve', { id: decided[0].id, state: 'approved', resolution: 'admin' });
+  await stack.control('/control/resolve', { id: decided[1].id, state: 'denied', resolution: 'admin' });
+  await stack.control('/control/resolve', { id: decided[2].id, state: 'expired', resolution: 'timeout' });
+  for (let i = 0; i < 30; i += 1) await approval(stack, 'alice', { tool: `new__tool${i}` });
+  await signIn(page, stack, 'bob');
+  await openPage(page);
+  await expect(cards(page)).toHaveCount(30);
+  await expect(T(page, 'delegated-history-item')).toHaveCount(3);
+  await expect.poll(async () => (await T(page, 'delegated-history-state').allTextContents()).sort()).toEqual(['approved', 'denied', 'expired']);
+  await expect(T(page, 'delegated-history-empty')).toBeHidden();
+});
+
+// A frame that omits the digest, a frame with a different one, and a load that is already running when the news arrives.
+test('a redelivery without a digest leaves the card alone; a different digest asks for a review and the Digest row follows the displayed arguments', async ({ page, stack }) => {
+  await aliceAndBob(stack);
+  await signIn(page, stack, 'bob');
+  await openPage(page);
+  const a = await approval(stack, 'alice');
+  const c = card(page, a.id);
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  const detailGets = [];
+  await page.route(`**/api/delegated/approvals/${a.id}`, async (route) => {
+    detailGets.push(1);
+    await route.continue();
+  });
+  // Lists lose the digest (and the arguments), as an older core's would.
+  await page.route('**/api/delegated/approvals?*state=pending*', async (route) => {
+    const r = await route.fetch();
+    const body = await r.json();
+    for (const v of body.items) {
+      delete v.arguments_sha256;
+      delete v.arguments;
+    }
+    await route.fulfill({ response: r, json: body });
+  });
+  await stack.control('/control/emit_reset', {});
+  await expect(T(page, 'delegated-conn')).toHaveText('live');
+  await expect(c.getByTestId('card-status')).toHaveText('');
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  expect(detailGets.length).toBe(0);
+  await page.unroute('**/api/delegated/approvals?*state=pending*');
+
+  // The arguments change: the card says so, holds Approve for a moment, and shows the new digest with the new arguments.
+  let release;
+  const gate = new Promise((r) => (release = r));
+  await page.route(`**/api/delegated/approvals/${a.id}`, async (route) => {
+    detailGets.push(1);
+    await gate;
+    await route.continue();
+  });
+  const changed = await stack.control('/control/set_arguments', { id: a.id, arguments: { path: '/data/new.csv' } });
+  await expect(c.getByTestId('meta')).toContainText(`sha256:${a.arguments_sha256.slice(0, 12)}`);
+  await stack.control('/control/emit_reset', {});
+  await expect(c.getByTestId('card-status')).toHaveText('Arguments changed, review again.');
+  await expect(c.getByTestId('approve')).toBeDisabled();
+  // Not yet shown: the row still carries the digest of what is displayed.
+  await expect(c.getByTestId('meta')).toContainText(`sha256:${a.arguments_sha256.slice(0, 12)}`);
+  await expect(c.getByTestId('meta')).not.toContainText(`sha256:${changed.arguments_sha256.slice(0, 12)}`);
+  release();
+  await expect(c.getByTestId('args')).toContainText('"path": "/data/new.csv"');
+  await expect(c.getByTestId('meta')).toContainText(`sha256:${changed.arguments_sha256.slice(0, 12)}`);
+  await expect(c.getByTestId('approve')).toBeEnabled();
+  await c.getByTestId('approve').click();
+  await expect(cards(page)).toHaveCount(0);
+  expect((await decisions(stack))[0].arguments_sha256).toBe(changed.arguments_sha256);
+});
+
+test('news of changed arguments while the arguments are loading still ends on the newest ones', async ({ page, stack }) => {
+  await aliceAndBob(stack);
+  await signIn(page, stack, 'bob');
+  await openPage(page);
+  // The first answer is read early and handed over late, so it is stale when it arrives.
+  let release;
+  const gate = new Promise((r) => (release = r));
+  let held = false;
+  let gets = 0;
+  await page.route('**/api/delegated/approvals/*', async (route) => {
+    if (route.request().method() !== 'GET' || /\/(events|decision)$/.test(route.request().url())) return route.continue();
+    gets += 1;
+    if (held) return route.continue();
+    held = true;
+    const early = await route.fetch();
+    await gate;
+    await route.fulfill({ response: early });
+  });
+  const a = await approval(stack, 'alice');
+  const c = card(page, a.id);
+  await expect(c).toBeVisible();
+  await expect.poll(() => gets).toBe(1);
+  const changed = await stack.control('/control/set_arguments', { id: a.id, arguments: { path: '/data/newest.csv' } });
+  await stack.control('/control/emit_reset', {});
+  await expect(T(page, 'delegated-conn')).toHaveText('live');
+  release();
+  await expect(c.getByTestId('args')).toContainText('"path": "/data/newest.csv"');
+  await expect(c.getByTestId('meta')).toContainText(`sha256:${changed.arguments_sha256.slice(0, 12)}`);
+  await expect(c.getByTestId('card-status')).toHaveText('Arguments changed, review again.');
+  expect(gets).toBe(2);
 });
 
 test('a request the delegate decided reads "Approved by <name>" and "Declined by <name>" in the owner\'s history', async ({ page, stack }) => {

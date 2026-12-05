@@ -191,4 +191,12 @@ mod tests {
         assert!(RELAYED.contains(&"approval.created"));
         assert!(!RELAYED.contains(&"turn.started"));
     }
+
+    #[test]
+    fn the_stream_has_no_stored_kinds_so_an_upstream_id_is_never_relayed() {
+        // `relay(.., &[])`: no event name is numbered, whatever `id:` upstream sent.
+        for name in RELAYED {
+            assert_eq!(crate::activity::relay_id_in(&[], name, Some("ab12-7")), None, "{name}");
+        }
+    }
 }

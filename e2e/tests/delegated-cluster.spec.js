@@ -8,6 +8,7 @@
 const { test, expect } = require('./two-ui-cluster');
 
 const T = (page, id) => page.getByTestId(id);
+const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 let seq = 0;
 const newMarker = (what) => `deleg-${what}-${Date.now()}-${(seq += 1)}`;
 const TERMINAL = ['completed', 'max_iterations', 'context_exhausted', 'timed_out', 'cancelled', 'failed'];
@@ -92,7 +93,7 @@ test('a delegate approves the owner\'s direct tool call on "Acting for others", 
   await expect(card.getByTestId('whose')).toHaveText(`A program, through the API, for ${owner.user}. No assistant chose this call.`);
   await expect(card.getByTestId('tool')).toHaveText(cluster.tools.gated);
   await expect(card.getByTestId('args')).toContainText(`"path": "/get?m=${marker}"`);
-  await expect(card.getByTestId('meta')).toContainText(new RegExp(`API key${cluster.api.keyName} \\(key [0-9a-f]{8}\\)`));
+  await expect(card.getByTestId('meta')).toContainText(new RegExp(`API key${escapeRe(cluster.api.keyName)} \\(key [0-9a-f]{8}\\)`));
   await expect(card.getByTestId('readonly-note')).toBeHidden();
   // Nothing has run.
   expect(Object.keys(cluster.jobs()).filter((j) => !(j in before) && j.includes(begun.json.id))).toEqual([]);

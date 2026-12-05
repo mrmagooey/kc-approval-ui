@@ -32,6 +32,7 @@
     probing: false,
     gen: 0, // bumped by show() and hide(): a late answer for an older page is dropped
     historyGen: 0,
+    askedPeople: new Set(), // usernames whose absence from the list already caused one re-list on this page visit
     retryTimer: 0,
     clock: 0,
   };
@@ -284,6 +285,12 @@
     card.note.textContent = why;
     card.note.hidden = decidable || !why;
     for (const part of [card.label, card.args, card.hint, card.actions, card.status]) part.hidden = !decidable;
+    // A request whose end moved later is live again.
+    if (card.expired && Date.parse(v.expires_at) - Date.now() > 0) {
+      card.expired = false;
+      card.countdown.classList.remove('low');
+      if (!card.waiting) kit().setStatus(card, '');
+    }
     kit().tickCard(card);
     updateButtons(card);
   }
@@ -314,29 +321,50 @@
     g.append(card.root);
   }
 
+  // The view a card holds. The Digest row is the digest of the arguments the card actually displays (`card.detail`), never the one
+  // a list or stream frame carries: that is only compared with it (see `upsert`).
+  function shownView(card, view) {
+    const v = { ...view };
+    const shown = card && card.detail && view.can_decide === true ? card.detail.arguments_sha256 : undefined;
+    if (typeof shown === 'string') v.arguments_sha256 = shown;
+    else delete v.arguments_sha256;
+    return v;
+  }
+
   function upsert(view) {
     if (!view || view.state !== 'pending' || typeof view.id !== 'string') return;
     const have = st.cards.get(view.id);
     if (have) {
-      const before = have.view;
+      const incoming = view.arguments_sha256;
       // A delegated object is complete on every delivery: it replaces what the card held.
-      have.view = view;
+      have.view = shownView(have, view);
       renderCard(have);
       if (view.can_decide === true) {
-        const changed = have.loaded && before.arguments_sha256 !== view.arguments_sha256 && !have.inflight;
-        if (!have.loaded && !have.loading) loadDetail(have);
-        else if (changed) reviewAgain(have);
+        const shown = have.detail && have.detail.arguments_sha256;
+        // A frame without a digest says nothing about the arguments; only a different digest does.
+        const differs = typeof incoming === 'string' && typeof shown === 'string' && incoming !== shown;
+        if (have.loading) {
+          // Whatever the running load brings is checked against the newest digest when it ends.
+          if (typeof incoming === 'string') have.wantDigest = incoming;
+        } else if (!have.loaded) {
+          loadDetail(have);
+        } else if (differs && !have.inflight) reviewAgain(have);
       }
       return;
     }
-    const card = makeCard(view);
+    const card = makeCard(shownView(null, view));
+    if (view.can_decide === true && typeof view.arguments_sha256 === 'string') card.wantDigest = view.arguments_sha256;
     st.cards.set(view.id, card);
     insertCard(card);
     renderCard(card);
     updateTab();
     if (view.can_decide === true) loadDetail(card);
-    // A request from someone not in the list yet (a grant made while the page was open): fetch the list again.
-    if (view.user && !st.people.some((p) => p.user && p.user.username === view.user.username)) loadPeople();
+    // A request from someone not in the list yet (a grant made while the page was open): fetch the list again, once per person.
+    const who = view.user && view.user.username;
+    if (typeof who === 'string' && !st.askedPeople.has(who) && !st.people.some((p) => p.user && p.user.username === who)) {
+      st.askedPeople.add(who);
+      loadPeople();
+    }
   }
 
   function removeCard(id, message) {
@@ -371,8 +399,37 @@
 
   // Loads the one approval so its arguments are drawn from the response text (numbers and member order as sent), as on an own
   // card. `okText` becomes the card status once they are shown.
+  // A call while a load is in flight queues exactly one reload to run after it (the later call's texts win) and returns a promise
+  // for that reload, so the card never stays on arguments an older answer showed.
   async function loadDetail(card, okText, okErr) {
-    if (card.loading) return;
+    if (card.loading) {
+      if (!card.queued) {
+        card.queued = { okText, okErr, done: null };
+        card.queued.promise = new Promise((resolve) => {
+          card.queued.done = resolve;
+        });
+      } else {
+        card.queued.okText = okText;
+        card.queued.okErr = okErr;
+      }
+      return card.queued.promise;
+    }
+    await loadOnce(card, okText, okErr);
+    while (card.queued) {
+      const q = card.queued;
+      card.queued = null;
+      if (st.cards.get(card.id) === card) await loadOnce(card, q.okText, q.okErr);
+      q.done();
+    }
+    // The newest digest a frame announced while this ran must be the one displayed.
+    const want = card.wantDigest;
+    card.wantDigest = null;
+    if (st.cards.get(card.id) === card && card.loaded && typeof want === 'string' && card.detail && want !== card.detail.arguments_sha256) {
+      await reviewAgain(card);
+    }
+  }
+
+  async function loadOnce(card, okText, okErr) {
     card.loading = true;
     card.loaded = false;
     card.detailError = false;
@@ -387,6 +444,7 @@
     if (p.meta.state !== 'pending') return removeCard(card.id, 'Already ' + S(p.meta.state) + ': ' + S(card.view.tool));
     if (p.meta.can_decide !== true) {
       // The grant or the user's tool permission changed: the card turns read-only, with its explanation.
+      card.detail = null;
       card.view = p.meta;
       renderCard(card);
       return;
@@ -443,18 +501,34 @@
     }, WAIT_202_MS);
   }
 
+  function lateOutcome(card, decision, r) {
+    const what = S(card.view.tool) + ' for ' + nameOf(card.view);
+    const code = r.body && r.body.code;
+    if (r.status === 200) return kit().cap(S(r.body.state || decision)) + ': ' + what;
+    if (r.status === 202) return 'Decision sent, waiting for confirmation: ' + what;
+    if (r.status === 409 && code === 'not_pending') return COPY.decided;
+    if (r.status === 404) return COPY.gone;
+    if (r.status === 0 || r.status === 502 || r.status === 504 || r.status === 408) return 'The decision may not have been recorded: ' + what;
+    return 'The decision was not recorded: ' + what;
+  }
+
   async function decide(card, decision) {
     if (card.inflight || card.waiting || !card.loaded || card.view.can_decide !== true) return;
     card.hadFocus = card.root.contains(doc.activeElement);
     card.inflight = true;
     kit().setStatus(card, 'Sending...');
     updateButtons(card);
+    const gen = st.gen;
     const r = await api('/api/delegated/approvals/' + encodeURIComponent(card.id) + '/decision', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ decision, arguments_sha256: card.detail.arguments_sha256 }),
     });
-    if (st.cards.get(card.id) !== card) return;
+    if (st.cards.get(card.id) !== card) {
+      // The page was left (or reopened) while the decision was on its way: the card is gone, so the outcome goes in a toast.
+      if (gen !== st.gen) st.hooks.toast(lateOutcome(card, decision, r));
+      return;
+    }
     card.inflight = false;
     const code = r.body && r.body.code;
     const tool = S(card.view.tool);
@@ -514,7 +588,7 @@
   }
 
   const relister = L.makeRelister({
-    list: () => (st.shown ? listPending() : new Promise(() => {})),
+    list: () => (st.shown ? listPending() : Promise.resolve(null)),
     apply: applyPending,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   });
@@ -632,25 +706,36 @@
     return li;
   }
 
+  // core's list takes one `state` at a time and has no "not pending", so the decided rows are the newest of each of the four
+  // decided states, merged newest first (a page of HISTORY_LIMIT per state holds every row the merged top HISTORY_LIMIT can use).
+  const DECIDED_STATES = ['approved', 'denied', 'expired', 'cancelled'];
+
   async function loadHistory() {
     const gen = ++st.historyGen;
-    const r = await api('/api/delegated/approvals?limit=' + HISTORY_LIMIT);
+    const rs = await Promise.all(DECIDED_STATES.map((s) => api('/api/delegated/approvals?state=' + s + '&limit=' + HISTORY_LIMIT)));
     if (gen !== st.historyGen || !st.shown) return;
     const err = $('delegated-history-error');
     const list = $('delegated-history');
-    if (r.status === 404) {
+    if (rs.every((r) => r.status === 404)) {
       list.replaceChildren();
       err.hidden = true;
       $('delegated-history-empty').hidden = false;
       return;
     }
-    if (r.status !== 200 || !Array.isArray(r.body.items)) {
-      err.textContent = 'Could not load recent decisions (' + S(r.body.message || r.status) + ').';
+    const bad = rs.find((r) => r.status !== 200 || !Array.isArray(r.body.items));
+    if (bad) {
+      err.textContent = 'Could not load recent decisions (' + S(bad.body.message || bad.status) + ').';
       err.hidden = false;
       return;
     }
     err.hidden = true;
-    const rows = r.body.items.filter((v) => v && v.state !== 'pending').map(historyRow);
+    const at = (v) => Date.parse(v.created_at) || 0;
+    const items = rs
+      .flatMap((r) => r.body.items)
+      .filter((v) => v && typeof v === 'object' && v.state !== 'pending')
+      .sort((a, b) => at(b) - at(a) || String(b.id).localeCompare(String(a.id)))
+      .slice(0, HISTORY_LIMIT);
+    const rows = items.map(historyRow);
     list.replaceChildren(...rows);
     $('delegated-history-empty').hidden = rows.length > 0;
   }
@@ -662,6 +747,7 @@
     st.shown = true;
     st.gen += 1;
     st.ready = false;
+    st.askedPeople.clear();
     setNotice('');
     setConn('connecting');
     updateTab();

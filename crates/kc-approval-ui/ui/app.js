@@ -27,6 +27,7 @@
     loggingOut: false,
     probing: false,
     view: 'pending',
+    delegated: { access: 'unknown' }, // as tools.access: 'no' (a backend without the routes) hides the tab and sends a link to Pending
     tools: { access: 'unknown' }, // 'unknown' until the probe answers, then 'yes' or 'no' (no keeps the tab hidden)
     history: { filter: 'all', cursor: null, loading: false, gen: 0, userMore: 0 },
   };
@@ -951,6 +952,12 @@
       return;
     }
     if (R.delegatedLink(hash)) {
+      if (app.delegated.access === 'no') {
+        if (app.view !== 'pending') showView('pending');
+        setLinkNotice('Acting for others is not available on this server.');
+        return;
+      }
+      setLinkNotice('');
       showView('delegated');
       D.show();
       return;
@@ -1020,6 +1027,7 @@
     if (app.leaving) return;
     app.tools.access = result === 'no' ? 'no' : 'yes';
     $('tab-tools').hidden = result === 'no';
+    $('tab-tools').dataset.probed = '1'; // for tests: the tab's visibility is final
     if (R.toolsLinkId(location.hash) || location.hash.startsWith('#tool=')) route();
   }
 
@@ -1027,7 +1035,10 @@
   async function probeDelegated() {
     const result = await D.probe();
     if (app.leaving) return;
+    app.delegated.access = result === 'no' ? 'no' : 'yes';
     $('tab-delegated').hidden = result === 'no';
+    $('tab-delegated').dataset.probed = '1';
+    if (result === 'no' && R.delegatedLink(location.hash)) route();
   }
 
   // ---- start --------------------------------------------------------------------------------
