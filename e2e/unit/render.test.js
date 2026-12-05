@@ -363,6 +363,14 @@ test('runText labels an approval asked inside a subagent run, escaped', () => {
   assert.equal(R.runText({ agent_run: { profile: 'a‮b', mode: 'back​ground' } }), 'inside subagent run a\\u202Eb (back\\u200Bground)');
 });
 
+test('runText names a direct tool call as one, not as a subagent run', () => {
+  const call = (parked) => ({ parked, agent_run: { id: 'x', profile: 'kubeclaw-tool-call', mode: 'background' } });
+  assert.equal(R.runText(call(true)), 'a direct tool call through the API; the call is waiting for this decision');
+  assert.equal(R.runText(call(false)), 'a direct tool call through the API');
+  // Only the exact reserved name: a profile that merely resembles it is an ordinary run.
+  assert.equal(R.runText({ agent_run: { profile: 'kubeclaw_tool_call', mode: 'background' } }), 'inside subagent run kubeclaw_tool_call (background)');
+});
+
 test('runText says a parked request is waiting for the decision', () => {
   const v = { agent_run: { id: 'r1', profile: 'p', mode: 'background' }, parked: true };
   assert.equal(R.runText(v), 'inside subagent run p (background); the run is waiting for this decision');

@@ -5,7 +5,7 @@ const { defineConfig, devices } = require('@playwright/test');
 
 module.exports = defineConfig({
   testDir: './tests',
-  testMatch: 'two-ui.spec.js',
+  testMatch: ['two-ui.spec.js', 'api-approvals.spec.js'],
   // Builds kc-approval-ui (the UI is embedded in the binary).
   globalSetup: require.resolve('./global-setup.js'),
   // One worker, one fixture, tests in order: they share one user, whose pending approvals must not mix.
