@@ -99,15 +99,33 @@ test('a delegate approves the owner\'s direct tool call on "Acting for others", 
   expect(Object.keys(cluster.jobs()).filter((j) => !(j in before) && j.includes(begun.json.id))).toEqual([]);
 
   // Approve: the card goes, the call completes with the tool's output (from exactly one new Job).
-  await card.getByTestId('approve').click();
-  await expect(card).toHaveCount(0);
-  await expect(T(ui, 'toasts')).toContainText(`Approved: ${cluster.tools.gated} for ${owner.user}`);
-  const done = await waitStatus(cluster, path, TERMINAL);
+  // Jobs are reaped soon after they finish, so the namespace is watched while the call runs.
+  const started = {};
+  let watching = true;
+  const scan = () => {
+    for (const [name, image] of Object.entries(cluster.jobs())) if (!(name in before)) started[name] = image;
+  };
+  const watch = (async () => {
+    while (watching) {
+      scan();
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  })();
+  let done;
+  try {
+    await card.getByTestId('approve').click();
+    await expect(card).toHaveCount(0);
+    await expect(T(ui, 'toasts')).toContainText(`Approved: ${cluster.tools.gated} for ${owner.user}`);
+    done = await waitStatus(cluster, path, TERMINAL);
+    scan();
+  } finally {
+    watching = false;
+    await watch;
+  }
   expect(done.status).toBe('completed');
   expect(done.is_error).toBe(false);
   expect(done.result).toContain(marker);
-  const started = Object.entries(cluster.jobs()).filter(([name]) => !(name in before));
-  expect(started.filter(([, image]) => image.includes('tool-http-get'))).toHaveLength(1);
+  expect(Object.values(started).filter((image) => image.includes('tool-http-get'))).toHaveLength(1);
   // The delegate's history says they decided it.
   await expect(T(ui, 'delegated-history-item').filter({ hasText: cluster.tools.gated }).first()).toContainText('Decided by you');
 
