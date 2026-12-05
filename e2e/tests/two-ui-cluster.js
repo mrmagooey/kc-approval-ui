@@ -293,7 +293,8 @@ async function startCluster() {
     fs.writeFileSync(ceilingFile, JSON.stringify(instanceBody(API_ROLE)));
     const putInstance = admin(['channel-instance', 'put', '--file', ceilingFile]);
     if (putInstance.status !== 0) throw new Error(`channel-instance put ${API_INSTANCE}: ${putInstance.stderr}`);
-    const minted = admin(['api-key', 'create', '--username', PRINCIPAL, '--name', `twoui-${Date.now()}`]);
+    const apiKeyName = `twoui-client-${Date.now()}`;
+    const minted = admin(['api-key', 'create', '--username', PRINCIPAL, '--name', apiKeyName]);
     const apiKey = minted.stdout.trim();
     if (minted.status !== 0 || !apiKey.startsWith('kcak_')) throw new Error(`api-key create for ${PRINCIPAL}: ${minted.status} ${minted.stderr}`);
 
@@ -360,7 +361,7 @@ async function startCluster() {
       approvals: { origin: uiOrigin, user: PRINCIPAL, password },
       operator: { user: ADMIN, password: ADMIN_PASSWORD },
       // The coordinator's API listener and an ordinary key of the principal (no approvals flag).
-      api: { url: undo.adminUrl, key: apiKey },
+      api: { url: undo.adminUrl, key: apiKey, keyName: apiKeyName },
       tools: TOOLS,
       image,
       instance: INSTANCE,

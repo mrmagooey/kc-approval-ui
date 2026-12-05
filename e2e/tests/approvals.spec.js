@@ -133,6 +133,24 @@ test('history rows show the run label of a request asked inside a subagent run',
   await expect(T(page, 'history-item').filter({ hasText: 'files__delete' })).not.toContainText('inside subagent run');
 });
 
+test('a request made with an API key names that key on the card and in the history', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const api_key = { id: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0', name: 'ci-pipeline' };
+  const keyed = await approval(stack, { tool: 'mail__send', agent_run: { id: 'run-1', profile: 'kubeclaw-tool-call', mode: 'background', api_key }, parked: true });
+  const plain = await approval(stack, { tool: 'files__delete', agent_run: { id: 'run-2', profile: 'researcher', mode: 'background' }, parked: true });
+  const meta = card(page, keyed.id).getByTestId('meta');
+  await expect(meta).toContainText('API keyci-pipeline (key 0f1e2d3c)');
+  await expect(meta).toContainText('Requested byA program, through the API.');
+  // A request no key made (a signed-in session, or a chat turn) has no such line.
+  await expect(card(page, plain.id).getByTestId('meta')).not.toContainText('API key');
+  await card(page, keyed.id).getByTestId('approve').click();
+  await card(page, plain.id).getByTestId('deny').click();
+  await expect(cards(page)).toHaveCount(0);
+  await T(page, 'tab-history').click();
+  await expect(T(page, 'history-item').filter({ hasText: 'mail__send' })).toContainText('API key ci-pipeline (key 0f1e2d3c)');
+  await expect(T(page, 'history-item').filter({ hasText: 'files__delete' })).not.toContainText('API key');
+});
+
 test('deny removes the card', async ({ page, stack }) => {
   await signIn(page, stack);
   const a = await approval(stack);
