@@ -1,30 +1,35 @@
 //! Delegated access, as kubeclaw-core serves it (docs/specs/2026-12-05-v2-delegated-access.md): `/v1/delegated/users`,
-//! `/v1/delegated/approvals` (list, one, events, decision) and `/v1/access-grants/mine`, plus the control endpoints that make
+//! `/v1/delegated/approvals` (list, one, events, decision) and `/v1/access-grants`, plus the control endpoints that make
 //! grants. Only the approvals scopes have routes here; the other scopes are granted and listed but nothing serves them.
 //!
-//! The rules are core's: a grant is active until it is revoked or expires; `approvals_decide` implies `approvals_read`; an
-//! approval shows `arguments` and `arguments_sha256` only when `can_decide` (pending, `approvals_decide` on its owner, and the
-//! delegate holds `invoke` on the tool); an owner the delegate has no grant on is a plain 404, like a missing id.
+//! The rules are core's: a grant is active until it is revoked or expires (or its delegate is an integration user);
+//! `approvals_decide` implies `approvals_read`; an approval shows `arguments` and `arguments_sha256` only when `can_decide`
+//! (pending, `approvals_decide` on its owner, and the delegate holds `invoke` on every resource the call needed: modelled here as
+//! the tool, see `delegated_set_tool_grant`); an owner the delegate has no grant on is a plain 404, like a missing id. Input is
+//! strict: an unknown query parameter is `400 unknown_parameter`, a decision body field `400 unknown_field`; lists page by keyset
+//! (`limit` 1..500, default 100, `cursor`); timestamps are `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+
+#![allow(clippy::result_large_err)]
 
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::admin::{approver, bearer, decode_cursor, STATES};
-use crate::json::{bad, err, AdminJson, AdminQuery};
+use crate::json::{bad, err};
 use crate::state::{Approval, Ev, Inner, Shared};
 
 type S = State<Arc<Shared>>;
@@ -53,7 +58,9 @@ pub struct Grant {
 
 impl Grant {
     fn active(&self) -> bool {
-        self.revoked_at.is_none() && self.expires_at.is_none_or(|e| e > Utc::now())
+        self.revoked_at.is_none()
+            && self.expires_at.is_none_or(|e| e > Utc::now())
+            && !self.delegate_integration
     }
 
     fn has(&self, scope: &str) -> bool {
@@ -69,6 +76,90 @@ pub struct DelegatedState {
     /// `(delegate, tool)` pairs the delegate may NOT invoke.
     pub no_tool_grant: HashSet<(Uuid, String)>,
     pub decisions: Vec<Value>,
+}
+
+/// An instant in the one format of these routes: RFC 3339 UTC, millisecond precision, `Z`.
+fn ms(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+/// Rewrites the instants of an approval object into the format of these routes.
+fn stamp(v: &mut Value) {
+    for k in ["created_at", "expires_at", "decided_at"] {
+        let t = v[k]
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| ms(t.with_timezone(&Utc)));
+        if let Some(t) = t {
+            v[k] = json!(t);
+        }
+    }
+}
+
+/// The query of a strict route: every parameter must be one of `allowed`, none may repeat (`400 unknown_parameter`,
+/// `400 duplicate_parameter`, each with `field`); the values come back by name.
+fn strict_query(raw: Option<&str>, allowed: &[&str]) -> Result<Vec<(String, String)>, Response> {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
+        if !allowed.contains(&k.as_ref()) {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "unknown_parameter",
+                "that is not a parameter of this route",
+                json!({"field": k.chars().take(64).collect::<String>()}),
+            ));
+        }
+        if seen.iter().any(|(n, _)| *n == k) {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "duplicate_parameter",
+                "a parameter was given more than once",
+                json!({"field": k.as_ref()}),
+            ));
+        }
+        seen.push((k.into_owned(), v.into_owned()));
+    }
+    Ok(seen)
+}
+
+fn param<'a>(q: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    q.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+/// `limit` (1..=500, default 100) of a strict query.
+fn limit_of(q: &[(String, String)]) -> Result<usize, Response> {
+    match param(q, "limit") {
+        None => Ok(100),
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=500).contains(&n) => Ok(n),
+            _ => Err(bad(
+                "invalid_limit",
+                "limit must be between 1 and 500",
+                "limit",
+            )),
+        },
+    }
+}
+
+/// A cursor over `[a, b]` strings, as the fake issues them.
+fn encode_pair(a: &str, b: &str) -> String {
+    URL_SAFE_NO_PAD.encode(json!([a, b]).to_string())
+}
+
+fn decode_pair(c: &str) -> Option<(String, String)> {
+    let bytes = URL_SAFE_NO_PAD.decode(c).ok()?;
+    let parts: Vec<String> = serde_json::from_slice(&bytes).ok()?;
+    let [a, b] = <[String; 2]>::try_from(parts).ok()?;
+    Some((a, b))
+}
+
+fn cursor_of(q: &[(String, String)]) -> Result<Option<(String, String)>, Response> {
+    match param(q, "cursor") {
+        None => Ok(None),
+        Some(c) => decode_pair(c)
+            .map(Some)
+            .ok_or_else(|| bad("invalid_cursor", "the cursor is not valid", "cursor")),
+    }
 }
 
 fn name_of(g: &Inner, id: Uuid) -> String {
@@ -120,6 +211,7 @@ fn project(g: &Inner, delegate: Uuid, a: &Approval, grant: &Grant) -> Value {
         .filter(|d| d["id"] == json!(delegate))
         .cloned();
     v["decided_by"] = mine.unwrap_or(Value::Null);
+    stamp(&mut v);
     v["user"] = label(g, grant);
     v["can_decide"] = json!(false);
     if a.state == "pending" && grant.has("approvals_decide") && tool_ok(g, delegate, &a.tool) {
@@ -162,7 +254,7 @@ fn not_found(field: Option<&str>) -> Response {
     )
 }
 
-pub async fn users(State(s): S, headers: HeaderMap) -> Response {
+pub async fn users(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     let g = s.lock();
     if disabled(&g) {
         return bare_404();
@@ -171,24 +263,45 @@ pub async fn users(State(s): S, headers: HeaderMap) -> Response {
         Ok(me) => me,
         Err(r) => return r,
     };
-    let mut items: Vec<(String, Value)> = g
+    let q = match strict_query(raw.as_deref(), &["limit", "cursor"]) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let limit = match limit_of(&q) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let after = match cursor_of(&q) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    // One item per active grant, ordered by (username, grant id): the keyset.
+    let mut items: Vec<((String, String), Value)> = g
         .delegated
         .grants
         .iter()
         .filter(|x| x.delegate == me && x.active())
         .map(|x| {
             (
-                name_of(&g, x.target),
-                json!({"user": label(&g, x), "grant_id": x.id, "scopes": x.scopes, "expires_at": x.expires_at}),
+                (name_of(&g, x.target), x.id.to_string()),
+                json!({"user": label(&g, x), "grant_id": x.id, "scopes": x.scopes, "expires_at": x.expires_at.map(ms)}),
             )
         })
+        .filter(|(k, _)| after.as_ref().is_none_or(|a| k > a))
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
+    let more = items.len() > limit;
+    items.truncate(limit);
+    let next = more
+        .then(|| items.last())
+        .flatten()
+        .map(|(k, _)| encode_pair(&k.0, &k.1));
     let items: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
-    Json(json!({"items": items, "next_cursor": null})).into_response()
+    Json(json!({"items": items, "next_cursor": next})).into_response()
 }
 
-pub async fn mine(State(s): S, headers: HeaderMap) -> Response {
+/// `GET /v1/access-grants`: every grant, active and past, in which the caller is the target, newest first.
+pub async fn grants(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     let g = s.lock();
     if disabled(&g) {
         return bare_404();
@@ -196,45 +309,63 @@ pub async fn mine(State(s): S, headers: HeaderMap) -> Response {
     let me = match approver(&g, &headers) {
         Ok(me) => me,
         Err(r) => return r,
+    };
+    let q = match strict_query(raw.as_deref(), &["limit", "cursor"]) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let limit = match limit_of(&q) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let after = match cursor_of(&q) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let key = |x: &Grant| {
+        (
+            x.created_at.timestamp_micros().to_string(),
+            x.id.to_string(),
+        )
     };
     let mut rows: Vec<&Grant> = g
         .delegated
         .grants
         .iter()
         .filter(|x| x.target == me)
+        .filter(|x| {
+            after.as_ref().is_none_or(|(t, id)| {
+                let t = t.parse::<i64>().unwrap_or(i64::MAX);
+                (x.created_at.timestamp_micros(), x.id.to_string()) < (t, id.clone())
+            })
+        })
         .collect();
-    rows.sort_by_key(|x| std::cmp::Reverse(x.created_at));
+    rows.sort_by_key(|x| std::cmp::Reverse((x.created_at.timestamp_micros(), x.id.to_string())));
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = more
+        .then(|| rows.last())
+        .flatten()
+        .map(|x| encode_pair(&key(x).0, &key(x).1));
     let items: Vec<Value> = rows
         .iter()
         .map(|x| {
             json!({
                 "id": x.id,
-                "delegate": {"username": name_of(&g, x.delegate), "integration": x.delegate_integration},
+                "delegate": {"id": x.delegate, "username": name_of(&g, x.delegate), "integration": x.delegate_integration},
                 "scopes": x.scopes,
                 "reason": x.reason,
-                "granted_at": x.created_at,
-                "expires_at": x.expires_at,
-                "revoked_at": x.revoked_at,
+                "created_at": ms(x.created_at),
+                "expires_at": x.expires_at.map(ms),
+                "revoked_at": x.revoked_at.map(ms),
                 "active": x.active(),
             })
         })
         .collect();
-    Json(json!({"items": items, "next_cursor": null})).into_response()
+    Json(json!({"items": items, "next_cursor": next})).into_response()
 }
 
-#[derive(Deserialize)]
-pub struct ListQuery {
-    user: Option<String>,
-    state: Option<String>,
-    limit: Option<u32>,
-    cursor: Option<String>,
-}
-
-pub async fn list(
-    State(s): S,
-    headers: HeaderMap,
-    AdminQuery(q): AdminQuery<ListQuery>,
-) -> Response {
+pub async fn list(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     let g = s.lock();
     if disabled(&g) {
         return bare_404();
@@ -243,29 +374,33 @@ pub async fn list(
         Ok(me) => me,
         Err(r) => return r,
     };
-    if let Some(st) = &q.state {
-        if !STATES.contains(&st.as_str()) {
+    let q = match strict_query(raw.as_deref(), &["user", "status", "limit", "cursor"]) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let status = param(&q, "status");
+    if let Some(st) = status {
+        if !STATES.contains(&st) {
             return bad(
-                "invalid_state",
-                "state must be one of pending, approved, denied, expired, cancelled",
-                "state",
+                "invalid_status",
+                "status must be one of pending, approved, denied, expired, cancelled",
+                "status",
             );
         }
     }
-    let limit = match q.limit {
-        None => 100,
-        Some(n) if (1..=500).contains(&n) => n as usize,
-        Some(_) => return bad("invalid_limit", "limit must be between 1 and 500", "limit"),
+    let limit = match limit_of(&q) {
+        Ok(n) => n,
+        Err(r) => return r,
     };
-    let after = match q.cursor.as_deref().map(decode_cursor) {
+    let after = match param(&q, "cursor").map(decode_cursor) {
         None => None,
         Some(Some(k)) => Some(k),
         Some(None) => return bad("invalid_cursor", "the cursor is not valid", "cursor"),
     };
     let grants: Vec<&Grant> = visible(&g, me, "approvals_read").collect();
-    let only = match &q.user {
+    let only = match param(&q, "user") {
         None => None,
-        Some(name) => match grants.iter().find(|x| &name_of(&g, x.target) == name) {
+        Some(name) => match grants.iter().find(|x| name_of(&g, x.target) == name) {
             Some(x) => Some(x.target),
             None => return not_found(Some("user")),
         },
@@ -274,7 +409,7 @@ pub async fn list(
         .approvals
         .iter()
         .filter(|a| only.is_none_or(|o| a.owner == o))
-        .filter(|a| q.state.as_ref().is_none_or(|st| &a.state == st))
+        .filter(|a| status.is_none_or(|st| a.state == st))
         .filter(|a| after.is_none_or(|k| a.key() < k))
         .filter_map(|a| grants.iter().find(|x| x.target == a.owner).map(|x| (a, *x)))
         .collect();
@@ -288,7 +423,12 @@ pub async fn list(
     Json(json!({"items": items, "next_cursor": next})).into_response()
 }
 
-pub async fn get_one(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> Response {
+pub async fn get_one(
+    State(s): S,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let g = s.lock();
     if disabled(&g) {
         return bare_404();
@@ -297,6 +437,9 @@ pub async fn get_one(State(s): S, headers: HeaderMap, Path(id): Path<String>) ->
         Ok(me) => me,
         Err(r) => return r,
     };
+    if let Err(r) = strict_query(raw.as_deref(), &[]) {
+        return r;
+    }
     let found = id
         .parse::<Uuid>()
         .ok()
@@ -312,17 +455,75 @@ pub async fn get_one(State(s): S, headers: HeaderMap, Path(id): Path<String>) ->
     }
 }
 
-#[derive(Deserialize)]
-pub struct DecisionBody {
+struct DecisionBody {
     decision: String,
     arguments_sha256: String,
+}
+
+/// The decision body, strict as core's: `invalid_content_type`, `invalid_json`, `invalid_body` (not an object or a wrong type),
+/// `unknown_field` and `missing_field` (each with `field`).
+fn decision_body(headers: &HeaderMap, body: &[u8]) -> Result<DecisionBody, Response> {
+    let json_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "application/json" || v.starts_with("application/json;")
+        });
+    if !json_type {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid_content_type",
+            "the request needs a `Content-Type: application/json` header",
+            json!({}),
+        ));
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            "the request body is not valid JSON",
+            json!({}),
+        ));
+    };
+    let Some(o) = v.as_object() else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "the request body does not match the expected shape",
+            json!({}),
+        ));
+    };
+    if let Some(k) = o
+        .keys()
+        .find(|k| !["decision", "arguments_sha256"].contains(&k.as_str()))
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "unknown_field",
+            "that is not a field of this request",
+            json!({"field": k.chars().take(64).collect::<String>()}),
+        ));
+    }
+    let take = |name: &str| -> Result<String, Response> {
+        match o.get(name) {
+            None => Err(bad("missing_field", "a required field is missing", name)),
+            Some(Value::String(t)) => Ok(t.clone()),
+            Some(_) => Err(bad("invalid_body", "the field has an invalid value", name)),
+        }
+    };
+    Ok(DecisionBody {
+        decision: take("decision")?,
+        arguments_sha256: take("arguments_sha256")?,
+    })
 }
 
 pub async fn decide(
     State(s): S,
     headers: HeaderMap,
     Path(id): Path<String>,
-    AdminJson(b): AdminJson<DecisionBody>,
+    RawQuery(raw): RawQuery,
+    body: axum::body::Bytes,
 ) -> Response {
     let mut g = s.lock();
     if disabled(&g) {
@@ -330,6 +531,14 @@ pub async fn decide(
     }
     let me = match approver(&g, &headers) {
         Ok(me) => me,
+        Err(r) => return r,
+    };
+    if let Err(r) = strict_query(raw.as_deref(), &[]) {
+        return r;
+    }
+    // As core's extractors: the query and the body are checked before anything is looked up.
+    let b = match decision_body(&headers, &body) {
+        Ok(b) => b,
         Err(r) => return r,
     };
     let Some((owner, tool)) = id
@@ -347,7 +556,7 @@ pub async fn decide(
         return err(
             StatusCode::FORBIDDEN,
             "tool_grant_required",
-            "you need permission to use this tool yourself before you can decide",
+            "deciding this approval needs your own grant to invoke every resource it uses; it is read-only for you",
             json!({}),
         );
     }
@@ -385,7 +594,7 @@ pub async fn decide(
             json!({"field": "arguments_sha256"}),
         );
     }
-    a.decided_by = Some(json!({"id": me, "username": me_name}));
+    a.decided_by = Some(json!({"id": me, "username": me_name, "integration": false}));
     s.resolve_locked(&mut g, id, state, "delegate");
     g.delegated.decisions.push(json!({
         "approval_id": id,
@@ -404,7 +613,7 @@ fn sse(name: &str, data: &Value) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
-pub async fn events(State(s): S, headers: HeaderMap) -> Response {
+pub async fn events(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     let (me, keepalive, mut rx, snapshot) = {
         let g = s.lock();
         if disabled(&g) {
@@ -414,6 +623,9 @@ pub async fn events(State(s): S, headers: HeaderMap) -> Response {
             Ok(me) => me,
             Err(r) => return r,
         };
+        if let Err(r) = strict_query(raw.as_deref(), &[]) {
+            return r;
+        }
         let grants: Vec<&Grant> = visible(&g, me, "approvals_read").collect();
         let snapshot: Vec<Value> = g
             .approvals

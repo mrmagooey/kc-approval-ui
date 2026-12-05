@@ -67,11 +67,11 @@ test('cannotDecideText: see-only grant versus a missing tool permission', () => 
   const view = { state: 'pending', can_decide: false };
   assert.equal(R.cannotDecideText(view, ['approvals_read']), 'You can see this request but not decide it.');
   assert.equal(R.cannotDecideText(view, ['approvals_read', 'usage_read']), 'You can see this request but not decide it.');
-  assert.equal(R.cannotDecideText(view, ['approvals_decide']), 'You need permission to use this tool yourself before you can decide.');
-  assert.equal(R.cannotDecideText(view, ['usage_read', 'approvals_decide']), 'You need permission to use this tool yourself before you can decide.');
+  assert.equal(R.cannotDecideText(view, ['approvals_decide']), 'You need every permission this call uses before you can decide.');
+  assert.equal(R.cannotDecideText(view, ['usage_read', 'approvals_decide']), 'You need every permission this call uses before you can decide.');
   // The scopes are unknown (the list has not arrived): the safe line.
   assert.equal(R.cannotDecideText(view, undefined), 'You can see this request but not decide it.');
-  assert.equal(R.cannotDecideText({ state: 'pending' }, ['approvals_decide']), 'You need permission to use this tool yourself before you can decide.');
+  assert.equal(R.cannotDecideText({ state: 'pending' }, ['approvals_decide']), 'You need every permission this call uses before you can decide.');
 });
 
 test('scopesFor finds the grant for the person a request is about, by id or username', () => {
@@ -117,10 +117,10 @@ test('resolutionText names the delegate when it is given the approval', () => {
 const ago = '2020-01-01T00:00:00Z';
 const later = '2099-01-01T00:00:00Z';
 const grant = (o) => ({
-  delegate: { username: 'bob', integration: false },
+  delegate: { id: 'u-bob', username: 'bob', integration: false },
   scopes: ['approvals_decide'],
   reason: 'covering for leave',
-  granted_at: '2026-12-01T10:00:00Z',
+  created_at: '2026-12-01T10:00:00.000Z',
   expires_at: later,
   revoked_at: null,
   active: true,
@@ -135,7 +135,7 @@ test('grantRows: an active grant says who, what, why, since and until', () => {
       who: 'bob',
       can: ['See approvals', 'Approve or decline'],
       reason: 'covering for leave',
-      since: 'T(2026-12-01T10:00:00Z)',
+      since: 'T(2026-12-01T10:00:00.000Z)',
       until: 'Until T(' + later + ')',
       note: '',
     },
@@ -157,6 +157,16 @@ test('grantRows: ended grants are apart, with why they ended', () => {
   );
   assert.deepEqual(rows.active.map((r) => r.who), ['carol']);
   assert.deepEqual(rows.ended.map((r) => r.note), ['Revoked T(2026-12-02T00:00:00Z)', 'Expired T(' + ago + ')', 'No longer active']);
+});
+
+test('grantRows: core sends newest first with active and ended mixed; each group is shown newest first', () => {
+  const at = (n, o) => grant({ delegate: { id: 'u' + n, username: 'u' + n, integration: false }, created_at: '2026-12-0' + n + 'T00:00:00.000Z', ...o });
+  const rows = R.grantRows(
+    [at(5, { active: false, revoked_at: '2026-12-06T00:00:00.000Z' }), at(4), at(3, { active: false, revoked_at: '2026-12-06T00:00:00.000Z' }), at(1), at(2)],
+    fmt,
+  );
+  assert.deepEqual(rows.active.map((r) => r.who), ['u4', 'u2', 'u1']);
+  assert.deepEqual(rows.ended.map((r) => r.who), ['u5', 'u3']);
 });
 
 test('grantRows: integration users are labelled, text is escaped, junk is skipped', () => {

@@ -17,7 +17,7 @@
   const COPY = {
     gone: 'This request is no longer available to you.',
     decided: 'Someone already decided this.',
-    needTool: 'You need permission to use this tool yourself before you can decide.',
+    needTool: 'You need every permission this call uses before you can decide.',
     unsupported: 'Acting for others is not available on this server.',
     loadFailed: 'Could not load this page. Reload to try again.',
   };
@@ -89,13 +89,28 @@
 
   // ---- the people the user acts for, and who can see the user --------------------------------
 
-  function peopleItems(r) {
-    return r.status === 200 && Array.isArray(r.body.items) ? r.body.items : null;
+  // Every page of a core list, following `next_cursor` until it is null (core pages by keyset and never cuts a list off silently).
+  // Resolves to {status, items, complete} of the first failing page (items null), or of the whole list; `complete` is false only when
+  // the page cap ended it. Pages of the largest size, so a list of a few thousand rows is a handful of requests.
+  const ALL_PAGES = 40;
+  async function pageAll(path) {
+    const items = [];
+    let cursor = '';
+    for (let i = 0; i < ALL_PAGES; i++) {
+      const q = new URLSearchParams({ limit: '500' });
+      if (cursor) q.set('cursor', cursor);
+      const r = await api(path + '?' + q);
+      if (r.status !== 200 || !Array.isArray(r.body.items)) return { status: r.status, body: r.body, items: null, complete: false };
+      items.push(...r.body.items);
+      cursor = typeof r.body.next_cursor === 'string' ? r.body.next_cursor : '';
+      if (!cursor) return { status: 200, body: r.body, items, complete: true };
+    }
+    return { status: 200, body: {}, items, complete: false };
   }
 
   // 'yes' when the tab is worth showing, 'no' when the backend has neither route (an older kubeclaw-core).
   async function probe() {
-    const [u, m] = await Promise.all([api('/api/delegated/users', undefined, true), api('/api/access-grants/mine', undefined, true)]);
+    const [u, m] = await Promise.all([api('/api/delegated/users', undefined, true), api('/api/access-grants', undefined, true)]);
     return u.status === 404 && m.status === 404 ? 'no' : 'yes';
   }
 
@@ -116,9 +131,9 @@
 
   async function loadPeople() {
     const gen = st.gen;
-    const r = await api('/api/delegated/users');
+    const r = await pageAll('/api/delegated/users');
     if (gen !== st.gen) return;
-    const items = peopleItems(r);
+    const items = r.items;
     if (items) st.people = items;
     else if (r.status === 404) st.people = []; // an older backend: nobody to act for
     else setNotice('Could not load the people you act for (' + S(r.body.message || r.status) + ').');
@@ -139,12 +154,12 @@
 
   async function loadMine() {
     const gen = st.gen;
-    const r = await api('/api/access-grants/mine');
+    const r = await pageAll('/api/access-grants');
     if (gen !== st.gen) return;
     const err = $('mine-error');
     err.hidden = true;
     let items = [];
-    if (r.status === 200 && Array.isArray(r.body.items)) items = r.body.items;
+    if (r.items) items = r.items;
     else if (r.status !== 404) {
       err.textContent = 'Could not load who can see you (' + S(r.body.message || r.status) + ').';
       err.hidden = false;
@@ -571,7 +586,7 @@
 
   function listPending() {
     return L.listAll(async (cursor) => {
-      const q = new URLSearchParams({ state: 'pending', limit: '100' });
+      const q = new URLSearchParams({ status: 'pending', limit: '100' });
       if (cursor) q.set('cursor', cursor);
       const r = await api('/api/delegated/approvals?' + q);
       return r.status === 200 && Array.isArray(r.body.items) ? r.body : null;
@@ -706,13 +721,13 @@
     return li;
   }
 
-  // core's list takes one `state` at a time and has no "not pending", so the decided rows are the newest of each of the four
+  // core's list takes one `status` at a time and has no "not pending", so the decided rows are the newest of each of the four
   // decided states, merged newest first (a page of HISTORY_LIMIT per state holds every row the merged top HISTORY_LIMIT can use).
   const DECIDED_STATES = ['approved', 'denied', 'expired', 'cancelled'];
 
   async function loadHistory() {
     const gen = ++st.historyGen;
-    const rs = await Promise.all(DECIDED_STATES.map((s) => api('/api/delegated/approvals?state=' + s + '&limit=' + HISTORY_LIMIT)));
+    const rs = await Promise.all(DECIDED_STATES.map((s) => api('/api/delegated/approvals?status=' + s + '&limit=' + HISTORY_LIMIT)));
     if (gen !== st.historyGen || !st.shown) return;
     const err = $('delegated-history-error');
     const list = $('delegated-history');

@@ -455,10 +455,10 @@
   }
 
   // Why a pending request has no arguments and no buttons, or '' when it can be decided. `scopes` are the grant's scopes for
-  // that person (from the people list). With the decide scope the missing piece is the delegate's own use of the tool.
+  // that person (from the people list). With the decide scope the missing piece is a permission the delegate does not hold themself (the tool, an agent profile, credentials, volumes).
   function cannotDecideText(view, scopes) {
     if (!view || view.state !== 'pending' || view.can_decide === true) return '';
-    return holdsDecide(scopes) ? 'You need permission to use this tool yourself before you can decide.' : 'You can see this request but not decide it.';
+    return holdsDecide(scopes) ? 'You need every permission this call uses before you can decide.' : 'You can see this request but not decide it.';
   }
 
   // How a delegate decided a request, for the history line: "Approved by bob" / "Declined by bob" (on the owner's own page),
@@ -473,7 +473,7 @@
     return verb + ' by ' + escapeInvisible(name);
   }
 
-  // The rows of "Who can see me" from `/v1/access-grants/mine`: grants in force first, ended ones apart. `fmt` formats times.
+  // The rows of "Who can see me" from `/v1/access-grants` (newest first, active and ended mixed): grants in force first, ended ones apart, each newest first. `fmt` formats times.
   function grantRows(items, fmt, now) {
     const at = typeof now === 'number' ? now : Date.now();
     const show = (t) => escapeInvisible(String(fmt ? fmt(t) : t));
@@ -485,19 +485,22 @@
         who: (typeof d.username === 'string' && d.username ? escapeInvisible(d.username) : 'unknown') + (d.integration === true ? ' (integration)' : ''),
         can: scopeList(g.scopes),
         reason: typeof g.reason === 'string' ? escapeInvisible(g.reason) : '',
-        since: typeof g.granted_at === 'string' ? show(g.granted_at) : '',
+        since: typeof g.created_at === 'string' ? show(g.created_at) : '',
         until: untilText(g.expires_at, fmt),
         note: '',
       };
-      if (g.active === true) rows.active.push(row);
+      const made = Date.parse(g.created_at) || 0;
+      if (g.active === true) rows.active.push({ at: made, row });
       else {
         if (typeof g.revoked_at === 'string' && g.revoked_at) row.note = 'Revoked ' + show(g.revoked_at);
         else if (typeof g.expires_at === 'string' && Date.parse(g.expires_at) <= at) row.note = 'Expired ' + show(g.expires_at);
         else row.note = 'No longer active';
-        rows.ended.push(row);
+        rows.ended.push({ at: made, row });
       }
     }
-    return rows;
+    // Core's list is newest first with active and ended grants mixed; each group is shown newest first whatever the order was.
+    const newest = (list) => list.sort((a, b) => b.at - a.at).map((x) => x.row);
+    return { active: newest(rows.active), ended: newest(rows.ended) };
   }
 
   // One person the user acts for, from `/v1/delegated/users`.

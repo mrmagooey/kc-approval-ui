@@ -224,7 +224,7 @@ test('with the decide grant but no permission to use the tool, there is no decis
   await openPage(page);
   const a = await approval(stack, 'alice', { arguments: { secret: 'do-not-show-me' } });
   const c = card(page, a.id);
-  await expect(c.getByTestId('readonly-note')).toHaveText('You need permission to use this tool yourself before you can decide.');
+  await expect(c.getByTestId('readonly-note')).toHaveText('You need every permission this call uses before you can decide.');
   await expect(c.getByTestId('args')).toBeHidden();
   await expect(c.getByTestId('approve')).toBeHidden();
   await expect(c).not.toContainText('do-not-show-me');
@@ -239,7 +239,7 @@ test('losing the tool permission after the card opened turns it read-only on the
   await expect(c.getByTestId('approve')).toBeEnabled();
   await stack.control('/control/delegated_set_tool_grant', { delegate: 'bob', tool: 'files__delete', allowed: false });
   await c.getByTestId('approve').click();
-  await expect(c.getByTestId('readonly-note')).toHaveText('You need permission to use this tool yourself before you can decide.');
+  await expect(c.getByTestId('readonly-note')).toHaveText('You need every permission this call uses before you can decide.');
   await expect(c.getByTestId('approve')).toBeHidden();
   await expect(c.getByTestId('args')).toBeHidden();
   expect(await decisions(stack)).toEqual([]);
@@ -320,24 +320,68 @@ test('Who can see you: active grants, ended ones apart and muted, and the empty 
   await page.reload();
   await expect(T(page, 'mine-empty')).toBeHidden();
   const active = T(page, 'mine-list').getByTestId('mine-item');
-  await expect(active).toHaveCount(2);
+  await expect(active).toHaveCount(1);
   const bob = active.filter({ hasText: 'bob' });
   await expect(bob.getByTestId('mine-can')).toHaveText('Can: See approvals, Approve or decline, See usage');
   await expect(bob.getByTestId('mine-reason')).toHaveText('Why: covering my leave');
   await expect(bob.getByTestId('mine-when')).toContainText('Since');
   await expect(bob.getByTestId('mine-when')).toContainText('Until');
   await expect(bob.getByTestId('mine-note')).toHaveCount(0);
-  const bot = active.filter({ hasText: 'bot' });
-  await expect(bot.getByTestId('mine-who')).toHaveText('bot (integration)');
-  await expect(bot.getByTestId('mine-when')).toContainText('No end date');
   const ended = T(page, 'mine-ended').getByTestId('mine-item');
   await expect(T(page, 'mine-ended-title')).toHaveText('Ended');
-  await expect(ended).toHaveCount(2);
+  await expect(ended).toHaveCount(3);
+  // A grant whose delegate is an integration user is not in force (core's rule): it is listed with the ended ones, labelled.
+  const bot = ended.filter({ hasText: 'bot' });
+  await expect(bot.getByTestId('mine-who')).toHaveText('bot (integration)');
+  await expect(bot.getByTestId('mine-note')).toHaveText('No longer active');
   await expect(ended.filter({ hasText: 'was helping' }).getByTestId('mine-note')).toContainText('Revoked');
   await expect(ended.filter({ hasText: 'old project' }).getByTestId('mine-note')).toContainText('Expired');
   await expect(ended.filter({ hasText: 'was helping' }).getByTestId('mine-can')).toHaveText('Can: See approvals');
   // Ended grants are muted.
   await expect(T(page, 'mine-ended')).toHaveClass(/ended/);
+});
+
+test('Who can see you follows next_cursor: an older active grant on a later page is never missed', async ({ page, stack }) => {
+  await addUser(stack, 'alice');
+  for (const n of ['bob', 'carol', 'dave']) await addUser(stack, n);
+  // Newest first: two ended grants, then the one active grant, which is the oldest.
+  await grant(stack, 'carol', 'alice', ['approvals_read'], { reason: 'ended one', revoked: true, created_at: '2026-12-03T00:00:00Z' });
+  await grant(stack, 'dave', 'alice', ['approvals_read'], { reason: 'ended two', revoked: true, created_at: '2026-12-02T00:00:00Z' });
+  await grant(stack, 'bob', 'alice', ['approvals_decide'], { reason: 'still covering', created_at: '2026-12-01T00:00:00Z' });
+  const limits = [];
+  await page.route('**/api/access-grants?*', async (route) => {
+    const u = new URL(route.request().url());
+    limits.push(u.searchParams.get('limit'));
+    u.searchParams.set('limit', '1');
+    await route.continue({ url: u.toString() });
+  });
+  await signIn(page, stack, 'alice');
+  await openPage(page);
+  const active = T(page, 'mine-list').getByTestId('mine-item');
+  await expect(active).toHaveCount(1);
+  await expect(active.getByTestId('mine-who')).toHaveText('bob');
+  await expect(active.getByTestId('mine-reason')).toHaveText('Why: still covering');
+  await expect(T(page, 'mine-ended').getByTestId('mine-item')).toHaveCount(2);
+  // The page asks for the largest page and follows the cursor to the end.
+  expect(limits.every((l) => l === '500')).toBe(true);
+  expect(limits.length).toBeGreaterThanOrEqual(3);
+});
+
+test('the people list follows next_cursor too', async ({ page, stack }) => {
+  await addUser(stack, 'bob');
+  for (const n of ['alice', 'carol', 'dave']) {
+    await addUser(stack, n);
+    await grant(stack, 'bob', n, ['approvals_read']);
+  }
+  await page.route('**/api/delegated/users?*', async (route) => {
+    const u = new URL(route.request().url());
+    u.searchParams.set('limit', '1');
+    await route.continue({ url: u.toString() });
+  });
+  await signIn(page, stack, 'bob');
+  await openPage(page);
+  await expect(T(page, 'person')).toHaveCount(3);
+  await expect(T(page, 'person-name')).toHaveText(['alice', 'carol', 'dave']);
 });
 
 test('with only ended grants, nobody can see you now', async ({ page, stack }) => {
@@ -404,7 +448,7 @@ test('a redelivery without a digest leaves the card alone; a different digest as
     await route.continue();
   });
   // Lists lose the digest (and the arguments), as an older core's would.
-  await page.route('**/api/delegated/approvals?*state=pending*', async (route) => {
+  await page.route('**/api/delegated/approvals?*status=pending*', async (route) => {
     const r = await route.fetch();
     const body = await r.json();
     for (const v of body.items) {
@@ -418,7 +462,7 @@ test('a redelivery without a digest leaves the card alone; a different digest as
   await expect(c.getByTestId('card-status')).toHaveText('');
   await expect(c.getByTestId('approve')).toBeEnabled();
   expect(detailGets.length).toBe(0);
-  await page.unroute('**/api/delegated/approvals?*state=pending*');
+  await page.unroute('**/api/delegated/approvals?*status=pending*');
 
   // The arguments change: the card says so, holds Approve for a moment, and shows the new digest with the new arguments.
   let release;

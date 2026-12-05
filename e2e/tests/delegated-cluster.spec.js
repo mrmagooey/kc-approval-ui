@@ -2,7 +2,7 @@
 // lets a second user (the delegate) decide for the owner; the delegate signs in to kc-approval-ui, sees the request with its
 // arguments on the "Acting for others" page, approves it, and the tool call completes. Then the owner signs in and sees who decided.
 //
-// Same cluster and fixture as two-ui.spec.js (see two-ui-cluster.js: it creates the delegate, gives it `invoke` on the gated tool and
+// Same cluster and fixture as two-ui.spec.js (see two-ui-cluster.js: it creates the delegate, gives it `invoke` on the gated tool and its credential (a delegate decides only with every resource the call needs) and
 // makes the access grant through `kubeclaw-admin access-grant create`). Needs a core with delegated access and
 // `KUBECLAW_AGENT_RUN_API=true`. NOT run in the fake-backed suite: written against the fixture's helpers, to be run by hand.
 const { test, expect } = require('./two-ui-cluster');

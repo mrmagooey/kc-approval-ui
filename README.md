@@ -349,7 +349,7 @@ kubeclaw-admin access-grant create --delegate <delegate> --target <person> --sco
 The scopes are `approvals_read`, `approvals_decide` (which includes reading), `activity`, `runs_read`, `usage_read` and
 `audit_read`. This tab uses the two approvals scopes; the page lists the others in plain words ("See activity", "See runs",
 "See usage", "See audit history") but shows nothing for them. It needs **kubeclaw-core with delegated access** (branch
-`feat/delegated-access`: `/v1/delegated/users`, `/v1/delegated/approvals*` and `/v1/access-grants/mine`). Against an older
+`feat/delegated-access`: `/v1/delegated/users`, `/v1/delegated/approvals*` and `/v1/access-grants`). Against an older
 core the tab stays hidden, a link to `#delegated` shows empty lists and "Acting for others is not available on this server.",
 and everything else works as before.
 
@@ -361,16 +361,17 @@ What the page shows:
   the user's own card with one more line saying whose request it is: "Requested by alice's assistant", or for a direct
   tool call through the API "A program, through the API, for alice. No assistant chose this call." The tool, reasons, the
   assistant's unverified stated reason and the API key line read as they do on your own page.
-- **Deciding.** Where core says you can decide (the grant has `approvals_decide` **and** you may use that tool yourself),
+- **Deciding.** Where core says you can decide (the grant has `approvals_decide` **and** you hold every permission the call uses yourself: the tool, and any agent profile,
+  credential or volume it needs; a request created before core had this rule can never be decided by a delegate),
   the card shows the arguments exactly as on your own page and Approve and Deny, which send the digest of what you saw.
   Otherwise there are no arguments and no buttons, and one line says why: "You can see this request but not decide it."
-  (a read-only grant), or "You need permission to use this tool yourself before you can decide." (you hold the decide grant
-  but not the tool). If someone decided first the card goes with "Someone already decided this."; if your access ended it goes
+  (a read-only grant), or "You need every permission this call uses before you can decide." (you hold the decide grant
+  but lack one of those permissions). If someone decided first the card goes with "Someone already decided this."; if your access ended it goes
   with "This request is no longer available to you.".
 - **Recently decided.** The last 25 resolved requests of those people. A request you decided reads "Decided by you".
 - **Who can see you.** Every grant that lets someone else see your requests or activity: who (integration accounts are
-  labelled), what they can do, why (the operator's reason), since when and until when. Grants that have ended (revoked or
-  expired) are listed apart, muted, with when. When nobody has access it says "Nobody else can see your requests or
+  labelled), what they can do, why (the operator's reason), since when and until when. Grants that are no longer in force (revoked,
+  expired, or the person's or delegate's account is disabled or is an integration user) are listed apart, muted, with when. When nobody has access it says "Nobody else can see your requests or
   activity." The panel is always on this tab, so the tab is shown to everyone on a core that has delegated access.
 
 On **your own** History, a request a delegate decided reads "Approved by bob" or "Declined by bob" (core's
@@ -438,11 +439,16 @@ Upstream statuses (200, 201, 404, 409, 400, 403,
 429) pass through (204 only for a delete); error bodies are reduced to `{code, message, state?, field?}`; an unreachable coordinator is a 502
 `upstream_unavailable`. `GET /healthz` is unauthenticated and used by the probes.
 
-The Acting for others tab adds `GET /api/delegated/users`, `GET /api/delegated/approvals?user=&state=&limit=&cursor=`,
+The Acting for others tab adds `GET /api/delegated/users?limit=&cursor=`, `GET /api/delegated/approvals?user=&status=&limit=&cursor=`,
 `GET /api/delegated/approvals/:id`, `POST /api/delegated/approvals/:id/decision` (body `{decision, arguments_sha256}`, as
 the own route), `GET /api/delegated/approvals/events` (an event stream relayed per tab: `snapshot`, `approval.created`,
-`approval.resolved`, `reset`, `session_expired`) and `GET /api/access-grants/mine`. Each is core's route of the same
-shape, called with the signed-in user's own session; the UI keeps only the whitelisted query keys and the same error
+`approval.resolved`, `reset`, `session_expired`) and `GET /api/access-grants?limit=&cursor=`. Each is core's route of the same
+shape, called with the signed-in user's own session; core refuses any other query parameter (`400 unknown_parameter`), so the BFF
+forwards only the keys above (`state=` is the owner route's name and is dropped; the filter is `status=`) and none on the single
+approval, the stream and the decision. The two lists page by keyset: the page follows `next_cursor` to the end (largest page, 500),
+so an older active grant is never missed, and sorts grants itself (active first, newest first). The decision body goes to core
+as it came, so its `unknown_field`, `missing_field` and `invalid_body` answers pass through; a body that is not JSON or not sent
+as `application/json` is answered here with core's `invalid_json` / `invalid_content_type`. Error bodies carry the same
 fields. Core's answers pass through (404 for a person or request you cannot see, 403 `tool_grant_required`, 409
 `not_pending`).
 

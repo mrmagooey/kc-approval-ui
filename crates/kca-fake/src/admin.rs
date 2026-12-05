@@ -81,7 +81,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
             "/v1/delegated/approvals/:id/decision",
             post(crate::delegated::decide),
         )
-        .route("/v1/access-grants/mine", get(crate::delegated::mine))
+        .route("/v1/access-grants", get(crate::delegated::grants))
         .layer(middleware::from_fn_with_state(shared.clone(), fail_next))
         .with_state(shared)
 }

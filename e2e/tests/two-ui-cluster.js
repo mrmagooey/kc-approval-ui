@@ -56,7 +56,8 @@ const TOOLS = { plain: 'http_get', gated: 'twoui_gated', editable: 'twoui_edit' 
 const API_INSTANCE = 'kubeclaw-api';
 const API_ROLE = 'twoui-api-caller';
 // For delegated-cluster.spec.js: a second person, who may act for the principal once an operator grants it, and a role that gives
-// that person `invoke` on the gated tool (core lets a delegate decide a request only when the delegate may use the tool too).
+// that person `invoke` on EVERYTHING the gated tool call needs (core lets a delegate decide a request only when the delegate holds
+// every resource the owner's call needed: the tool and each credential the tool declares; see the role below).
 const DELEGATE = 'twoui-delegate';
 const DELEGATE_ROLE = 'twoui-delegate-tool';
 
@@ -179,10 +180,11 @@ async function startCluster() {
       if (r.status !== 0) failed.push(`restore ${API_INSTANCE}: ${r.stderr.trim()}`);
     }
     if (undo.apiRole) admin(['role', 'delete', API_ROLE]);
-    // The delegate's access grants (the rows stay as history), then its binding and role.
+    // The delegate's access grants (the rows stay as history), then its binding and role. Revoking one that is already revoked
+    // succeeds; only a grant that never existed (or is gone) is refused, and that has nothing left to undo.
     for (const id of undo.grants) {
       const r = admin(['access-grant', 'revoke', id]);
-      if (r.status !== 0 && !/not found|not_found|404|already|revoked/i.test(r.stderr)) failed.push(`revoke access grant ${id}: ${r.stderr.trim()}`);
+      if (r.status !== 0 && !/no such access grant/i.test(r.stderr)) failed.push(`revoke access grant ${id}: ${r.stderr.trim()}`);
     }
     if (undo.delegateBinding) admin(['binding', 'delete', '--role', DELEGATE_ROLE, '--subject-kind', 'user', '--subject', DELEGATE]);
     if (undo.delegateRole) admin(['role', 'delete', DELEGATE_ROLE]);
@@ -312,7 +314,7 @@ async function startCluster() {
     const apiKey = minted.stdout.trim();
     if (minted.status !== 0 || !apiKey.startsWith('kcak_')) throw new Error(`api-key create for ${PRINCIPAL}: ${minted.status} ${minted.stderr}`);
 
-    // 3c. The delegate: a local user with its own random password and `invoke` on the gated tool through a role bound to it. It
+    // 3c. The delegate: a local user with its own random password and `invoke` on the gated tool and its credential through a role bound to it. It
     //     holds no access grant until a test makes one (`delegated.grant`). Users are never deleted, so an earlier run's user is
     //     reused and its password reset.
     const delegatePassword = crypto.randomBytes(18).toString('hex');
@@ -320,7 +322,18 @@ async function startCluster() {
     const delegateUser = admin(delegateExists ? ['user', 'set-password', '--username', DELEGATE] : ['user', 'create', '--username', DELEGATE, '--password-stdin'], `${delegatePassword}\n`);
     if (delegateUser.status !== 0) throw new Error(`user ${delegateExists ? 'set-password' : 'create'} ${DELEGATE}: ${delegateUser.status} ${delegateUser.stderr}`);
     const delegateRoleFile = path.join(dir, 'delegate-role.json');
-    fs.writeFileSync(delegateRoleFile, JSON.stringify({ permissions: [{ verb: 'invoke', resource: `tool:${TOOLS.gated}` }] }));
+    // The gated tool is registered above with `credentials: ['echo-passthrough']` and no volumes, so the gate records two resources
+    // for its calls (core's `required_resources`: the tool and every declared credential, as API_ROLE lists them for the owner's
+    // side) and a delegate decides only with `invoke` on both. With the tool alone, `can_decide` would stay false.
+    fs.writeFileSync(
+      delegateRoleFile,
+      JSON.stringify({
+        permissions: [
+          { verb: 'invoke', resource: `tool:${TOOLS.gated}` },
+          { verb: 'invoke', resource: 'credential:echo-passthrough' },
+        ],
+      }),
+    );
     undo.delegateRole = true;
     const putDelegateRole = admin(['role', 'put', DELEGATE_ROLE, '--file', delegateRoleFile]);
     if (putDelegateRole.status !== 0) throw new Error(`role put ${DELEGATE_ROLE}: ${putDelegateRole.stderr}`);

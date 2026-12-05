@@ -1,5 +1,5 @@
 //! The "acting for others" routes: whitelisting pass-throughs to kubeclaw-core's delegated-access API (`/v1/delegated/users`,
-//! `/v1/delegated/approvals*`, `/v1/access-grants/mine`) and the relay of the delegated approvals event stream. The caller is
+//! `/v1/delegated/approvals*`, `/v1/access-grants`) and the relay of the delegated approvals event stream. The caller is
 //! always the signed-in user's own session: core decides what the user may see and decide, and the BFF adds no rule of its own.
 //! Bodies, queries and event data are never logged.
 
@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use serde_json::{json, Value};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::activity::relay;
@@ -40,29 +40,30 @@ pub fn routes() -> Router<AppState> {
         .route(EVENTS_PATH, get(events))
         .route("/api/delegated/approvals/:id", get(get_one))
         .route("/api/delegated/approvals/:id/decision", post(decide))
-        .route("/api/access-grants/mine", get(mine))
+        .route("/api/access-grants", get(grants))
 }
 
 fn not_found() -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such approval")
 }
 
-fn bad_request(message: &str) -> ApiError {
-    ApiError::new(StatusCode::BAD_REQUEST, "bad_request", message)
+fn bad_request(code: &str, message: &str) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, code, message)
 }
 
-/// Only `user` (a username of at most 256 characters without control characters, else dropped), `state`, `limit` and `cursor`
-/// reach upstream, each at most once, re-encoded.
-pub(crate) fn list_query(raw: Option<&str>) -> String {
+/// The query parameters a route forwards: only `keys`, each at most once, re-encoded, in the order of `keys`. Core refuses an
+/// unknown parameter (`400 unknown_parameter`), so nothing else is sent. A `user` (a username of at most 256 characters without
+/// control characters) that is empty or longer or has a control character is dropped.
+fn filtered_query(raw: Option<&str>, keys: &[&str]) -> String {
     let pairs: Vec<(String, String)> = url::form_urlencoded::parse(raw.unwrap_or("").as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     let mut out = url::form_urlencoded::Serializer::new(String::new());
-    for key in ["user", "state", "limit", "cursor"] {
+    for key in keys {
         let Some((_, v)) = pairs.iter().find(|(k, _)| k == key) else {
             continue;
         };
-        if key == "user"
+        if *key == "user"
             && (v.is_empty()
                 || v.chars().count() > MAX_USER_CHARS
                 || v.chars().any(char::is_control))
@@ -74,29 +75,38 @@ pub(crate) fn list_query(raw: Option<&str>) -> String {
     out.finish()
 }
 
-async fn users(State(st): State<AppState>, s: AuthedSession) -> Response {
-    let r = st
-        .upstream
-        .get_json(&s.session.token, "/v1/delegated/users")
-        .await;
+/// The approvals list: `user`, `status`, `limit` and `cursor` reach upstream (`state` is not a parameter of the delegated list).
+pub(crate) fn list_query(raw: Option<&str>) -> String {
+    filtered_query(raw, &["user", "status", "limit", "cursor"])
+}
+
+/// The two paged lists without filters (`/v1/delegated/users`, `/v1/access-grants`): `limit` and `cursor`.
+pub(crate) fn page_query(raw: Option<&str>) -> String {
+    filtered_query(raw, &["limit", "cursor"])
+}
+
+fn with_query(path: &str, q: String) -> String {
+    if q.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{q}")
+    }
+}
+
+async fn users(State(st): State<AppState>, s: AuthedSession, RawQuery(q): RawQuery) -> Response {
+    let path = with_query("/v1/delegated/users", page_query(q.as_deref()));
+    let r = st.upstream.get_json(&s.session.token, &path).await;
     proxied(&st, &s, r)
 }
 
-async fn mine(State(st): State<AppState>, s: AuthedSession) -> Response {
-    let r = st
-        .upstream
-        .get_json(&s.session.token, "/v1/access-grants/mine")
-        .await;
+async fn grants(State(st): State<AppState>, s: AuthedSession, RawQuery(q): RawQuery) -> Response {
+    let path = with_query("/v1/access-grants", page_query(q.as_deref()));
+    let r = st.upstream.get_json(&s.session.token, &path).await;
     proxied(&st, &s, r)
 }
 
 async fn list(State(st): State<AppState>, s: AuthedSession, RawQuery(q): RawQuery) -> Response {
-    let q = list_query(q.as_deref());
-    let path = if q.is_empty() {
-        "/v1/delegated/approvals".to_string()
-    } else {
-        format!("/v1/delegated/approvals?{q}")
-    };
+    let path = with_query("/v1/delegated/approvals", list_query(q.as_deref()));
     let r = st.upstream.get_json(&s.session.token, &path).await;
     proxied(&st, &s, r)
 }
@@ -112,32 +122,41 @@ async fn get_one(State(st): State<AppState>, s: AuthedSession, Path(id): Path<St
     proxied(&st, &s, r)
 }
 
+/// The body goes to core as it came (core answers `unknown_field`, `missing_field` and `invalid_body` itself); only what cannot be
+/// forwarded is answered here, with core's codes: a content type that is not JSON and a body that is not JSON.
 async fn decide(
     State(st): State<AppState>,
     s: AuthedSession,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let Ok(id) = id.parse::<Uuid>() else {
         return not_found().into_response();
     };
-    let parsed: Option<Value> = serde_json::from_slice(&body).ok();
-    let field = |k: &str| {
-        parsed
-            .as_ref()
-            .and_then(|v| v.get(k))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    let (Some(decision), Some(digest)) = (field("decision"), field("arguments_sha256")) else {
-        return bad_request("decision and arguments_sha256 are required").into_response();
+    let json_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "application/json" || v.starts_with("application/json;")
+        });
+    if !json_type {
+        return bad_request(
+            "invalid_content_type",
+            "the request needs a `Content-Type: application/json` header",
+        )
+        .into_response();
+    }
+    let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
+        return bad_request("invalid_json", "the request body is not valid JSON").into_response();
     };
     let r = st
         .upstream
         .post_json(
             &s.session.token,
             &format!("/v1/delegated/approvals/{id}/decision"),
-            &json!({"decision": decision, "arguments_sha256": digest}),
+            &parsed,
         )
         .await;
     proxied(&st, &s, r)
@@ -166,11 +185,22 @@ mod tests {
     fn list_query_keeps_only_known_keys_once_and_reencodes() {
         assert_eq!(list_query(None), "");
         assert_eq!(list_query(Some("evil=1&other=2")), "");
+        // `state` is the owner route's name; the delegated list takes `status` only.
+        assert_eq!(list_query(Some("state=pending")), "");
         assert_eq!(
             list_query(Some(
-                "limit=5&state=pending&user=bo%26b&user=x&state=x&evil=1&cursor=a+b%26c%3Dd"
+                "limit=5&status=pending&user=bo%26b&user=x&status=x&state=x&evil=1&cursor=a+b%26c%3Dd"
             )),
-            "user=bo%26b&state=pending&limit=5&cursor=a+b%26c%3Dd"
+            "user=bo%26b&status=pending&limit=5&cursor=a+b%26c%3Dd"
+        );
+    }
+
+    #[test]
+    fn page_query_keeps_limit_and_cursor_only() {
+        assert_eq!(page_query(Some("user=a&status=x&evil=1")), "");
+        assert_eq!(
+            page_query(Some("cursor=a%3D&limit=7&limit=8&user=x")),
+            "limit=7&cursor=a%3D"
         );
     }
 
@@ -196,7 +226,11 @@ mod tests {
     fn the_stream_has_no_stored_kinds_so_an_upstream_id_is_never_relayed() {
         // `relay(.., &[])`: no event name is numbered, whatever `id:` upstream sent.
         for name in RELAYED {
-            assert_eq!(crate::activity::relay_id_in(&[], name, Some("ab12-7")), None, "{name}");
+            assert_eq!(
+                crate::activity::relay_id_in(&[], name, Some("ab12-7")),
+                None,
+                "{name}"
+            );
         }
     }
 }
