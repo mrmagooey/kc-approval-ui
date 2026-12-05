@@ -105,6 +105,9 @@ async function decideInUi({ cluster, ui, start, pathOf, marker, decision, descri
     // The card says who is behind the request: a program for a direct call (never "the assistant"), the assistant for a run.
     await expect(card.getByTestId('meta')).toContainText(requestedBy);
     for (const wrong of notShown) await expect(card.getByTestId('meta')).not.toContainText(wrong);
+    // Which of the user's keys asked: the name the key was created with (and a prefix of its id), never the key.
+    await expect(card.getByTestId('meta')).toContainText(new RegExp(`API key${cluster.api.keyName} \\(key [0-9a-f]{8}\\)`));
+    await expect(card).not.toContainText('kcak_');
     await expect(T(ui, 'pending-count')).toHaveText('1');
     // The caller is parked on exactly this request, and nothing has run.
     const parked = await waitStatus(cluster, path, ['waiting']);
@@ -159,6 +162,7 @@ test('a direct tool call waiting for approval is picked up by the UI and approve
   await expect(T(ui, 'history-state').nth(0)).toHaveText('denied');
   await expect(T(ui, 'history-state').nth(1)).toHaveText('approved');
   await expect(T(ui, 'history-item').nth(0)).toContainText(cluster.tools.gated);
+  await expect(T(ui, 'history-item').nth(0)).toContainText(`API key ${cluster.api.keyName} (key `);
 });
 
 test('an API-started agent run waiting for approval is picked up by the UI and approved, then another is denied', async ({ browser, cluster }) => {

@@ -378,6 +378,16 @@ test('isDirectToolCall is true only for the exact reserved profile', () => {
   }
 });
 
+test('apiKeyText names the key that asked, with an id prefix, escaped, or nothing', () => {
+  const view = (api_key) => ({ agent_run: { id: 'r', profile: 'kubeclaw-tool-call', mode: 'background', api_key } });
+  assert.equal(R.apiKeyText(view({ id: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0', name: 'ci-pipeline' })), 'ci-pipeline (key 0f1e2d3c)');
+  assert.equal(R.apiKeyText(view({ id: '0f1e2d3c-4b5a', name: 'a\u202Eb' })), 'a\\u202Eb (key 0f1e2d3c)');
+  assert.equal(R.apiKeyText(view({ id: '0f1e2d3c-4b5a' })), 'unnamed (key 0f1e2d3c)');
+  assert.equal(R.apiKeyText(view({ name: 'n' })), 'n');
+  for (const none of [undefined, null, 'ci', 7, {}, { id: 5, name: [] }]) assert.equal(R.apiKeyText(view(none)), '', JSON.stringify(none));
+  for (const v of [null, {}, { agent_run: null }, { agent_run: 'x' }]) assert.equal(R.apiKeyText(v), '');
+});
+
 test('runText says a parked request is waiting for the decision', () => {
   const v = { agent_run: { id: 'r1', profile: 'p', mode: 'background' }, parked: true };
   assert.equal(R.runText(v), 'inside subagent run p (background); the run is waiting for this decision');

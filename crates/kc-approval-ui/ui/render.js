@@ -359,6 +359,19 @@
     return !!run && typeof run === 'object' && run.profile === DIRECT_TOOL_CALL_PROFILE;
   }
 
+  // The API key that started the run or direct tool call the request belongs to (`agent_run.api_key: {id, name}`, set by core
+  // when a key, not a session, made the request), as "<name> (key <first 8 of the id>)", or '' when there is none. The name is an
+  // operator's or user's label: escaped like every other server string. The id prefix tells apart two keys of the same name
+  // (a revoked key and its replacement).
+  function apiKeyText(view) {
+    const key = view && view.agent_run && typeof view.agent_run === 'object' ? view.agent_run.api_key : null;
+    if (!key || typeof key !== 'object') return '';
+    const name = typeof key.name === 'string' ? escapeInvisible(key.name) : '';
+    const id = typeof key.id === 'string' ? escapeInvisible(key.id.slice(0, 8)) : '';
+    if (!name && !id) return '';
+    return (name || 'unnamed') + (id ? ' (key ' + id + ')' : '');
+  }
+
   // The label for the subagent run an approval was asked inside (`agent_run: {id, profile, mode}`), or '' when the
   // request is not from a run. Untrusted strings are escaped; an unknown mode is shown escaped; a parked request
   // (the run is waiting for the decision) says so.
@@ -434,6 +447,7 @@
     sourceText,
     runText,
     isDirectToolCall,
+    apiKeyText,
     clip,
     mergeView,
     rationaleOf,
