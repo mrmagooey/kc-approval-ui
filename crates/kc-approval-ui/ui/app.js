@@ -173,11 +173,18 @@
 
   function rationaleRow(card) {
     const text = R.rationaleOf(card.view);
-    const dt = el('dt', 'rat-label', "Assistant's stated reason (unverified)");
+    // A direct tool call has no assistant behind it: a program asked for exactly this tool and these arguments, so there is no
+    // assistant's reason, and saying "No reason given / Written by the assistant" would be wrong. Any text that does arrive is
+    // still shown, as an unverified reason of whoever made the request.
+    const direct = R.isDirectToolCall(card.view);
+    const label = direct ? (text === null ? 'Requested by' : 'Stated reason (unverified)') : "Assistant's stated reason (unverified)";
+    const none = direct ? 'A program, through the API. No assistant chose this call.' : 'No reason given';
+    const hintText = direct ? 'Nothing here explains the request; check the arguments below.' : 'Written by the assistant; check the arguments below.';
+    const dt = el('dt', 'rat-label', label);
     dt.id = 'ratlabel-' + card.id;
-    const hint = el('small', 'rat-hint', 'Written by the assistant; check the arguments below.');
+    const hint = el('small', 'rat-hint', hintText);
     hint.id = 'rathint-' + card.id;
-    const val = el('blockquote', text === null ? 'rat rat-none' : 'rat', text === null ? 'No reason given' : '\u201c' + S(clip(text, RAT_CARD_MAX)) + '\u201d');
+    const val = el('blockquote', text === null ? 'rat rat-none' : 'rat', text === null ? none : '\u201c' + S(clip(text, RAT_CARD_MAX)) + '\u201d');
     val.setAttribute('data-testid', 'rationale');
     if (text !== null) {
       // Bounded height, so a long text cannot push the arguments and buttons away; the box is

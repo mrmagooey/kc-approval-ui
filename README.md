@@ -234,7 +234,8 @@ API key of the user (which cannot read or decide approvals); the person is the s
 
 - **A direct tool call** (`POST /v1/tool-calls` with `approvals: true`) on a gated tool appears as a Pending card with the
   tool, the arguments and the line "a direct tool call through the API; the call is waiting for this decision", while the
-  call reads `waiting`. Approve: the call completes with the tool's output, from exactly one Job. Deny: it completes as an
+  call reads `waiting`. Where a chat or run request shows "Assistant's stated reason", this card says "Requested by: A program,
+  through the API. No assistant chose this call." Approve: the call completes with the tool's output, from exactly one Job. Deny: it completes as an
   error ("declined") and no Job ran. Without `approvals: true` the tool is `403 tool_not_available` and nothing appears.
 - **An API-started agent run** (`POST /v1/agent-runs` with `approvals: true`) whose model calls the gated tool appears with
   "inside subagent run general (background); the run is waiting for this decision"; Approve and Deny decide its result

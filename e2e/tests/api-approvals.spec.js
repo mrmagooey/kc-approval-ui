@@ -89,7 +89,7 @@ const args = (marker) => ({ path: `/get?m=${marker}` });
 
 // What every case does: the caller starts something that hits the gated tool, the request appears in the UI as a card with the
 // tool and arguments while the caller's side is parked, and the person decides. Returns the caller's final object.
-async function decideInUi({ cluster, ui, start, pathOf, marker, decision, describes }) {
+async function decideInUi({ cluster, ui, start, pathOf, marker, decision, describes, requestedBy, notShown }) {
   const card = T(ui, 'card');
   let final;
   const started = await jobsDuring(cluster, async () => {
@@ -102,6 +102,9 @@ async function decideInUi({ cluster, ui, start, pathOf, marker, decision, descri
     await expect(card.getByTestId('tool')).toHaveText(cluster.tools.gated);
     await expect(card.getByTestId('args')).toContainText(`"path": "/get?m=${marker}"`);
     await expect(card.getByTestId('meta')).toContainText(describes);
+    // The card says who is behind the request: a program for a direct call (never "the assistant"), the assistant for a run.
+    await expect(card.getByTestId('meta')).toContainText(requestedBy);
+    for (const wrong of notShown) await expect(card.getByTestId('meta')).not.toContainText(wrong);
     await expect(T(ui, 'pending-count')).toHaveText('1');
     // The caller is parked on exactly this request, and nothing has run.
     const parked = await waitStatus(cluster, path, ['waiting']);
@@ -130,6 +133,8 @@ test('a direct tool call waiting for approval is picked up by the UI and approve
     start: () => api(cluster, 'POST', '/v1/tool-calls', { tool: cluster.tools.gated, arguments: args(marker), approvals: true }),
     pathOf: (id) => `/v1/tool-calls/${id}`,
     describes: 'a direct tool call through the API; the call is waiting for this decision',
+    requestedBy: 'Requested byA program, through the API. No assistant chose this call.',
+    notShown: ['Assistant', 'No reason given', 'Written by the assistant'],
   });
 
   // Without `approvals: true` the gated tool is not available at all, and nothing reaches the UI.
@@ -171,6 +176,8 @@ test('an API-started agent run waiting for approval is picked up by the UI and a
       }),
     pathOf: (id) => `/v1/agent-runs/${id}`,
     describes: 'inside subagent run general (background); the run is waiting for this decision',
+    requestedBy: "Assistant's stated reason (unverified)No reason given",
+    notShown: ['A program, through the API'],
   });
 
   const approved = newMarker('run-approved');

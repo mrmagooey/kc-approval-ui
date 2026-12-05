@@ -371,6 +371,13 @@ test('runText names a direct tool call as one, not as a subagent run', () => {
   assert.equal(R.runText({ agent_run: { profile: 'kubeclaw_tool_call', mode: 'background' } }), 'inside subagent run kubeclaw_tool_call (background)');
 });
 
+test('isDirectToolCall is true only for the exact reserved profile', () => {
+  assert.equal(R.isDirectToolCall({ agent_run: { profile: 'kubeclaw-tool-call', mode: 'background' } }), true);
+  for (const view of [null, {}, { agent_run: null }, { agent_run: 'kubeclaw-tool-call' }, { agent_run: { profile: 'general' } }, { agent_run: { profile: 'kubeclaw_tool_call' } }]) {
+    assert.equal(R.isDirectToolCall(view), false, JSON.stringify(view));
+  }
+});
+
 test('runText says a parked request is waiting for the decision', () => {
   const v = { agent_run: { id: 'r1', profile: 'p', mode: 'background' }, parked: true };
   assert.equal(R.runText(v), 'inside subagent run p (background); the run is waiting for this decision');
