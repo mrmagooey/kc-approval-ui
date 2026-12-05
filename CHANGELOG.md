@@ -2,6 +2,14 @@
 
 ## Unreleased / 0.1.0
 
+- Acting for others tab (needs kubeclaw-core with delegated access, `feat/delegated-access`): the people the signed-in user
+  acts for and what each grant allows; their pending approvals live, grouped by person, on the user's own card layout with a
+  line saying whose request it is, arguments and Approve/Deny only where core says `can_decide`, otherwise one line saying why
+  ("You can see this request but not decide it." / "You need permission to use this tool yourself before you can decide.");
+  a short history ("Decided by you"); and a "Who can see you" panel from `/v1/access-grants/mine` (ended grants apart). The tab
+  is hidden on a core without the routes. The user's own History says "Approved by <name>" / "Declined by <name>" for a request
+  a delegate decided. BFF routes `/api/delegated/*` and `/api/access-grants/mine` (the stream relay of the activity route is
+  shared), `kca-fake` delegated-access routes and controls, a real-cluster test in the two-UI suite.
 - Tools tab: list, view, re-pin image, edit manifest (JSON), create and delete tools through kubeclaw's admin registry with the user's own grants, a reviewed save with a semantic diff, an etag-based lost-update check, BFF routes `/api/tools*` (1 MiB body limit on the write route only), `kca-fake` registry endpoints and controls.
 - Activity tab: a station map and feed of turns from kubeclaw-core's activity hub (needs core with `/v1/activity/*`), BFF
   pass-through routes `/api/activity/*`, lot-map port under MIT (see THIRD_PARTY_NOTICES.md), `kca-fake` activity endpoints.

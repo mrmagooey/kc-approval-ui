@@ -243,7 +243,18 @@ API key of the user (which cannot read or decide approvals); the person is the s
   "inside subagent run general (background); the run is waiting for this decision"; Approve and Deny decide its result
   the same way.
 
-Both need a core with the tool calls API (kubeclaw-core main since 2026-12-05) and `KUBECLAW_AGENT_RUN_API=true`, which
+`e2e/tests/delegated-cluster.spec.js` runs with them (same fixture and command; the fixture is the only part that talks to the
+cluster) and covers **Acting for others**. The fixture creates a second user `twoui-delegate` (a random password per run) with
+a role `twoui-delegate-tool` giving it `invoke` on the gated tool, and its `delegated.grant(scopes)` runs
+`kubeclaw-admin access-grant create --delegate twoui-delegate --target twoui-user --scope ... --reason ... --ttl-hours 1` as the
+operator `twoui-admin`. The test: the owner's direct tool call parks on an approval; the delegate signs in, opens Acting for
+others, sees the request with its arguments and the "A program, through the API, for twoui-user" line, approves it, and the
+call completes (one Job); the owner then sees "Approved by twoui-delegate" in History and the delegate, with the reason, in
+Who can see you; after the grant is revoked the delegate acts for nobody. It needs the delegated-access core (kubeclaw-core
+`feat/delegated-access`) on top of the above. On exit the fixture revokes the grants it made and deletes the delegate's role
+binding and role; the user `twoui-delegate` stays (core never deletes users).
+
+Both of the first two need a core with the tool calls API (kubeclaw-core main since 2026-12-05) and `KUBECLAW_AGENT_RUN_API=true`, which
 core's e2e overlay sets. For these the fixture also grants the user `api:agent_runs`, `api:tool_calls` and `agent:general`,
 binds a role `twoui-api-caller` to the system channel `kubeclaw-api` and sets it as that channel's ceiling role (restored on
 exit), and mints an API key for the user (deleted on exit).
@@ -326,6 +337,47 @@ and get core's 403 on save.
   manageable. Tool names are `^[a-z0-9_]{1,64}$`.
 - **Audit.** kubeclaw logs admin writes against the signing-in account (the user's own, never a shared one).
 
+## Acting for others tab
+
+The **Acting for others** tab (`#delegated`) is for people who have been given access to another user's requests. An operator
+creates the grant in kubeclaw-core; nobody can give themselves access, and the other person is not asked:
+
+```sh
+kubeclaw-admin access-grant create --delegate <delegate> --target <person> --scope approvals_decide --reason "covering for leave" --ttl-hours 24
+```
+
+The scopes are `approvals_read`, `approvals_decide` (which includes reading), `activity`, `runs_read`, `usage_read` and
+`audit_read`. This tab uses the two approvals scopes; the page lists the others in plain words ("See activity", "See runs",
+"See usage", "See audit history") but shows nothing for them. It needs **kubeclaw-core with delegated access** (branch
+`feat/delegated-access`: `/v1/delegated/users`, `/v1/delegated/approvals*` and `/v1/access-grants/mine`). Against an older
+core the tab stays hidden, a link to `#delegated` shows empty lists and "Acting for others is not available on this server.",
+and everything else works as before.
+
+What the page shows:
+
+- **People you act for.** Each person who has an active grant to you: their username (an "integration" label when core flags
+  the account), what the grant lets you do, and when it ends ("No end date" when it does not).
+- **Waiting for a decision.** Their pending approvals, grouped by person, live (a stream, like the Pending tab). A card is
+  the user's own card with one more line saying whose request it is: "Requested by alice's assistant", or for a direct
+  tool call through the API "A program, through the API, for alice. No assistant chose this call." The tool, reasons, the
+  assistant's unverified stated reason and the API key line read as they do on your own page.
+- **Deciding.** Where core says you can decide (the grant has `approvals_decide` **and** you may use that tool yourself),
+  the card shows the arguments exactly as on your own page and Approve and Deny, which send the digest of what you saw.
+  Otherwise there are no arguments and no buttons, and one line says why: "You can see this request but not decide it."
+  (a read-only grant), or "You need permission to use this tool yourself before you can decide." (you hold the decide grant
+  but not the tool). If someone decided first the card goes with "Someone already decided this."; if your access ended it goes
+  with "This request is no longer available to you.".
+- **Recently decided.** The last 25 resolved requests of those people. A request you decided reads "Decided by you".
+- **Who can see you.** Every grant that lets someone else see your requests or activity: who (integration accounts are
+  labelled), what they can do, why (the operator's reason), since when and until when. Grants that have ended (revoked or
+  expired) are listed apart, muted, with when. When nobody has access it says "Nobody else can see your requests or
+  activity." The panel is always on this tab, so the tab is shown to everyone on a core that has delegated access.
+
+On **your own** History, a request a delegate decided reads "Approved by bob" or "Declined by bob" (core's
+`resolution: "delegate"` with `decided_by`).
+
+Usernames, reasons, rationales and arguments are untrusted text and are escaped like all other server text.
+
 ## Security notes
 
 - **Network reach.** The `kubeclaw.io/admin-client: "true"` label gives the pod network reach to the *whole* admin API
@@ -386,15 +438,25 @@ Upstream statuses (200, 201, 404, 409, 400, 403,
 429) pass through (204 only for a delete); error bodies are reduced to `{code, message, state?, field?}`; an unreachable coordinator is a 502
 `upstream_unavailable`. `GET /healthz` is unauthenticated and used by the probes.
 
+The Acting for others tab adds `GET /api/delegated/users`, `GET /api/delegated/approvals?user=&state=&limit=&cursor=`,
+`GET /api/delegated/approvals/:id`, `POST /api/delegated/approvals/:id/decision` (body `{decision, arguments_sha256}`, as
+the own route), `GET /api/delegated/approvals/events` (an event stream relayed per tab: `snapshot`, `approval.created`,
+`approval.resolved`, `reset`, `session_expired`) and `GET /api/access-grants/mine`. Each is core's route of the same
+shape, called with the signed-in user's own session; the UI keeps only the whitelisted query keys and the same error
+fields. Core's answers pass through (404 for a person or request you cannot see, 403 `tool_grant_required`, 409
+`not_pending`).
+
 ## Tests
 
 ```sh
 cargo test --workspace                       # unit and integration tests, against the in-process kca-fake
-cd e2e && npm ci && npm run unit                         # Node unit tests of the activity and tools modules (incl. e2e/unit/tools-diff.test.js)
-cd e2e && npx playwright test --project=fake             # browser end-to-end against the real binary and kca-fake (incl. activity.spec.js and tools.spec.js)
+cd e2e && npm ci && npm run unit                         # Node unit tests of the activity, tools and delegated-access modules (incl. e2e/unit/tools-diff.test.js)
+cd e2e && npx playwright test --project=fake --trace off # browser end-to-end against the real binary and kca-fake (incl. activity, tools and delegated specs)
 cd e2e && KUBECLAW_E2E_CONTEXT=kubeclaw-e2e npm run twoui # opt-in: this UI and kc-web against a real core (see "Two-UI real-cluster browser tests")
 ```
 
 `crates/kca-fake` is a contract-faithful fake of the coordinator admin API plus a fake OIDC IdP, with control endpoints
-for tests (its registry tools endpoints and controls are in `crates/kca-fake/src/control.rs`). The BFF's tools routes are
+for tests (its registry tools endpoints and controls are in `crates/kca-fake/src/control.rs`; its delegated-access routes
+follow core's rules in `crates/kca-fake/src/delegated.rs`, with `delegated_grant`, `delegated_revoke`,
+`delegated_set_disabled`, `delegated_set_tool_grant` and `delegated_decisions` controls). The BFF's tools routes are
 covered by `crates/kc-approval-ui/tests/tools.rs`. The Playwright `baseURL` must equal `KCA_PUBLIC_ORIGIN` exactly.
