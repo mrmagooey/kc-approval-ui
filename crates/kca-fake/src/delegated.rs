@@ -91,7 +91,11 @@ fn grant_on<'a>(g: &'a Inner, delegate: Uuid, owner: Uuid, scope: &str) -> Optio
         .find(|x| x.delegate == delegate && x.target == owner && x.active() && x.has(scope))
 }
 
-fn visible<'a>(g: &'a Inner, delegate: Uuid, scope: &'a str) -> impl Iterator<Item = &'a Grant> + 'a {
+fn visible<'a>(
+    g: &'a Inner,
+    delegate: Uuid,
+    scope: &'a str,
+) -> impl Iterator<Item = &'a Grant> + 'a {
     g.delegated
         .grants
         .iter()
@@ -99,7 +103,9 @@ fn visible<'a>(g: &'a Inner, delegate: Uuid, scope: &'a str) -> impl Iterator<It
 }
 
 fn tool_ok(g: &Inner, delegate: Uuid, tool: &str) -> bool {
-    !g.delegated.no_tool_grant.contains(&(delegate, tool.to_string()))
+    !g.delegated
+        .no_tool_grant
+        .contains(&(delegate, tool.to_string()))
 }
 
 /// The object a delegate is served for `a`.
@@ -191,7 +197,12 @@ pub async fn mine(State(s): S, headers: HeaderMap) -> Response {
         Ok(me) => me,
         Err(r) => return r,
     };
-    let mut rows: Vec<&Grant> = g.delegated.grants.iter().filter(|x| x.target == me).collect();
+    let mut rows: Vec<&Grant> = g
+        .delegated
+        .grants
+        .iter()
+        .filter(|x| x.target == me)
+        .collect();
     rows.sort_by_key(|x| std::cmp::Reverse(x.created_at));
     let items: Vec<Value> = rows
         .iter()
@@ -219,7 +230,11 @@ pub struct ListQuery {
     cursor: Option<String>,
 }
 
-pub async fn list(State(s): S, headers: HeaderMap, AdminQuery(q): AdminQuery<ListQuery>) -> Response {
+pub async fn list(
+    State(s): S,
+    headers: HeaderMap,
+    AdminQuery(q): AdminQuery<ListQuery>,
+) -> Response {
     let g = s.lock();
     if disabled(&g) {
         return bare_404();
@@ -404,7 +419,12 @@ pub async fn events(State(s): S, headers: HeaderMap) -> Response {
             .approvals
             .iter()
             .filter(|a| a.state == "pending")
-            .filter_map(|a| grants.iter().find(|x| x.target == a.owner).map(|x| project(&g, me, a, x)))
+            .filter_map(|a| {
+                grants
+                    .iter()
+                    .find(|x| x.target == a.owner)
+                    .map(|x| project(&g, me, a, x))
+            })
             .collect();
         // Subscribed under the lock that reads the snapshot, so nothing is missed or doubled.
         (me, g.keepalive, s.events.subscribe(), snapshot)
@@ -541,7 +561,12 @@ pub struct ToolGrantBody {
 
 pub async fn set_tool_grant(State(s): S, Json(b): Json<ToolGrantBody>) -> Response {
     let mut g = s.lock();
-    let Some(id) = g.users.iter().find(|u| u.username == b.delegate).map(|u| u.id) else {
+    let Some(id) = g
+        .users
+        .iter()
+        .find(|u| u.username == b.delegate)
+        .map(|u| u.id)
+    else {
         return fail(StatusCode::NOT_FOUND, "unknown user");
     };
     if b.allowed {

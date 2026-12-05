@@ -113,7 +113,7 @@ test.afterEach(async () => {
 
 // ---- tab and list -----------------------------------------------------------------------------
 
-test('tab_appears_and_arrow_keys_rotate_three_tabs', async ({ page, stack }) => {
+test('tab_appears_and_arrow_keys_rotate_the_visible_tabs', async ({ page, stack }) => {
   await signIn(page, stack);
   await expect(T(page, 'tab-activity')).toBeVisible();
   await expect(T(page, 'tab-activity')).toHaveText('Activity');
@@ -125,8 +125,13 @@ test('tab_appears_and_arrow_keys_rotate_three_tabs', async ({ page, stack }) => 
   await selected('activity');
   await expect(T(page, 'tab-activity')).toBeFocused();
   await expect(page.locator('#activity-view')).toBeVisible();
+  // The Tools tab is hidden for this user; Acting for others is shown (the fake serves delegated access).
+  await page.keyboard.press('ArrowRight');
+  await selected('delegated');
   await page.keyboard.press('ArrowRight');
   await selected('pending');
+  await page.keyboard.press('ArrowLeft');
+  await selected('delegated');
   await page.keyboard.press('ArrowLeft');
   await selected('activity');
   await page.keyboard.press('ArrowLeft');

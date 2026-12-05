@@ -89,7 +89,10 @@ async fn users_and_mine_pass_through() {
     assert_eq!(st, 200);
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
     assert_eq!(v["items"][0]["user"]["username"], "alice");
-    assert_eq!(v["items"][0]["scopes"], json!(["approvals_decide", "usage_read"]));
+    assert_eq!(
+        v["items"][0]["scopes"],
+        json!(["approvals_decide", "usage_read"])
+    );
     // Bob acts for nobody he has no grant for, and nobody has a grant on him.
     let (_, mine) = json_get(&e, &bob, "/api/access-grants/mine").await;
     assert_eq!(mine["items"], json!([]));
@@ -167,7 +170,13 @@ async fn decision_outcomes_pass_through_and_are_recorded_as_the_delegates() {
         assert_eq!((st, v["code"].as_str()), (400, Some("bad_request")));
     }
     // 400 from core.
-    let (st, v) = decide(&e, &bob, &id, json!({"decision": "maybe", "arguments_sha256": sha})).await;
+    let (st, v) = decide(
+        &e,
+        &bob,
+        &id,
+        json!({"decision": "maybe", "arguments_sha256": sha}),
+    )
+    .await;
     assert_eq!((st, v["code"].as_str()), (400, Some("invalid_decision")));
     // 409 arguments_mismatch.
     let (st, v) = decide(
@@ -179,11 +188,29 @@ async fn decision_outcomes_pass_through_and_are_recorded_as_the_delegates() {
     .await;
     assert_eq!((st, v["code"].as_str()), (409, Some("arguments_mismatch")));
     // 404: not a grant of this delegate's, a malformed id, an unknown id.
-    let (st, _) = decide(&e, &alice, &id, json!({"decision": "approve", "arguments_sha256": sha})).await;
+    let (st, _) = decide(
+        &e,
+        &alice,
+        &id,
+        json!({"decision": "approve", "arguments_sha256": sha}),
+    )
+    .await;
     assert_eq!(st, 404);
-    let (st, _) = decide(&e, &bob, "nope", json!({"decision": "approve", "arguments_sha256": sha})).await;
+    let (st, _) = decide(
+        &e,
+        &bob,
+        "nope",
+        json!({"decision": "approve", "arguments_sha256": sha}),
+    )
+    .await;
     assert_eq!(st, 404);
-    let (st, _) = decide(&e, &bob, ZERO, json!({"decision": "approve", "arguments_sha256": sha})).await;
+    let (st, _) = decide(
+        &e,
+        &bob,
+        ZERO,
+        json!({"decision": "approve", "arguments_sha256": sha}),
+    )
+    .await;
     assert_eq!(st, 404);
     // 403 tool_grant_required, for approve and deny alike.
     e.ctl(
@@ -191,7 +218,13 @@ async fn decision_outcomes_pass_through_and_are_recorded_as_the_delegates() {
         json!({"delegate": "bob", "tool": "files__delete", "allowed": false}),
     )
     .await;
-    let (st, v) = decide(&e, &bob, &id, json!({"decision": "deny", "arguments_sha256": sha})).await;
+    let (st, v) = decide(
+        &e,
+        &bob,
+        &id,
+        json!({"decision": "deny", "arguments_sha256": sha}),
+    )
+    .await;
     assert_eq!((st, v["code"].as_str()), (403, Some("tool_grant_required")));
     e.ctl(
         "delegated_set_tool_grant",
@@ -199,12 +232,30 @@ async fn decision_outcomes_pass_through_and_are_recorded_as_the_delegates() {
     )
     .await;
     // 200, with the digest the delegate was shown; then 409 not_pending with the state.
-    let (st, v) = decide(&e, &bob, &id, json!({"decision": "approve", "arguments_sha256": sha})).await;
+    let (st, v) = decide(
+        &e,
+        &bob,
+        &id,
+        json!({"decision": "approve", "arguments_sha256": sha}),
+    )
+    .await;
     assert_eq!(st, 200, "{v}");
-    assert_eq!((v["state"].as_str(), v["resolution"].as_str()), (Some("approved"), Some("delegate")));
+    assert_eq!(
+        (v["state"].as_str(), v["resolution"].as_str()),
+        (Some("approved"), Some("delegate"))
+    );
     assert_eq!(v["decided_by"]["username"], "bob");
-    let (st, v) = decide(&e, &bob, &id, json!({"decision": "approve", "arguments_sha256": sha})).await;
-    assert_eq!((st, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("approved")));
+    let (st, v) = decide(
+        &e,
+        &bob,
+        &id,
+        json!({"decision": "approve", "arguments_sha256": sha}),
+    )
+    .await;
+    assert_eq!(
+        (st, v["code"].as_str(), v["state"].as_str()),
+        (409, Some("not_pending"), Some("approved"))
+    );
 
     let seen = e
         .http
@@ -229,7 +280,8 @@ async fn decision_outcomes_pass_through_and_are_recorded_as_the_delegates() {
 async fn a_core_without_the_routes_answers_404_for_each_of_them() {
     let e = env(Opts::default()).await;
     let (bob, _) = setup(&e, json!(["approvals_decide"])).await;
-    e.ctl("delegated_set_disabled", json!({"disabled": true})).await;
+    e.ctl("delegated_set_disabled", json!({"disabled": true}))
+        .await;
     for path in [
         "/api/delegated/users",
         "/api/delegated/approvals",
@@ -242,7 +294,13 @@ async fn a_core_without_the_routes_answers_404_for_each_of_them() {
     }
     let r = stream_request(&e, &bob).send().await.unwrap();
     assert_eq!(r.status(), 404);
-    let (st, _) = decide(&e, &bob, ZERO, json!({"decision": "approve", "arguments_sha256": "x"})).await;
+    let (st, _) = decide(
+        &e,
+        &bob,
+        ZERO,
+        json!({"decision": "approve", "arguments_sha256": "x"}),
+    )
+    .await;
     assert_eq!(st, 404);
     // The ordinary approvals of the signed-in user still work.
     let (st, _) = json_get(&e, &bob, "/api/approvals").await;
@@ -289,10 +347,19 @@ async fn stream_relays_snapshot_created_and_resolved_for_visible_owners_only() {
     assert_eq!(created["user"]["username"], "alice");
     assert_eq!(created["arguments_sha256"], sha);
 
-    let (st, _) = decide(&e, &bob, &id, json!({"decision": "deny", "arguments_sha256": sha})).await;
+    let (st, _) = decide(
+        &e,
+        &bob,
+        &id,
+        json!({"decision": "deny", "arguments_sha256": sha}),
+    )
+    .await;
     assert_eq!(st, 200);
     let resolved = tab.expect("approval.resolved").await;
-    assert_eq!((resolved["id"].clone(), resolved["state"].clone()), (json!(id), json!("denied")));
+    assert_eq!(
+        (resolved["id"].clone(), resolved["state"].clone()),
+        (json!(id), json!("denied"))
+    );
     // The delegate who decided sees it; `can_decide` is over.
     assert_eq!(resolved["decided_by"]["username"], "bob");
     assert_eq!(resolved["can_decide"], false);
@@ -321,5 +388,8 @@ async fn stream_ends_with_the_session_and_relays_reset() {
     let r = e.post("/auth/logout", &bob).send().await.unwrap();
     assert!(r.status().is_success(), "{}", r.status());
     let seen = tab.ends().await;
-    assert!(seen.iter().any(|ev| ev.event == "session_expired"), "{seen:?}");
+    assert!(
+        seen.iter().any(|ev| ev.event == "session_expired"),
+        "{seen:?}"
+    );
 }

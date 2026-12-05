@@ -91,7 +91,10 @@ pub fn router(shared: Arc<Shared>) -> Router {
             "/control/delegated_set_tool_grant",
             post(crate::delegated::set_tool_grant),
         )
-        .route("/control/delegated_decisions", get(crate::delegated::decisions))
+        .route(
+            "/control/delegated_decisions",
+            get(crate::delegated::decisions),
+        )
         .route("/control/expire_token", post(expire_token))
         .route("/control/set_token_ttl", post(set_token_ttl))
         .route("/control/set_stream_cap", post(set_stream_cap))
@@ -385,7 +388,11 @@ async fn resolve(State(s): S, Json(b): Json<Resolve>) -> Response {
         else {
             return fail(StatusCode::NOT_FOUND, "unknown decided_by user");
         };
-        if let Some(a) = g.approvals.iter_mut().find(|a| a.id == b.id && a.state == "pending") {
+        if let Some(a) = g
+            .approvals
+            .iter_mut()
+            .find(|a| a.id == b.id && a.state == "pending")
+        {
             a.decided_by = Some(by);
         }
     }

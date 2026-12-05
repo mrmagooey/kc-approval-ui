@@ -86,7 +86,7 @@ test('tab is hidden for none and visible for read and admin', async ({ page, sta
   }
 });
 
-test('keyboard rotation covers four tabs when visible and three when hidden', async ({ page, stack }) => {
+test('keyboard rotation covers five tabs when Tools is visible and four when it is hidden', async ({ page, stack }) => {
   {
     await signIn(page, stack, 'reader', 'read');
     await T(page, 'tab-activity').click();
@@ -94,16 +94,25 @@ test('keyboard rotation covers four tabs when visible and three when hidden', as
     await expect(T(page, 'tab-tools')).toHaveAttribute('aria-selected', 'true');
     await expect(T(page, 'tab-tools')).toBeFocused();
     await expect(T(page, 'tools-list-view')).toBeVisible();
+    // Acting for others follows Tools (the fake serves delegated access), then the rotation wraps to Pending.
     await T(page, 'tab-tools').press('ArrowRight');
+    await expect(T(page, 'tab-delegated')).toHaveAttribute('aria-selected', 'true');
+    await T(page, 'tab-delegated').press('ArrowRight');
     await expect(T(page, 'tab-pending')).toHaveAttribute('aria-selected', 'true');
     await T(page, 'tab-pending').press('ArrowLeft');
+    await expect(T(page, 'tab-delegated')).toHaveAttribute('aria-selected', 'true');
+    await T(page, 'tab-delegated').press('ArrowLeft');
     await expect(T(page, 'tab-tools')).toHaveAttribute('aria-selected', 'true');
     await page.context().clearCookies();
     await signIn(page, stack, 'nobody', 'none');
     await T(page, 'tab-activity').click();
     await T(page, 'tab-activity').press('ArrowRight');
+    await expect(T(page, 'tab-delegated')).toHaveAttribute('aria-selected', 'true');
+    await T(page, 'tab-delegated').press('ArrowRight');
     await expect(T(page, 'tab-pending')).toHaveAttribute('aria-selected', 'true');
     await T(page, 'tab-pending').press('ArrowLeft');
+    await expect(T(page, 'tab-delegated')).toHaveAttribute('aria-selected', 'true');
+    await T(page, 'tab-delegated').press('ArrowLeft');
     await expect(T(page, 'tab-activity')).toHaveAttribute('aria-selected', 'true');
   }
 });

@@ -62,7 +62,11 @@ pub(crate) fn list_query(raw: Option<&str>) -> String {
         let Some((_, v)) = pairs.iter().find(|(k, _)| k == key) else {
             continue;
         };
-        if key == "user" && (v.is_empty() || v.chars().count() > MAX_USER_CHARS || v.chars().any(char::is_control)) {
+        if key == "user"
+            && (v.is_empty()
+                || v.chars().count() > MAX_USER_CHARS
+                || v.chars().any(char::is_control))
+        {
             continue;
         }
         out.append_pair(key, v);
@@ -176,7 +180,10 @@ mod tests {
         assert_eq!(list_query(Some("user=a%0Ab")), "");
         assert_eq!(list_query(Some(&format!("user={}", "a".repeat(257)))), "");
         let ok = "a".repeat(256);
-        assert_eq!(list_query(Some(&format!("user={ok}"))), format!("user={ok}"));
+        assert_eq!(
+            list_query(Some(&format!("user={ok}"))),
+            format!("user={ok}")
+        );
     }
 
     #[test]

@@ -73,7 +73,10 @@ pub fn router(shared: Arc<Shared>) -> Router {
             "/v1/delegated/approvals/events",
             get(crate::delegated::events),
         )
-        .route("/v1/delegated/approvals/:id", get(crate::delegated::get_one))
+        .route(
+            "/v1/delegated/approvals/:id",
+            get(crate::delegated::get_one),
+        )
         .route(
             "/v1/delegated/approvals/:id/decision",
             post(crate::delegated::decide),
