@@ -48,6 +48,10 @@ const ADMIN_PASSWORD = 'twoui-admin-password-1';
 // never changed. The other two are this fixture's own, registered through the admin API from the same image as the
 // cluster's registry addon serves it by digest (the admin API refuses a tag), and deleted in teardown.
 const TOOLS = { plain: 'http_get', gated: 'twoui_gated', editable: 'twoui_edit' };
+// For api-approvals.spec.js: calls that reach KubeClaw with no chat at all (the agent-run API and direct tool calls). They are
+// authorized under the system channel `kubeclaw-api`, which gets this role as its ceiling for the run and is put back afterwards.
+const API_INSTANCE = 'kubeclaw-api';
+const API_ROLE = 'twoui-api-caller';
 
 function run(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, { encoding: 'utf8', ...opts });
@@ -151,7 +155,7 @@ async function startCluster() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kca-twoui-'));
   const procs = [];
   // What teardown has to undo; each is set before the thing it undoes.
-  const undo = { adminUrl: '', token: '', tools: [], seeded: false };
+  const undo = { adminUrl: '', token: '', tools: [], seeded: false, apiInstance: null, apiRole: false };
   // kubeclaw-admin with the operator's token in the environment, never in argv.
   const admin = (args, input) =>
     run(adminBin, ['--url', undo.adminUrl, ...args], { input: input === undefined ? '' : input, env: { ...process.env, KUBECLAW_ADMIN_TOKEN: undo.token } });
@@ -161,9 +165,19 @@ async function startCluster() {
       const r = admin(['registry', 'delete', 'tool', '--name', name]);
       if (r.status !== 0 && !/404|not found/i.test(r.stderr)) failed.push(`delete tool ${name}: ${r.stderr.trim()}`);
     }
+    if (undo.apiInstance) {
+      const file = path.join(dir, 'api-instance-restore.json');
+      fs.writeFileSync(file, JSON.stringify(undo.apiInstance));
+      const r = admin(['channel-instance', 'put', '--file', file]);
+      if (r.status !== 0) failed.push(`restore ${API_INSTANCE}: ${r.stderr.trim()}`);
+    }
+    if (undo.apiRole) admin(['role', 'delete', API_ROLE]);
     if (undo.token) admin(['logout']);
     if (undo.seeded) {
       try {
+        psql(`DELETE FROM admin_api_key WHERE user_id IN (SELECT id FROM "user" WHERE username = '${PRINCIPAL}')`);
+        psql(`DELETE FROM conversation WHERE channel_instance_id = '${API_INSTANCE}' AND owner_principal IN (SELECT id FROM "user" WHERE username = '${PRINCIPAL}')`);
+        psql(`DELETE FROM task WHERE source = 'agent' AND principal IN (SELECT id FROM "user" WHERE username = '${PRINCIPAL}')`);
         psql(`DELETE FROM conversation WHERE channel_instance_id = '${INSTANCE}'`);
       } catch (e) {
         failed.push(`delete the conversations of ${INSTANCE}: ${e.message}`);
@@ -210,6 +224,8 @@ async function startCluster() {
         '--register-tool',
         `${TOOLS.plain}:tool-http-get:e2e:echo-passthrough`,
         ...Object.values(TOOLS).flatMap((t) => ['--grant-tool', t]),
+        // The API permissions of the same principal (api-approvals.spec.js).
+        ...['api:agent_runs', 'api:tool_calls', 'agent:general'].flatMap((g) => ['--grant', g]),
       ],
       { env: { ...process.env, KUBECLAW_ALLOW_SEED_FIXTURE: '1' } },
     );
@@ -245,6 +261,41 @@ async function startCluster() {
       const put = admin(['registry', 'put', 'tool', '--file', file]);
       if (put.status !== 0) throw new Error(`registry put tool ${name}: ${put.status} ${put.stderr}`);
     }
+
+    // 3b. The API side: a ceiling role on `kubeclaw-api` (the two operator steps of core's INSTALL, "The agent runs API"), and
+    //     an ordinary API key of the principal for the test to start runs and tool calls with. The key cannot decide
+    //     approvals: those are decided in the browser, by the same person signed in to kc-approval-ui.
+    const got = admin(['channel-instance', 'get', API_INSTANCE]);
+    if (got.status !== 0) throw new Error(`${API_INSTANCE} does not exist: the cluster needs KUBECLAW_AGENT_RUN_API=true (${got.stderr.trim()})`);
+    const original = JSON.parse(got.stdout);
+    const instanceBody = (ceiling) => {
+      const b = { id: API_INSTANCE, type: 'api', config: original.config };
+      for (const k of ['system_prompt', 'conversation_retention_days']) if (original[k] != null) b[k] = original[k];
+      if (ceiling) b.ceiling_role = ceiling;
+      return b;
+    };
+    const roleFile = path.join(dir, 'api-role.json');
+    fs.writeFileSync(
+      roleFile,
+      JSON.stringify({
+        permissions: ['api:agent_runs', 'api:tool_calls', 'agent:general', `tool:${TOOLS.plain}`, `tool:${TOOLS.gated}`, 'credential:echo-passthrough'].map(
+          (resource) => ({ verb: 'invoke', resource }),
+        ),
+      }),
+    );
+    undo.apiRole = true;
+    const putRole = admin(['role', 'put', API_ROLE, '--file', roleFile]);
+    if (putRole.status !== 0) throw new Error(`role put ${API_ROLE}: ${putRole.stderr}`);
+    const bound = admin(['binding', 'create', '--role', API_ROLE, '--subject-kind', 'channel_instance', '--subject', API_INSTANCE]);
+    if (bound.status !== 0 && !/conflict|exists/i.test(bound.stderr)) throw new Error(`binding ${API_ROLE} -> ${API_INSTANCE}: ${bound.stderr}`);
+    undo.apiInstance = instanceBody(original.ceiling_role && original.ceiling_role !== API_ROLE ? original.ceiling_role : null);
+    const ceilingFile = path.join(dir, 'api-instance.json');
+    fs.writeFileSync(ceilingFile, JSON.stringify(instanceBody(API_ROLE)));
+    const putInstance = admin(['channel-instance', 'put', '--file', ceilingFile]);
+    if (putInstance.status !== 0) throw new Error(`channel-instance put ${API_INSTANCE}: ${putInstance.stderr}`);
+    const minted = admin(['api-key', 'create', '--username', PRINCIPAL, '--name', `twoui-${Date.now()}`]);
+    const apiKey = minted.stdout.trim();
+    if (minted.status !== 0 || !apiKey.startsWith('kcak_')) throw new Error(`api-key create for ${PRINCIPAL}: ${minted.status} ${minted.stderr}`);
 
     // 4. The principal's local password for kc-approval-ui (random per run, on stdin), and the chat UI's user file.
     const password = crypto.randomBytes(18).toString('hex');
@@ -308,6 +359,8 @@ async function startCluster() {
       chat: { origin: chatOrigin, user: CHAT_USER, password: chatPassword },
       approvals: { origin: uiOrigin, user: PRINCIPAL, password },
       operator: { user: ADMIN, password: ADMIN_PASSWORD },
+      // The coordinator's API listener and an ordinary key of the principal (no approvals flag).
+      api: { url: undo.adminUrl, key: apiKey },
       tools: TOOLS,
       image,
       instance: INSTANCE,

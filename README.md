@@ -228,6 +228,23 @@ cd e2e && npm ci && KUBECLAW_E2E_CONTEXT=kubeclaw-e2e npm run twoui
   `requires_approval` to true in the Tools tab's JSON editor (review, acknowledge, save); the user's next call to that tool
   waits in the Pending tab and runs once approved.
 
+`e2e/tests/api-approvals.spec.js` runs with it (same fixture and command) and covers approvals that reach KubeClaw with
+**no chat at all**, where this UI is the only place a person sees the request. The caller is the test, using an ordinary
+API key of the user (which cannot read or decide approvals); the person is the same user signed in here.
+
+- **A direct tool call** (`POST /v1/tool-calls` with `approvals: true`) on a gated tool appears as a Pending card with the
+  tool, the arguments and the line "a direct tool call through the API; the call is waiting for this decision", while the
+  call reads `waiting`. Approve: the call completes with the tool's output, from exactly one Job. Deny: it completes as an
+  error ("declined") and no Job ran. Without `approvals: true` the tool is `403 tool_not_available` and nothing appears.
+- **An API-started agent run** (`POST /v1/agent-runs` with `approvals: true`) whose model calls the gated tool appears with
+  "inside subagent run general (background); the run is waiting for this decision"; Approve and Deny decide its result
+  the same way.
+
+Both need a core with the tool calls API (kubeclaw-core main since 2026-12-05) and `KUBECLAW_AGENT_RUN_API=true`, which
+core's e2e overlay sets. For these the fixture also grants the user `api:agent_runs`, `api:tool_calls` and `agent:general`,
+binds a role `twoui-api-caller` to the system channel `kubeclaw-api` and sets it as that channel's ceiling role (restored on
+exit), and mints an API key for the user (deleted on exit).
+
 Prerequisites: the e2e cluster is up (`cd e2e && ./cluster-up.sh` in kubeclaw-core; the registry addon must hold
 `tool-http-get:e2e`, which that script pushes); `kubeclaw-coordinator`, `kubeclaw-admin` and `kubeclaw-store` are built in
 the core checkout's `target/debug` (`cargo build -p kubeclaw-coordinator -p kubeclaw-store`); `kc-web-channel` is built in

@@ -349,12 +349,20 @@
     return 'unknown';
   }
 
+  // The profile name core gives a direct tool call (kubeclaw-core docs/specs/2026-12-05-v2-tool-call-api.md).
+  const DIRECT_TOOL_CALL_PROFILE = 'kubeclaw-tool-call';
+
   // The label for the subagent run an approval was asked inside (`agent_run: {id, profile, mode}`), or '' when the
   // request is not from a run. Untrusted strings are escaped; an unknown mode is shown escaped; a parked request
   // (the run is waiting for the decision) says so.
   function runText(view) {
     const run = view && view.agent_run;
     if (!run || typeof run !== 'object') return '';
+    // A direct tool call (core's `POST /v1/tool-calls`) is a run of this reserved profile with no model in it: a program asked
+    // for exactly this tool and these arguments. Calling it a subagent run would suggest an assistant chose the call.
+    if (run.profile === DIRECT_TOOL_CALL_PROFILE) {
+      return view.parked === true ? 'a direct tool call through the API; the call is waiting for this decision' : 'a direct tool call through the API';
+    }
     const profile = typeof run.profile === 'string' && run.profile ? ' ' + escapeInvisible(run.profile) : '';
     const mode = typeof run.mode === 'string' && run.mode ? ' (' + escapeInvisible(run.mode) + ')' : '';
     const text = 'inside subagent run' + profile + mode;
