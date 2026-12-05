@@ -147,3 +147,5 @@ exports.test = base.test.extend({
 });
 exports.expect = base.expect;
 exports.startStack = startStack;
+// For the fixtures that start other processes (two-ui-cluster.js).
+exports.helpers = { BIN, freePort, start, killGroup, live };
