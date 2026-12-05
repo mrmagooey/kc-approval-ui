@@ -12,6 +12,9 @@
 //                          current context is never used or changed. kubeclaw-local is refused.
 //   KUBECLAW_E2E_NAMESPACE default kubeclaw-e2e.
 //
+// delegated-cluster.spec.js also needs a core with delegated access (kubeclaw-core feat/delegated-access: `kubeclaw-admin
+// access-grant`, `/v1/delegated/*`); the operator `twoui-admin` must be allowed to create access grants (a superuser is).
+//
 // What it writes to the cluster's database is listed in README.md ("Two-UI real-cluster browser tests").
 const base = require('@playwright/test');
 const { spawn, spawnSync } = require('node:child_process');
@@ -52,6 +55,10 @@ const TOOLS = { plain: 'http_get', gated: 'twoui_gated', editable: 'twoui_edit' 
 // authorized under the system channel `kubeclaw-api`, which gets this role as its ceiling for the run and is put back afterwards.
 const API_INSTANCE = 'kubeclaw-api';
 const API_ROLE = 'twoui-api-caller';
+// For delegated-cluster.spec.js: a second person, who may act for the principal once an operator grants it, and a role that gives
+// that person `invoke` on the gated tool (core lets a delegate decide a request only when the delegate may use the tool too).
+const DELEGATE = 'twoui-delegate';
+const DELEGATE_ROLE = 'twoui-delegate-tool';
 
 function run(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, { encoding: 'utf8', ...opts });
@@ -155,7 +162,7 @@ async function startCluster() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kca-twoui-'));
   const procs = [];
   // What teardown has to undo; each is set before the thing it undoes.
-  const undo = { adminUrl: '', token: '', tools: [], seeded: false, apiInstance: null, apiRole: false };
+  const undo = { adminUrl: '', token: '', tools: [], seeded: false, apiInstance: null, apiRole: false, grants: [], delegateRole: false, delegateBinding: false };
   // kubeclaw-admin with the operator's token in the environment, never in argv.
   const admin = (args, input) =>
     run(adminBin, ['--url', undo.adminUrl, ...args], { input: input === undefined ? '' : input, env: { ...process.env, KUBECLAW_ADMIN_TOKEN: undo.token } });
@@ -172,6 +179,13 @@ async function startCluster() {
       if (r.status !== 0) failed.push(`restore ${API_INSTANCE}: ${r.stderr.trim()}`);
     }
     if (undo.apiRole) admin(['role', 'delete', API_ROLE]);
+    // The delegate's access grants (the rows stay as history), then its binding and role.
+    for (const id of undo.grants) {
+      const r = admin(['access-grant', 'revoke', id]);
+      if (r.status !== 0 && !/not found/i.test(r.stderr)) failed.push(`revoke access grant ${id}: ${r.stderr.trim()}`);
+    }
+    if (undo.delegateBinding) admin(['binding', 'delete', '--role', DELEGATE_ROLE, '--subject-kind', 'user', '--subject', DELEGATE]);
+    if (undo.delegateRole) admin(['role', 'delete', DELEGATE_ROLE]);
     if (undo.token) admin(['logout']);
     if (undo.seeded) {
       try {
@@ -298,6 +312,22 @@ async function startCluster() {
     const apiKey = minted.stdout.trim();
     if (minted.status !== 0 || !apiKey.startsWith('kcak_')) throw new Error(`api-key create for ${PRINCIPAL}: ${minted.status} ${minted.stderr}`);
 
+    // 3c. The delegate: a local user with its own random password and `invoke` on the gated tool through a role bound to it. It
+    //     holds no access grant until a test makes one (`delegated.grant`). Users are never deleted, so an earlier run's user is
+    //     reused and its password reset.
+    const delegatePassword = crypto.randomBytes(18).toString('hex');
+    const delegateExists = psql(`SELECT count(*) FROM "user" WHERE username = '${DELEGATE}'`) !== '0';
+    const delegateUser = admin(delegateExists ? ['user', 'set-password', '--username', DELEGATE] : ['user', 'create', '--username', DELEGATE, '--password-stdin'], `${delegatePassword}\n`);
+    if (delegateUser.status !== 0) throw new Error(`user ${delegateExists ? 'set-password' : 'create'} ${DELEGATE}: ${delegateUser.status} ${delegateUser.stderr}`);
+    const delegateRoleFile = path.join(dir, 'delegate-role.json');
+    fs.writeFileSync(delegateRoleFile, JSON.stringify({ permissions: [{ verb: 'invoke', resource: `tool:${TOOLS.gated}` }] }));
+    undo.delegateRole = true;
+    const putDelegateRole = admin(['role', 'put', DELEGATE_ROLE, '--file', delegateRoleFile]);
+    if (putDelegateRole.status !== 0) throw new Error(`role put ${DELEGATE_ROLE}: ${putDelegateRole.stderr}`);
+    undo.delegateBinding = true;
+    const boundDelegate = admin(['binding', 'create', '--role', DELEGATE_ROLE, '--subject-kind', 'user', '--subject', DELEGATE]);
+    if (boundDelegate.status !== 0 && !/conflict|exists/i.test(boundDelegate.stderr)) throw new Error(`binding ${DELEGATE_ROLE} -> ${DELEGATE}: ${boundDelegate.stderr}`);
+
     // 4. The principal's local password for kc-approval-ui (random per run, on stdin), and the chat UI's user file.
     const password = crypto.randomBytes(18).toString('hex');
     const setPw = admin(['user', 'set-password', '--username', PRINCIPAL], `${password}\n`);
@@ -362,6 +392,24 @@ async function startCluster() {
       operator: { user: ADMIN, password: ADMIN_PASSWORD },
       // The coordinator's API listener and an ordinary key of the principal (no approvals flag).
       api: { url: undo.adminUrl, key: apiKey, keyName: apiKeyName },
+      // The delegate of delegated-cluster.spec.js. `grant(scopes)` has the operator (`kubeclaw-admin access-grant create`) let the
+      // delegate act for the principal, for one hour at most, and returns the grant's id; `revoke(id)` ends it. Every grant made
+      // is revoked again on exit.
+      delegated: {
+        user: DELEGATE,
+        password: delegatePassword,
+        grant(scopes, reason = 'e2e') {
+          const r = admin(['access-grant', 'create', '--delegate', DELEGATE, '--target', PRINCIPAL, ...scopes.flatMap((x) => ['--scope', x]), '--reason', reason, '--ttl-hours', '1']);
+          if (r.status !== 0) throw new Error(`access-grant create (${scopes.join(',')}): ${r.status} ${r.stderr}`);
+          const id = JSON.parse(r.stdout).id;
+          undo.grants.push(id);
+          return id;
+        },
+        revoke(id) {
+          const r = admin(['access-grant', 'revoke', id]);
+          if (r.status !== 0) throw new Error(`access-grant revoke ${id}: ${r.stderr}`);
+        },
+      },
       tools: TOOLS,
       image,
       instance: INSTANCE,
