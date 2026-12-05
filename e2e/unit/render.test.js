@@ -405,6 +405,7 @@ test('resolutionText labels known resolutions and escapes unknown ones', () => {
   assert.equal(R.resolutionText('admin'), 'decided by an operator');
   assert.equal(R.resolutionText('timeout'), 'expired');
   assert.equal(R.resolutionText('turn_cancelled'), 'cancelled');
+  assert.equal(R.resolutionText('delegate'), 'decided by someone acting for you');
   assert.equal(R.resolutionText('record_failed'), 'by record_failed');
   assert.equal(R.resolutionText('a‮b'), 'by a\\u202Eb');
   assert.equal(R.resolutionText('toString'), 'by toString');
@@ -476,7 +477,8 @@ test('login.js and render.js agree on the deep link regex', () => {
   assert.ok(rsrc.includes('/^#turn=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/'));
   assert.ok(rsrc.includes("hash === '#activity'"));
   assert.ok(src.includes('approval=[A-Za-z0-9_-]{1,128}') && src.includes('|activity|turn=') && src.includes('{8}-') && src.includes('{12}'));
-  assert.ok(src.includes('|tools|tool=[a-z0-9_]{1,64}'));
+  assert.ok(src.includes('|tools|tool=[a-z0-9_]{1,64}|delegated)'));
+  assert.ok(rsrc.includes("hash === '#delegated'"));
   assert.ok(rsrc.includes("hash === '#tools'") && rsrc.includes('/^#tool=([a-z0-9_]{1,64})$/'));
   const corpus = [
     '#approval=abc-123_X', '#approval=' + 'a'.repeat(128), '#approval=' + 'a'.repeat(129), '#approval=', '#approval=a/b', '#approval=a b',
@@ -486,8 +488,13 @@ test('login.js and render.js agree on the deep link regex', () => {
     '#activity#turn=' + UUID, '#approval=x#activity', 'activity', 'turn=' + UUID,
     '#tools', '#tool=a', '#tool=x_1', '#tool=' + 'a'.repeat(64), '#tool=', '#tool=A', '#tool=a-b', '#tool=' + 'a'.repeat(65), '#tools ',
     '#tools#tools', '#tool=a#tool=b', '#tool=a\n', '#tools=1', 'tools',
+    '#delegated', '#Delegated', '#delegated ', '#delegated\n', '#delegated#delegated', '#delegated=1', 'delegated', '#delegate',
   ];
   for (const v of corpus) {
-    assert.equal(re.test(v), R.deepLinkId(v) !== null || R.activityLinkId(v) !== null || R.toolsLinkId(v) !== null, JSON.stringify(v));
+    assert.equal(
+      re.test(v),
+      R.deepLinkId(v) !== null || R.activityLinkId(v) !== null || R.toolsLinkId(v) !== null || R.delegatedLink(v),
+      JSON.stringify(v),
+    );
   }
 });

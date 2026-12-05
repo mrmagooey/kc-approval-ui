@@ -106,7 +106,7 @@ button.danger { color: var(--danger); border-color: var(--danger); }
 .banner.warn { background: var(--warn-bg); color: var(--warn-text); }
 main:focus { outline: none; }
 main { max-width: 860px; margin: 0 auto; padding: 16px; }
-.tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .tabs button[aria-selected="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
 .count { display: inline-block; min-width: 1.4em; text-align: center; border-radius: 10px; padding: 0 6px; background: var(--code-bg); color: var(--text); font-size: 0.85rem; }
 .note, .empty { color: var(--muted); }
@@ -303,3 +303,19 @@ a.tool-name { color: var(--accent); }
 @media (max-width: 600px) {
   .tool-row { padding: 10px; }
 }
+
+/* Acting for others: who the user acts for, whose request a card is, and who can see the user. */
+#delegated-view h2.section { font-size: 1.05rem; margin: 20px 0 8px; }
+#delegated-view h3.section { font-size: 0.95rem; margin: 16px 0 8px; }
+.muted { color: var(--muted); }
+.people { list-style: none; padding: 0; margin: 0 0 12px; }
+.people li { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 14px; margin-bottom: 8px; overflow-wrap: anywhere; }
+.people .who-name { font-weight: 600; }
+.people .tag { margin-left: 8px; font-size: 0.8rem; font-weight: 600; padding: 0 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--code-bg); }
+.people .can, .people .when, .people .why { display: block; color: var(--muted); font-size: 0.9rem; }
+.people.ended li { opacity: 0.7; border-style: dashed; }
+.person-group { margin: 0 0 16px; }
+.person-group > h3 { font-size: 1rem; margin: 0 0 8px; overflow-wrap: anywhere; }
+.card.delegated { border-left: 4px solid var(--quote-bar); }
+.whose { margin: 8px 0 0; font-weight: 600; overflow-wrap: anywhere; }
+.readonly-note { margin: 10px 0 0; padding: 6px 10px; border-left: 4px solid var(--quote-bar); background: var(--quote-bg); overflow-wrap: anywhere; }
