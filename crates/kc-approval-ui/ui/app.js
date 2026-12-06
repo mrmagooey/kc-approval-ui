@@ -6,6 +6,7 @@
   const L = window.KCARelist;
   const A = window.KCAActivity;
   const T = window.KCATools;
+  const D = window.KCADelegated;
   const $ = (id) => document.getElementById(id);
 
   const WAIT_202_MS = 30000;
@@ -26,6 +27,7 @@
     loggingOut: false,
     probing: false,
     view: 'pending',
+    delegated: { access: 'unknown' }, // as tools.access: 'no' (a backend without the routes) hides the tab and sends a link to Pending
     tools: { access: 'unknown' }, // 'unknown' until the probe answers, then 'yes' or 'no' (no keeps the tab hidden)
     history: { filter: 'all', cursor: null, loading: false, gen: 0, userMore: 0 },
   };
@@ -49,22 +51,25 @@
     if (app.es) app.es.close();
     A.hide();
     T.hide();
+    D.hide();
     // Signing out ends the stream too; that is not an expiry.
     // Keep a deep link across the sign-in. (login.js restores it; its regex must stay in sync with R.deepLinkId.)
     const link = R.deepLinkId(location.hash);
     const act = R.activityLinkId(location.hash);
     const tl = R.toolsLinkId(location.hash);
-    const keep = link
-      ? '#approval=' + link
-      : act
-        ? act.view === 'list'
-          ? '#activity'
-          : '#turn=' + act.id
-        : tl
-          ? tl.view === 'list'
-            ? '#tools'
-            : '#tool=' + tl.name
-          : null;
+    const keep = R.delegatedLink(location.hash)
+      ? '#delegated'
+      : link
+        ? '#approval=' + link
+        : act
+          ? act.view === 'list'
+            ? '#activity'
+            : '#turn=' + act.id
+          : tl
+            ? tl.view === 'list'
+              ? '#tools'
+              : '#tool=' + tl.name
+            : null;
     if (keep) {
       try {
         sessionStorage.setItem('kca.deeplink', keep);
@@ -205,6 +210,14 @@
     card.approve.setAttribute('aria-label', 'Approve ' + S(v.tool));
     card.deny.setAttribute('aria-label', 'Deny ' + S(v.tool));
     card.announced.hidden = v.announced !== true;
+    fillMeta(card);
+    tickCard(card);
+  }
+
+  // The rows under a card's title and its reasons list: the same on a user's own card and on a card a delegate sees for someone
+  // else (delegated.js). `card` needs `view`, `id`, `meta` and `reasons`. A delegate who may not decide has no digest.
+  function fillMeta(card) {
+    const v = card.view;
     card.meta.replaceChildren();
     rationaleRow(card);
     row(card.meta, 'Source', R.sourceText(v.source));
@@ -216,13 +229,18 @@
     row(card.meta, 'Conversation', S(v.conversation_ref));
     row(card.meta, 'Channel', S(v.channel_instance));
     row(card.meta, 'Requested', S(fmtTime(v.created_at)));
-    row(card.meta, 'Digest', 'sha256:' + S(String(v.arguments_sha256 || '').slice(0, 12)));
+    if (typeof v.arguments_sha256 === 'string' || !card.delegated) row(card.meta, 'Digest', 'sha256:' + S(String(v.arguments_sha256 || '').slice(0, 12)));
     card.reasons.replaceChildren();
     const reasons = Array.isArray(v.reasons) ? v.reasons : [];
     for (const r of reasons) card.reasons.append(el('li', null, reasonText(r)));
     if (v.rewritten_by) card.reasons.append(el('li', null, 'Arguments rewritten by guard ' + S(v.rewritten_by)));
     card.reasons.hidden = card.reasons.children.length === 0;
-    tickCard(card);
+  }
+
+  // A card that is not one of the user's own (delegated.js) has its own button rules and says so with `card.refresh`.
+  function refresh(card) {
+    if (card.refresh) card.refresh();
+    else updateButtons(card);
   }
 
   function updateButtons(card) {
@@ -296,7 +314,7 @@
         dots.remove();
         b.remove();
         card.pendingExpand -= 1;
-        updateButtons(card);
+        refresh(card);
       });
       wrap.append(dots, b);
     }
@@ -782,7 +800,7 @@
     if (ms <= 0) {
       if (!card.expired) {
         card.expired = true;
-        updateButtons(card);
+        refresh(card);
         if (!card.waiting) setStatus(card, 'This approval has expired in kubeclaw.', true);
       }
       card.countdown.textContent = 'expired';
@@ -866,7 +884,7 @@
     badge.setAttribute('data-testid', 'history-state');
     const sub = el('span', 'sub');
     const bits = [];
-    const decidedBy = R.resolutionText(v.resolution);
+    const decidedBy = R.resolutionText(v.resolution, v);
     if (decidedBy) bits.push(decidedBy);
     // The run label as on the card; a decided request is no longer waited on, so the "waiting" suffix of a parked one is left off.
     const runLine = R.runText({ agent_run: v.agent_run });
@@ -897,7 +915,7 @@
     return li;
   }
 
-  const VIEWS = ['pending', 'history', 'activity', 'tools'];
+  const VIEWS = ['pending', 'history', 'activity', 'tools', 'delegated'];
 
   // The tabs a keyboard user can reach: the Tools tab is skipped while it is hidden.
   const visibleViews = () => VIEWS.filter((v) => !$('tab-' + v).hidden);
@@ -912,6 +930,7 @@
     }
     if (was === 'activity' && name !== 'activity') A.hide();
     if (was === 'tools' && name !== 'tools') T.hide();
+    if (was === 'delegated' && name !== 'delegated') D.hide();
     if (name === 'history') loadHistory(true);
   }
 
@@ -930,6 +949,17 @@
       // A turn link with a bad id is "not found", without a request.
       showView('activity');
       A.show({ view: 'turn', id: null });
+      return;
+    }
+    if (R.delegatedLink(hash)) {
+      if (app.delegated.access === 'no') {
+        if (app.view !== 'pending') showView('pending');
+        setLinkNotice('Acting for others is not available on this server.');
+        return;
+      }
+      setLinkNotice('');
+      showView('delegated');
+      D.show();
       return;
     }
     const tl = R.toolsLinkId(hash) || (hash.startsWith('#tool=') ? { view: 'tool', name: null } : null);
@@ -952,7 +982,7 @@
       return;
     }
     // No route: leaving the Activity or Tools tab by the back button shows Pending again.
-    if (app.view === 'activity' || app.view === 'tools') showView('pending');
+    if (app.view === 'activity' || app.view === 'tools' || app.view === 'delegated') showView('pending');
     // A hash that is not a link (any more) also drops a fetch still in flight for the previous approval link.
     if (app.ready) handleDeepLink();
   }
@@ -973,6 +1003,13 @@
       } else location.hash = '#activity';
       return;
     }
+    if (name === 'delegated') {
+      if (location.hash === '#delegated') {
+        showView('delegated');
+        D.show();
+      } else location.hash = '#delegated';
+      return;
+    }
     if (name === 'tools') {
       if (location.hash === '#tools') {
         showView('tools');
@@ -990,7 +1027,18 @@
     if (app.leaving) return;
     app.tools.access = result === 'no' ? 'no' : 'yes';
     $('tab-tools').hidden = result === 'no';
+    $('tab-tools').dataset.probed = '1'; // for tests: the tab's visibility is final
     if (R.toolsLinkId(location.hash) || location.hash.startsWith('#tool=')) route();
+  }
+
+  // One probe after sign-in decides whether the "Acting for others" tab exists: it stays hidden on a backend without the routes.
+  async function probeDelegated() {
+    const result = await D.probe();
+    if (app.leaving) return;
+    app.delegated.access = result === 'no' ? 'no' : 'yes';
+    $('tab-delegated').hidden = result === 'no';
+    $('tab-delegated').dataset.probed = '1';
+    if (result === 'no' && R.delegatedLink(location.hash)) route();
   }
 
   // ---- start --------------------------------------------------------------------------------
@@ -1031,6 +1079,12 @@
         route();
       },
     });
+    D.init({
+      expired: () => goLogin(true),
+      toast,
+      me: app.me,
+      kit: { fillMeta, renderValue, tickCard, setStatus, el, S, fmtTime, cap },
+    });
     window.addEventListener('hashchange', route);
     $('logout').addEventListener('click', logout);
     for (const v of VIEWS) $('tab-' + v).addEventListener('click', () => pickTab(v));
@@ -1058,6 +1112,7 @@
     tick();
     connect();
     probeTools();
+    probeDelegated();
     route();
   }
 

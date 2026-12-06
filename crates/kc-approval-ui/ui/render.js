@@ -395,14 +395,136 @@
     channel: 'decided in the channel',
     api: 'decided in the approval UI',
     admin: 'decided by an operator',
+    delegate: 'decided by someone acting for you',
     timeout: 'expired',
     turn_cancelled: 'cancelled',
   };
-  function resolutionText(resolution) {
+  // `view` (optional) is the approval itself: a request a delegate decided names them ("Approved by bob").
+  function resolutionText(resolution, view) {
     if (typeof resolution !== 'string' || resolution === '') return '';
+    if (resolution === 'delegate' && view) return delegateDecisionText(view);
     return Object.prototype.hasOwnProperty.call(DECIDED_BY, resolution)
       ? DECIDED_BY[resolution]
       : 'by ' + escapeInvisible(resolution);
+  }
+
+  // ---- delegated access -----------------------------------------------------------------------
+  // What a grant allows, in the words shown to people. Core's scope names are an open set: an unknown one is shown escaped.
+  const SCOPE_TEXT = {
+    approvals_read: 'See approvals',
+    approvals_decide: 'Approve or decline',
+    activity: 'See activity',
+    runs_read: 'See runs',
+    usage_read: 'See usage',
+    audit_read: 'See audit history',
+  };
+  const SCOPE_ORDER = Object.keys(SCOPE_TEXT);
+
+  // The plain-word list for a grant's scopes: one entry per scope in a fixed order, unknown scopes last (escaped). A grant to
+  // decide also lets the delegate see approvals, so "See approvals" is listed with it.
+  function scopeList(scopes) {
+    const have = new Set(Array.isArray(scopes) ? scopes.filter((x) => typeof x === 'string') : []);
+    if (have.has('approvals_decide')) have.add('approvals_read');
+    const known = SCOPE_ORDER.filter((x) => have.has(x)).map((x) => SCOPE_TEXT[x]);
+    const other = [...have].filter((x) => !Object.prototype.hasOwnProperty.call(SCOPE_TEXT, x)).sort().map((x) => escapeInvisible(x));
+    return known.concat(other);
+  }
+
+  function holdsDecide(scopes) {
+    return Array.isArray(scopes) && scopes.includes('approvals_decide');
+  }
+
+  // "Until <date>" or "No end date". `fmt` formats an ISO time for display.
+  function untilText(expiresAt, fmt) {
+    if (typeof expiresAt !== 'string' || expiresAt === '') return 'No end date';
+    return 'Until ' + escapeInvisible(String(fmt ? fmt(expiresAt) : expiresAt));
+  }
+
+  // The username of a delegated object's `user` label, escaped; "someone" when there is none.
+  function targetName(view) {
+    const u = view && view.user;
+    return u && typeof u === 'object' && typeof u.username === 'string' && u.username ? escapeInvisible(u.username) : 'someone';
+  }
+
+  // Whose request a delegate is looking at, so it cannot be taken for one of their own. A direct tool call has no assistant
+  // (the same wording as the card's own "Requested by" row), so it names the person the program acted for.
+  function whoseRequestText(view) {
+    const name = targetName(view);
+    if (isDirectToolCall(view)) return 'A program, through the API, for ' + name + '. No assistant chose this call.';
+    return 'Requested by ' + name + "'s assistant";
+  }
+
+  // Why a pending request has no arguments and no buttons, or '' when it can be decided. `scopes` are the grant's scopes for
+  // that person (from the people list). With the decide scope the missing piece is a permission the delegate does not hold themself (the tool, an agent profile, credentials, volumes).
+  function cannotDecideText(view, scopes) {
+    if (!view || view.state !== 'pending' || view.can_decide === true) return '';
+    return holdsDecide(scopes) ? 'You need every permission this call uses before you can decide.' : 'You can see this request but not decide it.';
+  }
+
+  // How a delegate decided a request, for the history line: "Approved by bob" / "Declined by bob" (on the owner's own page),
+  // "Decided by you" when `me` is the delegate (delegated page, where core shows `decided_by` only to the delegate who decided),
+  // and "decided by a delegate" when core names nobody (another delegate's decision, or an erased user).
+  function delegateDecisionText(view, me) {
+    const by = view && view.decided_by;
+    const name = by && typeof by === 'object' && typeof by.username === 'string' && by.username ? by.username : '';
+    if (!name) return 'decided by a delegate';
+    if (typeof me === 'string' && me !== '' && name === me) return 'Decided by you';
+    const verb = view.state === 'approved' ? 'Approved' : view.state === 'denied' ? 'Declined' : 'Decided';
+    return verb + ' by ' + escapeInvisible(name);
+  }
+
+  // The rows of "Who can see me" from `/v1/access-grants` (newest first, active and ended mixed): grants in force first, ended ones apart, each newest first. `fmt` formats times.
+  function grantRows(items, fmt, now) {
+    const at = typeof now === 'number' ? now : Date.now();
+    const show = (t) => escapeInvisible(String(fmt ? fmt(t) : t));
+    const rows = { active: [], ended: [] };
+    for (const g of Array.isArray(items) ? items : []) {
+      if (!g || typeof g !== 'object') continue;
+      const d = g.delegate && typeof g.delegate === 'object' ? g.delegate : {};
+      const row = {
+        who: (typeof d.username === 'string' && d.username ? escapeInvisible(d.username) : 'unknown') + (d.integration === true ? ' (integration)' : ''),
+        can: scopeList(g.scopes),
+        reason: typeof g.reason === 'string' ? escapeInvisible(g.reason) : '',
+        since: typeof g.created_at === 'string' ? show(g.created_at) : '',
+        until: untilText(g.expires_at, fmt),
+        note: '',
+      };
+      const made = Date.parse(g.created_at) || 0;
+      if (g.active === true) rows.active.push({ at: made, row });
+      else {
+        if (typeof g.revoked_at === 'string' && g.revoked_at) row.note = 'Revoked ' + show(g.revoked_at);
+        else if (typeof g.expires_at === 'string' && Date.parse(g.expires_at) <= at) row.note = 'Expired ' + show(g.expires_at);
+        else row.note = 'No longer active';
+        rows.ended.push({ at: made, row });
+      }
+    }
+    // Core's list is newest first with active and ended grants mixed; each group is shown newest first whatever the order was.
+    const newest = (list) => list.sort((a, b) => b.at - a.at).map((x) => x.row);
+    return { active: newest(rows.active), ended: newest(rows.ended) };
+  }
+
+  // One person the user acts for, from `/v1/delegated/users`.
+  function personRow(item, fmt) {
+    const u = item && item.user && typeof item.user === 'object' ? item.user : {};
+    return {
+      name: typeof u.username === 'string' && u.username ? escapeInvisible(u.username) : 'unknown',
+      integration: u.integration === true,
+      can: scopeList(item && item.scopes),
+      until: untilText(item && item.expires_at, fmt),
+    };
+  }
+
+  // The grant's scopes for the person a delegated approval is about, from the people list; undefined when they are not in it.
+  function scopesFor(people, view) {
+    const u = view && view.user;
+    if (!u || !Array.isArray(people)) return undefined;
+    const hit = people.find((p) => p && p.user && (p.user.id === u.id || p.user.username === u.username));
+    return hit ? hit.scopes : undefined;
+  }
+
+  // The delegated page: `#delegated`.
+  function delegatedLink(hash) {
+    return hash === '#delegated';
   }
 
   // The approval id of a `#approval=<id>` fragment, or null. Only [A-Za-z0-9_-]{1,128} is accepted.
@@ -439,6 +561,16 @@
   }
 
   return {
+    scopeList,
+    holdsDecide,
+    untilText,
+    whoseRequestText,
+    cannotDecideText,
+    delegateDecisionText,
+    grantRows,
+    personRow,
+    scopesFor,
+    delegatedLink,
     resolutionText,
     deepLinkId,
     activityLinkId,
