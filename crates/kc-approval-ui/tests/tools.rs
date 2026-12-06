@@ -181,13 +181,20 @@ async fn stub(body: Vec<u8>) -> String {
     let b2 = body.clone();
     let app = axum::Router::new()
         .route(
-            "/authenticate",
-            post(|| async { axum::Json(json!({"token": "t"})) }),
+            "/v1/session",
+            post(|| async {
+                (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(json!({"token": "t"})),
+                )
+            }),
         )
         .route(
-            "/admin/whoami",
+            "/v1/session",
             get(|| async {
-                axum::Json(json!({"user_id": uuid::Uuid::new_v4(), "username": "alice"}))
+                axum::Json(
+                    json!({"user": {"id": uuid::Uuid::new_v4(), "username": "alice", "integration": false}}),
+                )
             }),
         )
         .route(
@@ -478,13 +485,20 @@ async fn pretty_stub(puts: Arc<AtomicUsize>) -> String {
     let body = "{\n  \"name\": \"x\",\n  \"image\": \"i\"\n}\n";
     let app = axum::Router::new()
         .route(
-            "/authenticate",
-            post(|| async { axum::Json(json!({"token": "t"})) }),
+            "/v1/session",
+            post(|| async {
+                (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(json!({"token": "t"})),
+                )
+            }),
         )
         .route(
-            "/admin/whoami",
+            "/v1/session",
             get(|| async {
-                axum::Json(json!({"user_id": uuid::Uuid::new_v4(), "username": "alice"}))
+                axum::Json(
+                    json!({"user": {"id": uuid::Uuid::new_v4(), "username": "alice", "integration": false}}),
+                )
             }),
         )
         .route(
@@ -1097,13 +1111,20 @@ async fn write_stub(mode: &'static str) -> String {
     };
     let app = axum::Router::new()
         .route(
-            "/authenticate",
-            post(|| async { axum::Json(json!({"token": "t"})) }),
+            "/v1/session",
+            post(|| async {
+                (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(json!({"token": "t"})),
+                )
+            }),
         )
         .route(
-            "/admin/whoami",
+            "/v1/session",
             get(|| async {
-                axum::Json(json!({"user_id": uuid::Uuid::new_v4(), "username": "alice"}))
+                axum::Json(
+                    json!({"user": {"id": uuid::Uuid::new_v4(), "username": "alice", "integration": false}}),
+                )
             }),
         )
         .route(

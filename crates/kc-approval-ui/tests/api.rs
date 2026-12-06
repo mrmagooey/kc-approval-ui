@@ -30,6 +30,159 @@ async fn me_reports_username_and_expiry() {
     assert!((now + 3590..=now + 3601).contains(&exp), "{exp} vs {now}");
 }
 
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[tokio::test]
+async fn me_serves_the_session_object_as_computed_booleans() {
+    let e = env(Opts::default()).await;
+    e.add_user("alice", "pw").await;
+    let (c, _) = e.login("alice", "pw").await;
+    let j = body(e.get("/api/me", &c).send().await.unwrap()).await;
+    // A plain user: no grants at all.
+    assert_eq!(j["is_operator"], false);
+    assert_eq!(j["can_read_tools"], false);
+    assert_eq!(j["can_edit_tools"], false);
+    assert_eq!(j["version"], "0.1.0");
+    assert_eq!(j["features"]["activity"], true);
+    assert_eq!(j["features"]["delegated_access"], true);
+    // The raw permission list is not sent.
+    assert!(j.get("permissions").is_none());
+
+    // Grants are read at login: each case logs in again.
+    for (grants, operator, read, edit) in [
+        (
+            json!([{"resource": "admin:tools", "verb": "read"}]),
+            true,
+            true,
+            false,
+        ),
+        (
+            json!([{"resource": "admin:tools", "verb": "admin"}]),
+            true,
+            true,
+            true,
+        ),
+        (
+            json!([{"resource": "admin:*", "verb": "admin"}]),
+            true,
+            true,
+            true,
+        ),
+        (
+            json!([{"resource": "admin:*", "verb": "read"}]),
+            true,
+            true,
+            false,
+        ),
+        (
+            json!([{"resource": "admin:users", "verb": "admin"}]),
+            true,
+            false,
+            false,
+        ),
+        (
+            json!([{"resource": "tool:*", "verb": "admin"}]),
+            false,
+            false,
+            false,
+        ),
+        (
+            json!([{"resource": "admin:tools", "verb": "invoke"}]),
+            true,
+            false,
+            false,
+        ),
+    ] {
+        e.ctl(
+            "set_permissions",
+            json!({"username": "alice", "permissions": grants}),
+        )
+        .await;
+        let (c, _) = e.login("alice", "pw").await;
+        let j = body(e.get("/api/me", &c).send().await.unwrap()).await;
+        assert_eq!(
+            (
+                &j["is_operator"],
+                &j["can_read_tools"],
+                &j["can_edit_tools"]
+            ),
+            (&json!(operator), &json!(read), &json!(edit)),
+            "{grants}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn me_serves_features_and_says_null_for_what_the_object_left_out() {
+    let e = env(Opts::default()).await;
+    e.add_user("alice", "pw").await;
+    e.ctl("activity_set_disabled", json!({"disabled": true}))
+        .await;
+    e.ctl("delegated_set_disabled", json!({"disabled": true}))
+        .await;
+    let (c, _) = e.login("alice", "pw").await;
+    let j = body(e.get("/api/me", &c).send().await.unwrap()).await;
+    assert_eq!(j["features"]["activity"], false);
+    assert_eq!(j["features"]["delegated_access"], false);
+
+    // An object without permissions, features and version: unknown, never a guess.
+    e.ctl(
+        "session_shape",
+        json!({"omit": ["permissions", "features", "version", "is_operator"]}),
+    )
+    .await;
+    let (c, _) = e.login("alice", "pw").await;
+    let j = body(e.get("/api/me", &c).send().await.unwrap()).await;
+    assert_eq!(j["username"], "alice");
+    for k in ["is_operator", "can_read_tools", "can_edit_tools", "version"] {
+        assert!(j[k].is_null(), "{k}");
+    }
+    assert_eq!(j["features"], json!({}));
+}
+
+#[tokio::test]
+async fn the_session_ends_when_the_coordinators_does() {
+    let e = env(Opts::default()).await;
+    e.add_user("alice", "pw").await;
+    e.ctl("set_token_ttl", json!({"ttl_ms": 120_000})).await;
+    let (c, _) = e.login("alice", "pw").await;
+    let j = body(e.get("/api/me", &c).send().await.unwrap()).await;
+    let exp = j["session_expires_at"].as_u64().unwrap();
+    let now = now_secs();
+    assert!((now + 115..=now + 121).contains(&exp), "{exp} vs {now}");
+
+    // No `expires_at` in the object: the configured lifetime (one hour) applies.
+    e.ctl("session_shape", json!({"omit": ["expires_at"]}))
+        .await;
+    let (c, _) = e.login("alice", "pw").await;
+    let j = body(e.get("/api/me", &c).send().await.unwrap()).await;
+    let exp = j["session_expires_at"].as_u64().unwrap();
+    let now = now_secs();
+    assert!((now + 3590..=now + 3601).contains(&exp), "{exp} vs {now}");
+}
+
+#[tokio::test]
+async fn a_login_without_a_session_object_asks_for_it() {
+    let e = env(Opts::default()).await;
+    e.add_user("alice", "pw").await;
+    e.ctl(
+        "set_permissions",
+        json!({"username": "alice", "permissions": [{"resource": "admin:tools", "verb": "read"}]}),
+    )
+    .await;
+    e.ctl("session_shape", json!({"login_without_session": true}))
+        .await;
+    let (c, _) = e.login("alice", "pw").await;
+    let j = body(e.get("/api/me", &c).send().await.unwrap()).await;
+    assert_eq!(j["username"], "alice");
+    assert_eq!(j["can_read_tools"], true);
+}
+
 #[tokio::test]
 async fn every_route_needs_a_session() {
     let e = env(Opts::default()).await;
@@ -139,7 +292,7 @@ async fn get_one_and_not_found() {
         format!("/api/approvals/{other}"),
         "/api/approvals/00000000-0000-0000-0000-000000000000".to_string(),
         "/api/approvals/not-a-uuid".to_string(),
-        "/api/approvals/..%2F..%2Fadmin%2Fwhoami".to_string(),
+        "/api/approvals/..%2F..%2Fv1%2Fsession".to_string(),
     ] {
         let r = e.get(&path, &c).send().await.unwrap();
         assert_eq!(r.status(), 404, "{path}");

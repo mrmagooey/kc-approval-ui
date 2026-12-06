@@ -11,7 +11,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::permissions;
 use crate::secret::SecretString;
+use crate::session::SessionMeta;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an idle pooled connection to the coordinator is kept. The coordinator's admin listener closes a
@@ -55,10 +57,72 @@ impl std::fmt::Display for UpstreamError {
 
 impl std::error::Error for UpstreamError {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct Whoami {
+/// The coordinator's session object (`GET /v1/session`, and the `session` member of the login response), reduced to what
+/// the ui uses. Only the user is required; every other member may be missing (an unknown value is `None`, never a guess).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
     pub user_id: Uuid,
     pub username: String,
+    /// When the credential stops working, unix milliseconds. `None` when absent, `null` or not an RFC 3339 instant.
+    pub expires_at_ms: Option<i64>,
+    pub meta: SessionMeta,
+}
+
+impl SessionInfo {
+    /// `None` when the user is missing or malformed.
+    pub fn from_value(v: &serde_json::Value) -> Option<SessionInfo> {
+        let user = v.get("user")?;
+        let user_id = user.get("id")?.as_str()?.parse().ok()?;
+        let username = user.get("username")?.as_str()?.to_string();
+        let expires_at_ms = v
+            .get("expires_at")
+            .and_then(|e| e.as_str())
+            .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
+            .map(|d| d.timestamp_millis());
+        let grants = permissions::parse(v.get("permissions"));
+        let is_operator = v
+            .get("is_operator")
+            .and_then(|b| b.as_bool())
+            .or_else(|| grants.as_deref().map(permissions::is_operator));
+        let can = |verb| {
+            grants
+                .as_deref()
+                .map(|g| permissions::allows(g, verb, "admin:tools"))
+        };
+        // The booleans only; a client ignores the keys it does not know.
+        let features = v
+            .get("features")
+            .and_then(|f| f.as_object())
+            .map(|f| {
+                f.iter()
+                    .filter_map(|(k, b)| Some((k.clone(), b.as_bool()?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(SessionInfo {
+            user_id,
+            username,
+            expires_at_ms,
+            meta: SessionMeta {
+                is_operator,
+                can_read_tools: can(permissions::Verb::Read),
+                can_edit_tools: can(permissions::Verb::Admin),
+                features,
+                version: v
+                    .get("version")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string),
+            },
+        })
+    }
+}
+
+/// A successful login: the bearer token and the session object that came with it (`None` when it was missing or
+/// unreadable, and the caller then asks `GET /v1/session`).
+#[derive(Debug)]
+pub struct Login {
+    pub token: SecretString,
+    pub info: Option<SessionInfo>,
 }
 
 /// One server-sent event as the upstream stream delivers it.
@@ -161,10 +225,10 @@ impl Upstream {
         &self,
         op: &str,
         body: serde_json::Value,
-    ) -> Result<SecretString, UpstreamError> {
+    ) -> Result<Login, UpstreamError> {
         let resp = self
             .http
-            .post(self.url("/authenticate")?)
+            .post(self.url("/v1/session")?)
             .timeout(TOTAL_TIMEOUT)
             .json(&body)
             .send()
@@ -174,13 +238,17 @@ impl Upstream {
         let retry_after = parse_retry_after(&resp);
         let bytes = read_capped(resp, op).await?;
         match status {
-            StatusCode::OK => {
+            StatusCode::CREATED => {
                 #[derive(Deserialize)]
                 struct T {
                     token: String,
+                    session: Option<serde_json::Value>,
                 }
                 match serde_json::from_slice::<T>(&bytes) {
-                    Ok(t) if !t.token.is_empty() => Ok(SecretString::new(t.token)),
+                    Ok(t) if !t.token.is_empty() => Ok(Login {
+                        token: SecretString::new(t.token),
+                        info: t.session.as_ref().and_then(SessionInfo::from_value),
+                    }),
                     _ => Err(UpstreamError::Unavailable),
                 }
             }
@@ -199,7 +267,7 @@ impl Upstream {
         &self,
         user: &str,
         password: &SecretString,
-    ) -> Result<SecretString, UpstreamError> {
+    ) -> Result<Login, UpstreamError> {
         self.authenticate(
             "authenticate_local",
             serde_json::json!({"type": "local", "username": user, "password": password.expose()}),
@@ -207,10 +275,7 @@ impl Upstream {
         .await
     }
 
-    pub async fn authenticate_oidc(
-        &self,
-        id_token: &SecretString,
-    ) -> Result<SecretString, UpstreamError> {
+    pub async fn authenticate_oidc(&self, id_token: &SecretString) -> Result<Login, UpstreamError> {
         self.authenticate(
             "authenticate_oidc",
             serde_json::json!({"type": "oidc", "id_token": id_token.expose()}),
@@ -218,10 +283,14 @@ impl Upstream {
         .await
     }
 
-    pub async fn whoami(&self, token: &SecretString) -> Result<Whoami, UpstreamError> {
-        let (status, body) = self.get_json(token, "/admin/whoami").await?;
+    /// `GET /v1/session`: who the token is, until when it lives and what it may do.
+    pub async fn session(&self, token: &SecretString) -> Result<SessionInfo, UpstreamError> {
+        let (status, body) = self.get_json(token, "/v1/session").await?;
         match status {
-            StatusCode::OK => serde_json::from_slice(&body).map_err(|_| UpstreamError::Unavailable),
+            StatusCode::OK => serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| SessionInfo::from_value(&v))
+                .ok_or(UpstreamError::Unavailable),
             StatusCode::UNAUTHORIZED => Err(UpstreamError::Unauthorized),
             s => Err(UpstreamError::Status(s, body)),
         }
@@ -229,7 +298,7 @@ impl Upstream {
 
     /// Revokes the token upstream. Best effort: failures are logged and otherwise ignored.
     pub async fn logout(&self, token: &SecretString) {
-        let Ok(req) = self.req(reqwest::Method::POST, "/admin/logout", token) else {
+        let Ok(req) = self.req(reqwest::Method::DELETE, "/v1/session", token) else {
             return;
         };
         match req.send().await {
@@ -626,5 +695,50 @@ mod tests {
         // A BOM later in the stream is not special.
         let mut p = SseParser::default();
         assert!(p.push(b"data: 3\n\n").unwrap().len() == 1);
+    }
+
+    #[test]
+    fn session_object_is_read_leniently() {
+        let id = "6f1b0f0e-0000-4000-8000-000000000001";
+        let full = serde_json::json!({
+            "user": {"id": id, "username": "alice", "integration": false},
+            "credential": {"kind": "session"},
+            "expires_at": "2026-12-06T10:30:00.500Z",
+            "permissions": [{"resource": "admin:*", "verb": "read"}],
+            "is_operator": true,
+            "features": {"activity": false, "extra": "not a bool", "delegated_access": true},
+            "version": "0.1.0"
+        });
+        let i = SessionInfo::from_value(&full).unwrap();
+        assert_eq!(i.username, "alice");
+        assert_eq!(i.expires_at_ms, Some(1_796_553_000_500));
+        assert_eq!(i.meta.is_operator, Some(true));
+        assert_eq!(i.meta.can_read_tools, Some(true));
+        assert_eq!(i.meta.can_edit_tools, Some(false));
+        assert_eq!(i.meta.features.get("activity"), Some(&false));
+        assert!(!i.meta.features.contains_key("extra"));
+
+        // Only the user is required; the rest is unknown, not false.
+        let thin = serde_json::json!({"user": {"id": id, "username": "bob"}, "expires_at": null});
+        let i = SessionInfo::from_value(&thin).unwrap();
+        assert_eq!(i.expires_at_ms, None);
+        assert_eq!(i.meta, SessionMeta::default());
+        // The operator flag falls back to the grants when it is not stated.
+        let g = serde_json::json!({"user": {"id": id, "username": "b"}, "permissions": [{"resource": "admin:users", "verb": "read"}]});
+        assert_eq!(
+            SessionInfo::from_value(&g).unwrap().meta.is_operator,
+            Some(true)
+        );
+        // A malformed user is no session; malformed grants are unknown.
+        assert!(SessionInfo::from_value(
+            &serde_json::json!({"user": {"id": "x", "username": "b"}})
+        )
+        .is_none());
+        assert!(SessionInfo::from_value(&serde_json::json!({})).is_none());
+        let bad = serde_json::json!({"user": {"id": id, "username": "b"}, "permissions": [{"resource": 3}]});
+        assert_eq!(
+            SessionInfo::from_value(&bad).unwrap().meta.can_read_tools,
+            None
+        );
     }
 }

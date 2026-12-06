@@ -118,7 +118,7 @@ cleanup() {
   # Revoke the admin session we logged in with (best effort).
   if [ -n "$ADMIN_TOKEN" ] && [ -n "$ADMIN_ADDR" ] && [ -n "$WORK" ]; then
     printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN" >"$WORK/admin.hdr"
-    curl -s -o /dev/null --max-time 10 -X POST -H @"$WORK/admin.hdr" "$ADMIN_ADDR/admin/logout"
+    curl -s -o /dev/null --max-time 10 -X DELETE -H @"$WORK/admin.hdr" "$ADMIN_ADDR/v1/session"
   fi
   local p
   for p in "${PIDS[@]:-}"; do [ -n "$p" ] && kill -TERM "$p" 2>/dev/null; done
@@ -302,7 +302,7 @@ done
 [ "$(http_code "http://127.0.0.1:$ADAPTER_PORT/healthz")" = 200 ] || die "channel-http never became healthy"
 
 # Between the UI and the 9002 forward sits deploy/e2e-cluster/token-tap.js, a pass-through proxy that only records the session
-# token of the UI's POST /authenticate, so step 12 can check THAT token is revoked by the UI's logout (the UI keeps it
+# token of the UI's POST /v1/session, so step 12 can check THAT token is revoked by the UI's logout (the UI keeps it
 # server-side, and nothing else can read it).
 UI_PORT="$(free_port)"
 UI_ORIGIN="http://127.0.0.1:$UI_PORT"   # loopback http needs no KCA_ALLOW_INSECURE_HTTP
@@ -339,7 +339,7 @@ log "running Playwright project 'real' against $UI_ORIGIN"
   npx playwright test --project=real --trace off 9>&- ) \
   || { log "Playwright failed; channel-http log tail:"; tail -n 20 "$WORK/channel-http.log" >&2; log "ui log tail:"; tail -n 20 "$WORK/ui.log" >&2; die "the real Playwright project failed"; }
 
-# token-tap.js overwrites its file on every successful POST /authenticate, and the tools scenario below logs in through the UI
+# token-tap.js overwrites its file on every successful POST /v1/session, and the tools scenario below logs in through the UI
 # too. Keep the Playwright session's token (the one step 12 checks) before it is overwritten.
 if [ "${KCA_SMOKE_NO_TAP:-}" != 1 ]; then
   [ -s "$TOKEN_FILE" ] || die "token-tap captured no session token during the Playwright run: the UI never logged in through it"
@@ -482,7 +482,7 @@ esac
 if [ "$TOOLS" = 1 ]; then tools_scenario; fi
 
 # ---- 12. logout revoked the UI's session upstream ------------------------------------------------------------------------
-# First the check itself: the token the UI held must now get 401. Then a control: a fresh direct login (POST /authenticate,
+# First the check itself: the token the UI held must now get 401. Then a control: a fresh direct login (POST /v1/session,
 # structured_approvals.rs:236-248) must be accepted by /v1/approvals, so the 401 means revocation, not a broken endpoint or user.
 if [ "${KCA_SMOKE_NO_TAP:-}" = 1 ]; then
   log "SKIP logout-revocation check (KCA_SMOKE_NO_TAP=1: the UI's token was not captured)"
@@ -494,11 +494,11 @@ else
   log "PASS logout: the UI's old session token is refused upstream (401)"
 fi
 KCA_U="$FIXTURE_USER" KCA_P="$USER_PW" node -e 'process.stdout.write(JSON.stringify({type:"local",username:process.env.KCA_U,password:process.env.KCA_P}))' >"$WORK/auth.json"
-ctl_token="$(curl -s --max-time 20 -X POST -H 'content-type: application/json' --data-binary @"$WORK/auth.json" "$ADMIN_ADDR/authenticate" \
+ctl_token="$(curl -s --max-time 20 -X POST -H 'content-type: application/json' --data-binary @"$WORK/auth.json" "$ADMIN_ADDR/v1/session" \
   | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(JSON.parse(s).token||"")}catch(e){}})')" || true
-[ -n "$ctl_token" ] || die "control login as $FIXTURE_USER via POST /authenticate returned no token"
+[ -n "$ctl_token" ] || die "control login as $FIXTURE_USER via POST /v1/session returned no token"
 printf 'Authorization: Bearer %s\n' "$ctl_token" >"$WORK/ctl.hdr"
 [ "$(http_code -H @"$WORK/ctl.hdr" "$ADMIN_ADDR/v1/approvals")" = 200 ] || die "control: a fresh token is not accepted by GET /v1/approvals"
-curl -s -o /dev/null --max-time 10 -X POST -H @"$WORK/ctl.hdr" "$ADMIN_ADDR/admin/logout"
+curl -s -o /dev/null --max-time 10 -X DELETE -H @"$WORK/ctl.hdr" "$ADMIN_ADDR/v1/session"
 
 log "PASS real-cluster smoke"

@@ -171,6 +171,8 @@ async function startCluster() {
   // kubeclaw-admin with the operator's token in the environment, never in argv.
   const admin = (args, input) =>
     run(adminBin, ['--url', undo.adminUrl, ...args], { input: input === undefined ? '' : input, env: { ...process.env, KUBECLAW_ADMIN_TOKEN: undo.token } });
+  // The CLI prints a refusal as `<message> (<code>, field: <x>)`, and a 404 as `not found: <message> ...` (kubeclaw-admin `server_error`);
+  // the teardown tolerance below matches on the message text, which core did not change. `logout` is `DELETE /v1/session` now.
   const stop = () => {
     const failed = [];
     for (const name of undo.tools) {
@@ -188,7 +190,7 @@ async function startCluster() {
     // succeeds; only a grant that never existed (or is gone) is refused, and that has nothing left to undo.
     for (const id of undo.grants) {
       const r = admin(['access-grant', 'revoke', id]);
-      if (r.status !== 0 && !/no such access grant/i.test(r.stderr)) failed.push(`revoke access grant ${id}: ${r.stderr.trim()}`);
+      if (r.status !== 0 && !/no such access grant|not found/i.test(r.stderr)) failed.push(`revoke access grant ${id}: ${r.stderr.trim()}`);
     }
     if (undo.delegateBinding) admin(['binding', 'delete', '--role', DELEGATE_ROLE, '--subject-kind', 'user', '--subject', DELEGATE]);
     if (undo.delegateRole) admin(['role', 'delete', DELEGATE_ROLE]);

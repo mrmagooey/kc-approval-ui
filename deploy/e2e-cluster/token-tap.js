@@ -2,7 +2,7 @@
 // A pass-through HTTP proxy between kc-approval-ui and the coordinator admin listener, used only by smoke.sh.
 //
 // It forwards every request unchanged (streams included, so the SSE event stream works) and records exactly one thing:
-// the session `token` in the body of a successful `POST /authenticate` response, written (mode 0600) to the file named
+// the session `token` in the body of a successful `POST /v1/session` response, written (mode 0600) to the file named
 // by KCA_TAP_TOKEN_FILE. smoke.sh uses it to check, after the UI's logout, that the very token the UI held is now
 // refused upstream. The token is never logged.
 //
@@ -20,13 +20,13 @@ if (!upstream.hostname || !port || !tokenFile) {
 }
 
 const server = http.createServer((req, res) => {
-  const record = req.method === 'POST' && req.url.split('?')[0] === '/authenticate';
+  const record = req.method === 'POST' && req.url.split('?')[0] === '/v1/session';
   const headers = { ...req.headers, host: upstream.host };
   const up = http.request(
     { host: upstream.hostname, port: upstream.port || 80, method: req.method, path: req.url, headers, agent: false },
     (ures) => {
       res.writeHead(ures.statusCode, ures.headers);
-      if (record && ures.statusCode === 200) {
+      if (record && ures.statusCode === 201) {
         const chunks = [];
         ures.on('data', (c) => {
           chunks.push(c);

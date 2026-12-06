@@ -1030,6 +1030,13 @@
     const n = $('activity-notice');
     n.textContent = '';
     n.hidden = true;
+    // The coordinator's session object said the subsystem is off: the disabled panel, with no request.
+    if (st.hooks.disabled && st.hooks.disabled()) {
+      $('activity-list').replaceChildren();
+      $('turn-view').replaceChildren();
+      showPanel('disabled');
+      return;
+    }
     if (key === 'list') return startList();
     if (!route.id || !isUuid(route.id)) {
       // A bad id is "not found" without a request.

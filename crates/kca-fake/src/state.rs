@@ -146,6 +146,43 @@ pub struct User {
     pub tools_grant: crate::tools::ToolsGrant,
     /// Whether the caller holds `admin:volumes` (naming a new volume class in a tool manifest).
     pub volumes_admin: bool,
+    /// Further grants as `(resource, verb)`, besides the ones `tools_grant` and `volumes_admin` stand for
+    /// (`/control/set_permissions`). They can name any resource, `admin:*` included.
+    pub perms: Vec<(String, String)>,
+}
+
+impl User {
+    /// The user's effective grants as `GET /v1/session` lists them: sorted by resource, then verb, each once.
+    pub fn permissions(&self) -> Vec<(String, String)> {
+        let mut v = self.perms.clone();
+        match self.tools_grant {
+            crate::tools::ToolsGrant::None => {}
+            crate::tools::ToolsGrant::Read => v.push(("admin:tools".into(), "read".into())),
+            crate::tools::ToolsGrant::Admin => v.push(("admin:tools".into(), "admin".into())),
+        }
+        if self.volumes_admin {
+            v.push(("admin:volumes".into(), "admin".into()));
+        }
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// Core's rule for an `admin:` resource: a grant covers it when the kind is equal and its name is `*` or equal, and
+    /// its verb is the one wanted or `admin` when `read` is wanted.
+    pub fn allows(&self, verb: &str, resource: &str) -> bool {
+        let name = |s: &str| {
+            s.split_once(':')
+                .map(|(k, n)| (k.to_string(), n.to_string()))
+        };
+        let Some((rk, rn)) = name(resource) else {
+            return false;
+        };
+        self.permissions().iter().any(|(gr, gv)| {
+            let verb_ok = gv == verb || (gv == "admin" && verb == "read");
+            verb_ok && name(gr).is_some_and(|(gk, gn)| gk == rk && (gn == "*" || gn == rn))
+        })
+    }
 }
 
 pub struct Approval {
@@ -230,6 +267,9 @@ impl Approval {
 pub struct TokenInfo {
     pub user: Uuid,
     pub expires: Instant,
+    /// The same two moments as wall-clock time, for the session object's `credential.created_at` and `expires_at`.
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
 }
 
 pub struct CodeInfo {
@@ -288,7 +328,7 @@ pub struct Inner {
     /// Last `created_at` handed out, in micros, so approvals are strictly ordered.
     pub last_created_micros: i64,
     pub oidc_disabled: bool,
-    /// `(after_failures, retry_after)`: this many consecutive failures per username throttle `/authenticate`.
+    /// `(after_failures, retry_after)`: this many consecutive failures per username throttle `POST /v1/session`.
     pub login_throttle: Option<(u32, Duration)>,
     /// Consecutive failed logins per username (`""` for OIDC) and the time of the latest.
     pub login_failures: HashMap<String, (u32, Instant)>,
@@ -304,6 +344,12 @@ pub struct Inner {
     pub injected_count: usize,
     pub fail_next: HashMap<String, Vec<Injected>>,
     pub logout_count: usize,
+    /// Members of the session object left out (`/control/session_shape`), to see how a client copes with a thinner one.
+    pub session_omit: Vec<String>,
+    /// The login response carries no `session` member (an older shape): the client must ask `GET /v1/session`.
+    pub login_without_session: bool,
+    /// `features` members forced to a value (`/control/set_features`); the others follow the fake's real switches.
+    pub feature_overrides: BTreeMap<String, bool>,
     pub activity: ActivityState,
     /// Registry tools by name, stored as seeded or PUT (the two booleans are added when served).
     pub tools: BTreeMap<String, Value>,
@@ -357,6 +403,9 @@ impl Shared {
                 injected_count: 0,
                 fail_next: HashMap::new(),
                 logout_count: 0,
+                session_omit: vec![],
+                login_without_session: false,
+                feature_overrides: BTreeMap::new(),
                 activity: ActivityState {
                     enabled: true,
                     stream_cap: 4,

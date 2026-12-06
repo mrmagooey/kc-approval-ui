@@ -68,13 +68,13 @@ where
 
 async fn login(f: &FakeHandle, user: &str) -> String {
     let r = client()
-        .post(format!("{}/authenticate", f.admin_url))
+        .post(format!("{}/v1/session", f.admin_url))
         .json(&json!({"type": "local", "username": user, "password": "pw"}))
         .send()
         .await
         .unwrap();
     let (st, body) = read(r).await;
-    assert_eq!(st, 200);
+    assert_eq!(st, 201);
     body["token"].as_str().unwrap().to_string()
 }
 

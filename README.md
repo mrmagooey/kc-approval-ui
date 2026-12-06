@@ -8,6 +8,8 @@ listener (port 9002). People see their pending approvals live, with the full arg
 click, and can browse a history of resolved approvals. Design: `docs/superpowers/specs/2026-11-20-approval-ui-design.md`.
 Targets kubeclaw-core `main` 41f3d5ba or later (`docs/ADMIN-API.md`, "User approvals"). For the unified error envelope and strict input (`unknown_field`, `invalid_manifest`, `name_mismatch`, `unknown_parameter`, `invalid_<name>`; see CHANGELOG) use core branch `api/cycle-b` or later; `kca-fake` mirrors that behaviour.
 
+**Required backend since API cycle C (kubeclaw-core branch `api/cycle-c` or later): the session routes moved and the old ones are gone, with no alias.** The UI logs in with `POST /v1/session` (`201 {token, session}`), reads `GET /v1/session` and logs out with `DELETE /v1/session`; a core that still serves `POST /authenticate`, `GET /admin/whoami` and `POST /admin/logout` does not work with this UI (the sign-in answers "Cannot reach the coordinator"). There is no compatibility mode. Everything else the UI asks of the session object (`permissions`, `features`, `expires_at`) is optional: a member that is missing is treated as unknown, never as a refusal.
+
 Each approval shows the assistant's own stated reason for the call when the core provides one (the `rationale` field,
 present only with cores that have the tool-call rationale feature; older cores still work and the card says "No reason
 given"). It is model-written text and **unverified**: a prompt-injected model can lie in it. The UI labels it as such,
@@ -18,11 +20,11 @@ notice, `<UI URL>/#approval=<id>`, opens the UI at that card (also across sign-i
 
 ## Who can sign in ("approved users")
 
-An approved user is any account that KubeClaw's `POST /authenticate` admits. Pending and disabled accounts, including
+An approved user is any account that KubeClaw's `POST /v1/session` admits. Pending and disabled accounts, including
 accounts waiting under KubeClaw's registration approval mode, are refused upstream with one generic error, and the login
 page only says "sign-in failed". There is no extra allowlist in the UI.
 
-- **Local sign-in:** username and password, forwarded to `/authenticate` as `{"type":"local",...}`.
+- **Local sign-in:** username and password, forwarded to `POST /v1/session` as `{"type":"local",...}`.
 - **OIDC sign-in** (when `KCA_OIDC_ISSUER_URL` is set): authorization code with PKCE S256. Add `KCA_OIDC_CLIENT_SECRET_FILE`
   to make it a confidential client.
 
@@ -205,7 +207,7 @@ password, never printed) and the role `kca-smoke-tools-read` with its `admin:too
 exit it removes** the tool and the role; the user stays, with no grants.
 
 The UI reaches the coordinator's 9002 forward through `deploy/e2e-cluster/token-tap.js`, a pass-through proxy that records only
-the session token of the UI's `POST /authenticate`, so the logout check can use the UI's own token (copied right after the Playwright run, before the tools scenario signs in again). `KCA_SMOKE_NO_TAP=1`
+the session token of the UI's `POST /v1/session`, so the logout check can use the UI's own token (copied right after the Playwright run, before the tools scenario signs in again). `KCA_SMOKE_NO_TAP=1`
 connects directly and skips that check.
 
 ## Two-UI real-cluster browser tests
@@ -287,7 +289,7 @@ is the chat UI's username, and only one such fixture can use a cluster at a time
 
 The Activity tab shows what kubeclaw is doing for you right now: a list of recent turns (grouped by conversation, subagent
 turns nested under their parent) and, per turn, a map of stations (You, Model, Memory, Files, Shell, Network, Agents, Hooks)
-with a feed of what happened, from kubeclaw-core's activity hub (`/v1/activity/*`; needs a core that has it). A turn is
+with a feed of what happened, from kubeclaw-core's activity hub (`/v1/activity/*`; needs a core that has it). When the session object says `features.activity` is false, the tab shows "Activity is off on this deployment" without asking. A turn is
 opened with `#turn=<id>`; an approval row links to the Pending card (`#approval=<id>`).
 
 - **Levels.** Each turn carries a `level` chosen by core for you as the viewer. At `detail` you see tool names and, where
@@ -349,9 +351,9 @@ kubeclaw-admin access-grant create --delegate <delegate> --target <person> --sco
 The scopes are `approvals_read`, `approvals_decide` (which includes reading), `activity`, `runs_read`, `usage_read` and
 `audit_read`. This tab uses the two approvals scopes; the page lists the others in plain words ("See activity", "See runs",
 "See usage", "See audit history") but shows nothing for them. It needs **kubeclaw-core with delegated access** (branch
-`feat/delegated-access`: `/v1/delegated/users`, `/v1/delegated/approvals*` and `/v1/access-grants`). Against an older
-core the tab stays hidden, a link to `#delegated` shows empty lists and "Acting for others is not available on this server.",
-and everything else works as before.
+`feat/delegated-access`: `/v1/delegated/users`, `/v1/delegated/approvals*` and `/v1/access-grants`). When the
+session object says `features.delegated_access` is false the tab stays hidden, a link to `#delegated` lands on Pending with
+"Acting for others is not available on this server.", and everything else works as before.
 
 What the page shows:
 

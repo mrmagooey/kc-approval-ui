@@ -2,7 +2,7 @@
 //!
 //! | endpoint | body | answers |
 //! |---|---|---|
-//! | `POST /control/add_user` | `{username?, password?, sub?, tools_grant?, volumes_admin?}`: `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>`; `tools_grant` is the user's grant on `admin:tools`, `"none"` (default), `"read"` or `"admin"` (else 400); `volumes_admin` (default false) is whether the user holds `admin:volumes` | `{user_id, username}` |
+//! | `POST /control/add_user` | `{username?, password?, sub?, tools_grant?, volumes_admin?, permissions?}`: `permissions` is a list of `{resource, verb}` (verb `invoke`, `read` or `admin`) besides what `tools_grant` and `volumes_admin` stand for, any resource (`admin:*` too); every grant counts for the `admin:tools` routes by core's rule (kind equal, name `*` or equal, `admin` implies `read`); `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>`; `tools_grant` is the user's grant on `admin:tools`, `"none"` (default), `"read"` or `"admin"` (else 400); `volumes_admin` (default false) is whether the user holds `admin:volumes` | `{user_id, username}` |
 //! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, rationale?, announced?, turn_id?, channel_instance?, conversation_ref?, agent_run?, parked?}`; `agent_run` is `{id, profile, mode}` and, with `parked`, is served as `agent_run` and `parked` (left out when absent, like a turn's own call); `rationale` is a string or an explicit `null`, and is left out of every JSON when not given (an older core); `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
 //! | `POST /control/set_announced` | `{id, announced}`: sets the `announced` member (every approval JSON has it, default false; `create_approval` also takes an optional `announced`); 404 unknown. Sends a reset event so clients re-list | `{}` |
 //! | `POST /control/set_rationale` | `{id, rationale?}`: replaces a pending approval's rationale as `create_approval` takes it (a string, an explicit `null`, or absent to omit the member from every later JSON, like an older core); 404 unknown, 409 not pending. Events are not sent; follow with `emit_reset` to make clients re-list | `{}` |
@@ -23,6 +23,9 @@
 //! | `GET /control/stream_requests` | | `{count}` event stream requests received, answered or not |
 //! | `POST /control/fail_next` | `{path, status, code?, message?, body?, retry_after?, bare?, method?, skip?}`: queues one failure (FIFO per path) for the next request to that exact path. `method` (exact HTTP method; absent = any) restricts the entry to that method: per path the first entry whose method matches is the one considered, other methods pass untouched. `skip` (default 0) is how many matching requests pass before the failure is delivered. `status` is 400..=599. `bare` gives an empty body; `body` replaces the JSON body; else `{code (default injected_failure), message}`; `retry_after` (secs) sets `Retry-After` | `{}` |
 //! | `GET /control/injected_count` | | `{count}` failures delivered from the `fail_next` queues |
+//! | `POST /control/set_permissions` | `{username, permissions: [{resource, verb}]}`: replaces the user's extra grants (see `add_user`), live; 404 unknown user, 400 bad entry | `{}` |
+//! | `POST /control/set_features` | `{features: {name: bool or null}}`: forces members of the session object's `features` (`null` removes the override); without one, `activity` follows `activity_set_disabled`, `delegated_access` follows `delegated_set_disabled`, `oidc_login` follows `set_oidc_disabled`, `local_login`, `tool_call_api` are true and `agent_run_api` is false | `{}` |
+//! | `POST /control/session_shape` | `{omit?: [member], login_without_session?: bool}`: the session object (login response and `GET /v1/session`) leaves out these top-level members (`permissions`, `is_operator`, `features`, `expires_at`, `version`, or `user`), to see how a client copes with a thinner one; `login_without_session` drops the `session` member of the login response; both default to off, so `{}` restores everything | `{}` |
 //! | `POST /control/set_tools_grant` | `{username, grant: "none"\|"read"\|"admin"}`: the user's grant on `admin:tools`, live; 404 unknown user, 400 bad grant | `{}` |
 //! | `POST /control/set_bare_403` | `{on: bool}`: every 403 of the tools routes (grant and volumes refusals) has an empty body | `{}` |
 //! | `POST /control/tools_seed` | `{manifests: [..]}`: stores each manifest verbatim (no validation, so invalid images or long names can be seeded), upsert by its string `name`; 400 when one has none | `{}` |
@@ -35,10 +38,10 @@
 //! | `POST /control/tools_set_put_delay` | `{ms}`: a tools `PUT` sleeps this long after the grant check and the stats, before it is processed (default 0) | `{}` |
 //! | `POST /control/tools_set_warnings` | `{warnings?: [..]}`: every successful tools `PUT` answers exactly this `warnings` member (any JSON values, no clipping, so hostile or oversized text can be tested); absent or `null` restores the default | `{}` |
 //! | `POST /control/set_oidc_disabled` | `{disabled: bool}`: `type: oidc` then answers 501 `admin_oidc_disabled` | `{}` |
-//! | `POST /control/set_login_throttle` | `{after_failures, retry_after_secs}`: after that many consecutive failed logins for a username, `/authenticate` answers 429 `login_throttled` + `Retry-After` until the window passes; a success clears the count; `after_failures: 0` turns it off | `{}` |
+//! | `POST /control/set_login_throttle` | `{after_failures, retry_after_secs}`: after that many consecutive failed logins for a username, `POST /v1/session` answers 429 `login_throttled` + `Retry-After` until the window passes; a success clears the count; `after_failures: 0` turns it off | `{}` |
 //! | `POST /control/emit_reset` | `{}`: every open stream sends `reset` and closes | `{}` |
 //! | `GET /control/stream_count` | | `{count}` open streams |
-//! | `GET /control/logout_count` | | `{count}` successful `/admin/logout` calls |
+//! | `GET /control/logout_count` | | `{count}` successful `DELETE /v1/session` calls |
 //! | `POST /control/idp` | `{next_error?: "authorize"\|"token"\|"", wrong_nonce?: bool, default_sub?, exp_in_secs?: i64}`; `next_error` and `wrong_nonce` are one-shot; `exp_in_secs` (default 300, may be negative) is sticky | `{}` |
 //! | `POST /control/activity_create_turn` | `{owner: username\|null, kind?, conversation_kind?: "direct"\|"group"\|"unknown" (default unknown), channel_instance?, conversation_ref?, conversation_id?: uuid, parent_turn_id?, run?: {id, profile, mode}, level?: "status"\|"detail", window?, model?}`: opens an activity turn (running) and publishes `turn.started`, which carries the summary as it was at creation (the GET and snapshot summaries stay current); `owner: null` makes an unowned turn only a granted user (`activity_set_level`) can see; `level` is the owner's level (default detail), `window` is `context_window_tokens` (default 200000), `conversation_id` defaults to a fresh UUID | `{turn_id}` |
 //! | `POST /control/activity_publish` | `{turn_id, event: {kind, run_id?, ...fields}, raw_data?}`: stores (a `run.started` is tagged with its own `run.id` as `run_id`, like core; give `run.ended` its run's id as `run_id`) and broadcasts an event; the fake adds `id` (`<epoch>-<seq>`), `turn_id`, `at` and updates the summary (`model.finished` adds `model_calls`/tokens/`last_input_tokens`, `tool.started`/`tool.finished` move `open_tools`, `approval.pending`/`approval.resolved` move `pending_approvals`). On an ended turn only `task.settled`, `approval.resolved` and `tool.finished` for a still-open call are accepted (core erratum E8); every other kind is dropped with 409. `raw_data` (test-only) is sent as the SSE `data:` instead of the JSON, to exercise non-JSON relay; 404 unknown turn, 400 bad event | `{id}` |
@@ -53,6 +56,7 @@
 //! | `GET /control/activity_stream_count` | | `{count}` open activity streams |
 //! | `GET /control/activity_stream_requests` | | `{count}` activity stream requests received, answered or not |
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,6 +109,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/control/injected_count", get(injected_count))
         .route("/control/fail_next", post(fail_next))
         .route("/control/set_tools_grant", post(crate::tools::set_grant))
+        .route("/control/set_permissions", post(set_permissions))
+        .route("/control/set_features", post(set_features))
+        .route("/control/session_shape", post(session_shape))
         .route("/control/set_bare_403", post(crate::tools::set_bare_403))
         .route("/control/tools_seed", post(crate::tools::seed))
         .route("/control/tools", get(crate::tools::stored))
@@ -167,6 +174,79 @@ struct AddUser {
     tools_grant: Option<String>,
     #[serde(default)]
     volumes_admin: bool,
+    #[serde(default)]
+    permissions: Vec<PermissionBody>,
+}
+
+#[derive(Deserialize)]
+struct PermissionBody {
+    resource: String,
+    verb: String,
+}
+
+#[allow(clippy::result_large_err)]
+fn perms_of(p: Vec<PermissionBody>) -> Result<Vec<(String, String)>, Response> {
+    p.into_iter()
+        .map(|g| match g.verb.as_str() {
+            "invoke" | "read" | "admin" if g.resource.contains(':') => Ok((g.resource, g.verb)),
+            _ => Err(fail(
+                StatusCode::BAD_REQUEST,
+                "a permission is {resource: \"kind:name\", verb: invoke|read|admin}",
+            )),
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct SetPermissions {
+    username: String,
+    permissions: Vec<PermissionBody>,
+}
+
+async fn set_permissions(State(s): S, Json(b): Json<SetPermissions>) -> Response {
+    let perms = match perms_of(b.permissions) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let mut g = s.lock();
+    let Some(u) = g.users.iter_mut().find(|u| u.username == b.username) else {
+        return fail(StatusCode::NOT_FOUND, "no such user");
+    };
+    u.perms = perms;
+    Json(json!({})).into_response()
+}
+
+#[derive(Deserialize)]
+struct SetFeatures {
+    /// Member name to forced value; `null` removes the override.
+    features: BTreeMap<String, Option<bool>>,
+}
+
+async fn set_features(State(s): S, Json(b): Json<SetFeatures>) -> Response {
+    let mut g = s.lock();
+    for (k, v) in b.features {
+        match v {
+            Some(v) => g.feature_overrides.insert(k, v),
+            None => g.feature_overrides.remove(&k),
+        };
+    }
+    Json(json!({})).into_response()
+}
+
+#[derive(Deserialize)]
+struct SessionShape {
+    #[serde(default)]
+    omit: Vec<String>,
+    #[serde(default)]
+    login_without_session: bool,
+}
+
+async fn session_shape(State(s): S, Json(b): Json<SessionShape>) -> Response {
+    let mut g = s.lock();
+    g.session_omit = b.omit;
+    g.login_without_session = b.login_without_session;
+    drop(g);
+    Json(json!({})).into_response()
 }
 
 async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
@@ -185,6 +265,10 @@ async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
             "tools_grant must be none, read or admin",
         );
     };
+    let perms = match perms_of(b.permissions) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let mut g = s.lock();
     let id = Uuid::new_v4();
     g.users.retain(|u| u.username != username);
@@ -195,6 +279,7 @@ async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
         sub: b.sub,
         tools_grant,
         volumes_admin: b.volumes_admin,
+        perms,
     });
     Json(json!({"user_id": id, "username": username})).into_response()
 }

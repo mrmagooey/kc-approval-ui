@@ -300,7 +300,7 @@ async fn upstream_failures_are_502_and_never_leave_a_session() {
     let uid = e.add_user("alice", "pw").await;
     e.ctl(
         "fail_next",
-        json!({"path": "/authenticate", "status": 503, "bare": true}),
+        json!({"path": "/v1/session", "status": 503, "bare": true}),
     )
     .await;
     let r = e.login("alice", "pw").await;
@@ -314,10 +314,12 @@ async fn upstream_failures_are_502_and_never_leave_a_session() {
         assert_eq!(e.login("alice", "bad").await.status(), 401);
     }
 
-    // whoami fails after a successful authenticate: the token is logged out upstream.
+    // The login carries no session object and the follow-up GET /v1/session fails: the token is logged out upstream.
+    e.ctl("session_shape", json!({"login_without_session": true}))
+        .await;
     e.ctl(
         "fail_next",
-        json!({"path": "/admin/whoami", "status": 500, "bare": true}),
+        json!({"path": "/v1/session", "method": "GET", "status": 500, "bare": true}),
     )
     .await;
     let r = e.login("alice", "pw").await;
@@ -373,10 +375,10 @@ async fn a_sixth_login_evicts_the_oldest_and_logs_it_out_upstream() {
     let (_, sixth) = e.login_ok("alice", "pw").await;
     e.wait_logouts(1).await;
     assert_eq!(
-        e.state.upstream.whoami(&oldest).await.unwrap_err(),
+        e.state.upstream.session(&oldest).await.unwrap_err(),
         UpstreamError::Unauthorized
     );
-    assert!(e.state.upstream.whoami(&second).await.is_ok());
+    assert!(e.state.upstream.session(&second).await.is_ok());
     assert!(e.state.sessions.get(&ids[0]).is_none());
     for id in ids[1..].iter().chain([&sixth]) {
         assert!(e.state.sessions.get(id).is_some());
@@ -402,7 +404,7 @@ async fn logout_revokes_upstream_and_clears_the_cookie() {
     assert_eq!(max_age(&c), 0);
     assert_eq!(e.logout_count().await, 1);
     assert_eq!(
-        e.state.upstream.whoami(&token).await.unwrap_err(),
+        e.state.upstream.session(&token).await.unwrap_err(),
         UpstreamError::Unauthorized
     );
     assert!(e.state.sessions.get(&id).is_none());
@@ -416,13 +418,15 @@ async fn logout_revokes_upstream_and_clears_the_cookie() {
 #[tokio::test]
 async fn a_session_past_its_ttl_is_rejected() {
     let e = env(Opts {
-        ttl: Duration::from_secs(1),
+        ttl: Duration::from_secs(3600),
         ..Opts::default()
     })
     .await;
     e.add_user("alice", "pw").await;
+    // The coordinator's `expires_at` decides, not the configured lifetime (which is only the fallback).
+    e.ctl("set_token_ttl", json!({"ttl_ms": 1500})).await;
     let r = e.login("alice", "pw").await;
-    assert_eq!(max_age(&cookie_named(&r, "kca_session").unwrap()), 1);
+    assert!((1..=2).contains(&max_age(&cookie_named(&r, "kca_session").unwrap())));
     let c = cookie_named(&r, "kca_session").unwrap();
     let id = SessionId::parse(c.split(';').next().unwrap().split_once('=').unwrap().1).unwrap();
     let end = e.state.sessions.subscribe_end(&id);
@@ -695,7 +699,7 @@ async fn logging_in_again_from_the_same_jar_replaces_the_session() {
     e.wait_logouts(1).await;
     assert!(e.state.sessions.get(&first).is_none());
     assert_eq!(
-        e.state.upstream.whoami(&old).await.unwrap_err(),
+        e.state.upstream.session(&old).await.unwrap_err(),
         UpstreamError::Unauthorized
     );
     assert_eq!(e.state.sessions.newest_for(uid).unwrap().0, second);

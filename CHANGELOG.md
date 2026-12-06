@@ -2,6 +2,22 @@
 
 ## Unreleased / 0.1.0
 
+- Core's session API (kubeclaw-core `api/cycle-c`, `docs/ADMIN-API.md` "Session"): the routes moved with no alias. Login is
+  `POST /v1/session` (`201 {token, session}`; a failed login is still a bodiless 401, throttling a 429 with `Retry-After`),
+  whoami is `GET /v1/session` and logout `DELETE /v1/session`, so a UI built from this needs that core (an older core answers
+  404 and sign-in fails; there is no compatibility mode). The BFF now takes the session object that comes with the login (and asks `GET /v1/session` only when
+  it is missing) and uses it instead of probing:
+  - the session lasts until the object's `expires_at` (the one-hour constant is only the fallback when it is absent or
+    unreadable); the cookie's `Max-Age` follows the same moment;
+  - `GET /api/me` also serves `is_operator`, `can_read_tools`, `can_edit_tools` (computed in the BFF from the object's
+    `permissions` by core's own matching rule for `admin:` resources: the kind must be equal, the name `*` or equal, `admin` implies
+    `read`; the raw list is not sent), the boolean `features` and `version`. A value the object did not state is `null`;
+  - the Tools tab shows from `can_read_tools` with no request (the old `GET /api/tools?limit=1` probe remains only as the fallback
+    for a `null`); the "Acting for others" tab hides on `features.delegated_access === false` (its two-route 404 probe is gone);
+    the Activity tab shows its "off" notice on `features.activity === false` without any request.
+  `kca-fake` mirrors the routes and the object (grants as `/control/set_permissions` or `add_user.permissions`, `/control/set_features`,
+  `/control/session_shape` for a thinner object) and its tools routes check grants by core's rule. The old paths answer 404 there too.
+
 - Core's error and strictness changes (kubeclaw-core `api/cycle-b`, `docs/ADMIN-API.md` "Errors"): every error is one JSON envelope
   (`code`, `message`, `field?`), unknown query parameters and body fields are refused on every route, and generic codes became
   specific ones. The BFF needed no change (it forwards only the keys core accepts and passes `code`/`message`/`field` through);
