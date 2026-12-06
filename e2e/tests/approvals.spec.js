@@ -244,13 +244,13 @@ test('a 202 that never resolves gives the card back after 30 s and Check again r
   await expect(c.getByTestId('approve')).toBeEnabled();
 });
 
-test('409 not_pending shows "already <state>" and removes the card', async ({ page, stack }) => {
+test('409 not_pending shows "already <status>" and removes the card', async ({ page, stack }) => {
   await signIn(page, stack);
   const a = await approval(stack);
   await stack.control('/control/fail_next', {
     path: `/v1/approvals/${a.id}/decision`,
     status: 409,
-    body: { code: 'not_pending', message: 'no longer pending', state: 'expired' },
+    body: { code: 'not_pending', message: 'no longer pending', status: 'expired' },
   });
   await card(page, a.id).getByTestId('approve').click();
   await expect(T(page, 'toasts')).toContainText('Already expired: files__delete');
@@ -289,7 +289,7 @@ test('409 arguments_mismatch re-fetches, re-renders the new arguments, holds App
   expect(posted[1].decision).toBe('approve');
 });
 
-test('409 not_pending with state pending waits for the confirmation; a missing state does not print "undefined"', async ({ page, stack }) => {
+test('409 not_pending with status pending waits for the confirmation; a missing status does not print "undefined"', async ({ page, stack }) => {
   await signIn(page, stack);
   const a = await approval(stack);
   const c = card(page, a.id);
@@ -297,7 +297,7 @@ test('409 not_pending with state pending waits for the confirmation; a missing s
   await stack.control('/control/fail_next', {
     path: `/v1/approvals/${a.id}/decision`,
     status: 409,
-    body: { code: 'not_pending', message: 'in progress', state: 'pending' },
+    body: { code: 'not_pending', message: 'in progress', status: 'pending' },
   });
   await c.getByTestId('approve').click();
   await expect(c.getByTestId('card-status')).toContainText('already in progress, waiting for confirmation');
@@ -380,7 +380,7 @@ test('a pending detail without arguments or digest is a load failure with both b
   await expect(c.getByTestId('approve')).toBeDisabled();
   await expect(c.getByTestId('deny')).toBeDisabled();
   const d = await approval(stack, { tool: 'garbled' });
-  await page.route(`**/api/approvals/${d.id}`, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{"state":"pending",' }));
+  await page.route(`**/api/approvals/${d.id}`, (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{"status":"pending",' }));
   await page.reload();
   await expect(card(page, d.id).getByTestId('retry')).toBeVisible();
   await expect(card(page, d.id).getByTestId('approve')).toBeDisabled();

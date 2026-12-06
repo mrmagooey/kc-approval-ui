@@ -912,9 +912,9 @@ async fn list_is_owner_filtered_paged_and_never_has_arguments() {
     );
     assert!(p3["next_cursor"].is_null());
 
-    let (_, pending) = get(&f, &tok, "/v1/approvals?state=pending").await;
+    let (_, pending) = get(&f, &tok, "/v1/approvals?status=pending").await;
     assert_eq!(pending["items"].as_array().unwrap().len(), 4);
-    let (_, denied) = get(&f, &tok, "/v1/approvals?state=denied").await;
+    let (_, denied) = get(&f, &tok, "/v1/approvals?status=denied").await;
     assert_eq!(denied["items"][0]["id"], ids[0].as_str());
     assert_eq!(denied["items"][0]["resolution"], "channel");
 }
@@ -923,7 +923,8 @@ async fn list_is_owner_filtered_paged_and_never_has_arguments() {
 async fn list_query_errors_use_upstream_codes() {
     let (f, tok) = setup().await;
     for (q, code) in [
-        ("state=bogus", "invalid_state"),
+        ("status=bogus", "invalid_status"),
+        ("state=pending", "unknown_parameter"),
         ("limit=0", "invalid_limit"),
         ("limit=501", "invalid_limit"),
         ("cursor=%21", "invalid_cursor"),
@@ -970,7 +971,20 @@ async fn get_has_arguments_only_while_pending_and_foreign_equals_missing() {
     assert_eq!(st, 200);
     assert_eq!(v["arguments"], json!({"path": "/x"}));
     assert_eq!(v["arguments_sha256"], digest.as_str());
-    assert_eq!(v["state"], "pending");
+    assert_eq!(v["status"], "pending");
+    assert!(v.get("state").is_none());
+    assert!(v["decided_by"].is_null() && v.as_object().unwrap().contains_key("decided_by"));
+    for k in ["created_at", "expires_at"] {
+        let t = v[k].as_str().unwrap();
+        // YYYY-MM-DDTHH:MM:SS.mmmZ
+        assert!(
+            t.len() == 24
+                && t.ends_with('Z')
+                && t.as_bytes()[19] == b'.'
+                && t[20..23].bytes().all(|b| b.is_ascii_digit()),
+            "{k}: {t}"
+        );
+    }
     assert_eq!(
         v["source"],
         json!({"kind": "capability", "capability": "files"})
@@ -1003,7 +1017,7 @@ async fn get_has_arguments_only_while_pending_and_foreign_equals_missing() {
     )
     .await;
     let (_, v) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
-    assert_eq!(v["state"], "approved");
+    assert_eq!(v["status"], "approved");
     assert!(
         v.get("arguments").is_none(),
         "arguments are gone once resolved"
@@ -1049,7 +1063,7 @@ async fn decision_answers_200_409_404_and_400() {
     .await;
     assert_eq!((st, b["code"].as_str()), (409, Some("arguments_mismatch")));
     assert_eq!(
-        get(&f, &tok, &format!("/v1/approvals/{id}")).await.1["state"],
+        get(&f, &tok, &format!("/v1/approvals/{id}")).await.1["status"],
         "pending"
     );
 
@@ -1080,7 +1094,7 @@ async fn decision_answers_200_409_404_and_400() {
     .await;
     assert_eq!(st, 200);
     assert_eq!(
-        (b["state"].as_str(), b["resolution"].as_str()),
+        (b["status"].as_str(), b["resolution"].as_str()),
         (Some("approved"), Some("api"))
     );
     assert!(b.get("arguments").is_none());
@@ -1093,7 +1107,7 @@ async fn decision_answers_200_409_404_and_400() {
     )
     .await;
     assert_eq!(
-        (st, b["code"].as_str(), b["state"].as_str()),
+        (st, b["code"].as_str(), b["status"].as_str()),
         (409, Some("not_pending"), Some("approved"))
     );
 }
@@ -1139,7 +1153,7 @@ async fn decision_delay_answers_202_then_resolves() {
         json!({"decision": "deny", "arguments_sha256": digest}),
     )
     .await;
-    assert_eq!((st, b["state"].as_str()), (202, Some("pending")));
+    assert_eq!((st, b["status"].as_str()), (202, Some("pending")));
     // A second decision while one is in progress is 409 not_pending with state pending.
     let (st, b) = decide(
         &f,
@@ -1148,10 +1162,10 @@ async fn decision_delay_answers_202_then_resolves() {
         json!({"decision": "approve", "arguments_sha256": digest}),
     )
     .await;
-    assert_eq!((st, b["state"].as_str()), (409, Some("pending")));
+    assert_eq!((st, b["status"].as_str()), (409, Some("pending")));
     let path = format!("/v1/approvals/{id}");
     eventually("the delayed decision", || async {
-        get(&f, &tok, &path).await.1["state"] == "denied"
+        get(&f, &tok, &path).await.1["status"] == "denied"
     })
     .await;
     let (_, v) = get(&f, &tok, &path).await;
@@ -1164,7 +1178,7 @@ async fn approvals_expire_at_their_ttl() {
     let (id, digest) = create(&f, "alice", json!({}), 0).await;
     let (_, v) = get(&f, &tok, &format!("/v1/approvals/{id}")).await;
     assert_eq!(
-        (v["state"].as_str(), v["resolution"].as_str()),
+        (v["status"].as_str(), v["resolution"].as_str()),
         (Some("expired"), Some("timeout"))
     );
     let (st, b) = decide(
@@ -1174,7 +1188,7 @@ async fn approvals_expire_at_their_ttl() {
         json!({"decision": "approve", "arguments_sha256": digest}),
     )
     .await;
-    assert_eq!((st, b["state"].as_str()), (409, Some("expired")));
+    assert_eq!((st, b["status"].as_str()), (409, Some("expired")));
 }
 
 // ---- fail_next ---------------------------------------------------------------------------------------------
@@ -1338,7 +1352,7 @@ async fn sse_snapshot_then_created_and_resolved_for_the_owner_only() {
     let (ev, data) = sse.next().await.unwrap();
     let v = json_of(&data);
     assert_eq!(
-        (ev.as_str(), v["state"].as_str(), v["resolution"].as_str()),
+        (ev.as_str(), v["status"].as_str(), v["resolution"].as_str()),
         ("approval.resolved", Some("denied"), Some("channel"))
     );
 }
@@ -1377,7 +1391,7 @@ async fn sse_delivers_resolved_when_the_sweeper_expires_an_approval() {
     let (ev, data) = sse.next().await.unwrap();
     let v = json_of(&data);
     assert_eq!(
-        (ev.as_str(), v["state"].as_str(), v["resolution"].as_str()),
+        (ev.as_str(), v["status"].as_str(), v["resolution"].as_str()),
         ("approval.resolved", Some("expired"), Some("timeout"))
     );
 }

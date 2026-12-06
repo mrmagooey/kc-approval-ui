@@ -73,7 +73,7 @@ async fn secrets_and_arguments_never_reach_the_logs() {
 
     assert_eq!(
         e.get(
-            "/api/approvals?state=pending&limit=77&token=CANARY-QUERY-8a1d",
+            "/api/approvals?status=pending&limit=77&token=CANARY-QUERY-8a1d",
             &cookie
         )
         .send()

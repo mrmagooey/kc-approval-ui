@@ -2,7 +2,7 @@
 //!
 //! | endpoint | body | answers |
 //! |---|---|---|
-//! | `POST /control/add_user` | `{username?, password?, sub?, tools_grant?, volumes_admin?, permissions?}`: `permissions` is a list of `{resource, verb}` (verb `invoke`, `read` or `admin`) besides what `tools_grant` and `volumes_admin` stand for, any resource (`admin:*` too); every grant counts for the `admin:tools` routes by core's rule (kind equal, name `*` or equal, `admin` implies `read`); `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>`; `tools_grant` is the user's grant on `admin:tools`, `"none"` (default), `"read"` or `"admin"` (else 400); `volumes_admin` (default false) is whether the user holds `admin:volumes` | `{user_id, username}` |
+//! | `POST /control/add_user` | `{username?, password?, sub?, tools_grant?, volumes_admin?, permissions?}`: `permissions` is a list of `{resource, verb}` (verb `invoke`, `read` or `admin`) besides what `tools_grant` and `volumes_admin` stand for, any resource (`admin:*` too); every grant counts for the `admin:tools` routes by core's rule (kind equal, name `*` or equal, `admin` implies `read`); `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>`; `tools_grant` is the user's grant on `admin:tools`, `"none"` (default), `"read"` or `"admin"` (else 400); `volumes_admin` (default false) is whether the user holds `admin:volumes` | `{id, username}` |
 //! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, rationale?, announced?, turn_id?, channel_instance?, conversation_ref?, agent_run?, parked?}`; `agent_run` is `{id, profile, mode}` and, with `parked`, is served as `agent_run` and `parked` (left out when absent, like a turn's own call); `rationale` is a string or an explicit `null`, and is left out of every JSON when not given (an older core); `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
 //! | `POST /control/set_announced` | `{id, announced}`: sets the `announced` member (every approval JSON has it, default false; `create_approval` also takes an optional `announced`); 404 unknown. Sends a reset event so clients re-list | `{}` |
 //! | `POST /control/set_rationale` | `{id, rationale?}`: replaces a pending approval's rationale as `create_approval` takes it (a string, an explicit `null`, or absent to omit the member from every later JSON, like an older core); 404 unknown, 409 not pending. Events are not sent; follow with `emit_reset` to make clients re-list | `{}` |
@@ -281,7 +281,7 @@ async fn add_user(State(s): S, Json(b): Json<AddUser>) -> Response {
         volumes_admin: b.volumes_admin,
         perms,
     });
-    Json(json!({"user_id": id, "username": username})).into_response()
+    Json(json!({"id": id, "username": username})).into_response()
 }
 
 /// Tells an absent member (`None`) from an explicit `null` (`Some(None)`).
@@ -469,7 +469,7 @@ async fn resolve(State(s): S, Json(b): Json<Resolve>) -> Response {
             .users
             .iter()
             .find(|u| &u.username == name)
-            .map(|u| json!({"id": u.id, "username": u.username}))
+            .map(|u| json!({"id": u.id, "username": u.username, "integration": false}))
         else {
             return fail(StatusCode::NOT_FOUND, "unknown decided_by user");
         };
@@ -705,13 +705,14 @@ async fn act_create_turn(State(s): S, Json(b): Json<ActCreate>) -> Response {
     let id = Uuid::new_v4();
     let level = b.level.unwrap_or_else(|| "detail".into());
     let summary = json!({
-        "turn_id": id, "kind": b.kind.unwrap_or_else(|| "inbound".into()),
+        "id": id, "kind": b.kind.unwrap_or_else(|| "inbound".into()),
         "parent_turn_id": b.parent_turn_id, "run": b.run,
         "channel_instance": b.channel_instance.unwrap_or_else(|| "web-1".into()),
         "conversation_id": conv, "conversation_ref": b.conversation_ref.unwrap_or_else(|| "room-1".into()),
-        "conversation_kind": ckind, "owner": b.owner,
+        "conversation_kind": ckind,
+        "user": b.owner.as_ref().map(|name| json!({"id": owner, "username": name, "integration": false})),
         "model": b.model.unwrap_or_else(|| "fake-model".into()),
-        "state": "running", "outcome": null,
+        "status": "running", "outcome": null,
         "started_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         "ended_at": null, "model_calls": 0, "input_tokens": 0, "output_tokens": 0,
         "context_window_tokens": b.window.unwrap_or(200_000), "last_input_tokens": null,
@@ -722,8 +723,11 @@ async fn act_create_turn(State(s): S, Json(b): Json<ActCreate>) -> Response {
     } else {
         Default::default()
     };
+    let ord = g.activity.next_ord;
+    g.activity.next_ord += 1;
     g.activity.turns.push(ActTurn {
         id,
+        ord,
         owner,
         summary: summary.clone(),
         opened: summary.clone(),
@@ -775,11 +779,11 @@ async fn act_end_turn(State(s): S, Json(b): Json<ActEnd>) -> Response {
     let Some(t) = g.activity.turns.iter_mut().find(|t| t.id == b.turn_id) else {
         return fail(StatusCode::NOT_FOUND, "unknown turn");
     };
-    if t.summary["state"] != "running" {
+    if t.summary["status"] != "running" {
         return fail(StatusCode::CONFLICT, "already ended");
     }
     let ended_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    t.summary["state"] = json!("ended");
+    t.summary["status"] = json!("ended");
     t.summary["outcome"] = json!(b.outcome);
     t.summary["ended_at"] = json!(ended_at);
     let ev = json!({

@@ -90,13 +90,13 @@ pub(crate) fn proxied(
     ApiError::from_upstream(status, &body).into_response()
 }
 
-/// Only `state`, `limit` and `cursor` reach upstream, each at most once, re-encoded.
+/// Only `status`, `limit` and `cursor` reach upstream, each at most once, re-encoded.
 fn list_query(raw: Option<&str>) -> String {
     let mut out = url::form_urlencoded::Serializer::new(String::new());
     let pairs: Vec<(String, String)> = url::form_urlencoded::parse(raw.unwrap_or("").as_bytes())
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-    for key in ["state", "limit", "cursor"] {
+    for key in ["status", "limit", "cursor"] {
         if let Some((_, v)) = pairs.iter().find(|(k, _)| k == key) {
             out.append_pair(key, v);
         }
@@ -199,9 +199,9 @@ mod tests {
         assert_eq!(list_query(Some("evil=1&other=2")), "");
         assert_eq!(
             list_query(Some(
-                "limit=5&state=pending&state=x&evil=1&cursor=a+b%26c%3Dd"
+                "limit=5&status=pending&status=x&evil=1&cursor=a+b%26c%3Dd"
             )),
-            "state=pending&limit=5&cursor=a+b%26c%3Dd"
+            "status=pending&limit=5&cursor=a+b%26c%3Dd"
         );
     }
 }

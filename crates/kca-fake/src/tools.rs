@@ -36,9 +36,9 @@
 //! - **Volumes (`admin:volumes`).** A manifest naming a volume class the stored manifest did not name (any class, for a
 //!   new tool) needs `admin` on `admin:volumes`, else 403 `forbidden` with core's text "this operation requires the
 //!   `admin admin:volumes` permission" and the two `required_*` members (core: `PutToolError::NeedsVolumesAdmin`).
-//! - **DELETE.** 204 with no body, or 404 `not_found` "no tool named `<name>`". **409 `conflict` while referenced is
+//! - **DELETE.** 204 with no body, also for a tool that is absent (repeatable: core answers 204 for a name that is gone or never existed). **409 `conflict` while referenced is
 //!   documented, unverified: core's handler has no such path** (docs/ADMIN-API.md says "`DELETE` is `204`, or `409`
-//!   while something still references the resource", `delete_tool_route` only knows 204 and 404). The fake offers it
+//!   while something still references the resource", `delete_tool_route` only answers 204). The fake offers it
 //!   through `tools_set_referenced` so the UI's reading of a 409 can be tested.
 //! - **Stats** count requests after the grant check, per kind: list, get, put (whether or not validation then fails),
 //!   delete.
@@ -351,9 +351,6 @@ pub async fn delete(
         return r;
     }
     g.tools_stats.deletes += 1;
-    if !g.tools.contains_key(&name) {
-        return tool_not_found(&name);
-    }
     if g.tools_referenced.contains(&name) {
         return err(
             StatusCode::CONFLICT,

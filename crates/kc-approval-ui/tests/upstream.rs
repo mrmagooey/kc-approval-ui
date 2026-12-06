@@ -51,10 +51,7 @@ async fn login_session_and_logout() {
     let t = login.token;
     // The session object came with the login, and GET /v1/session says the same.
     let from_login = login.info.unwrap();
-    assert_eq!(
-        from_login.user_id.to_string(),
-        v["user_id"].as_str().unwrap()
-    );
+    assert_eq!(from_login.user_id.to_string(), v["id"].as_str().unwrap());
     assert_eq!(from_login.username, "alice");
     assert!(from_login.expires_at_ms.is_some());
     assert_eq!(up.session(&t).await.unwrap(), from_login);
@@ -154,7 +151,7 @@ async fn get_and_post_pass_every_status_through() {
     let id = made["id"].as_str().unwrap();
 
     let (s, b) = up
-        .get_json(&t, "/v1/approvals?state=pending")
+        .get_json(&t, "/v1/approvals?status=pending")
         .await
         .unwrap();
     assert_eq!(s, StatusCode::OK);
@@ -236,9 +233,9 @@ async fn put_json_and_delete_pass_every_status_through() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert!(b.is_empty());
     let (s, b) = up.delete(&t, path).await.unwrap();
-    assert_eq!(s, StatusCode::NOT_FOUND);
-    let j: Value = serde_json::from_slice(&b).unwrap();
-    assert!(j.get("code").is_some(), "core's body passes raw: {j}");
+    // A delete of a tool that is gone is 204 again (core: repeatable, never 404).
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(b.is_empty());
 
     ctl(
         &f,
@@ -420,7 +417,8 @@ async fn idle_pooled_connections_are_retired_before_the_server_closes_them() {
                 loop {
                     match tokio::time::timeout(Duration::from_millis(300), s.read(&mut buf)).await {
                         Ok(Ok(n)) if n > 0 => {
-                            let body = r#"{"user_id":"11111111-1111-1111-1111-111111111111","username":"u"}"#;
+                            let body =
+                                r#"{"id":"11111111-1111-1111-1111-111111111111","username":"u"}"#;
                             let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
                             if s.write_all(resp.as_bytes()).await.is_err() {
                                 return;

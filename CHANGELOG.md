@@ -2,6 +2,23 @@
 
 ## Unreleased / 0.1.0
 
+- Core's cycle D (kubeclaw-core `api/cycle-d`, `docs/ADMIN-API.md`, `CHANGELOG.md` 0.1.0 "API"): keys, filters and some shapes were
+  renamed with no alias, so a UI built from this needs that core. The browser-facing API uses the backend's names, nothing is
+  translated in between:
+  - Approvals (owner and delegated routes, both streams): `state` -> `status` on the object, in the list filter (`?status=`, code
+    `invalid_status`) and in the `409 not_pending` body (the BFF's error body carries `status` too); `decided_by` is
+    `{id, username, integration}` or `null`; instants are `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+  - Activity: a turn summary has `id` (was `turn_id`), `status` (was `state`) and a `user` reference (was `owner`); the list is
+    `{epoch, items, next_cursor}` with `limit` 1 to 500 (default 100) and `cursor`, which the BFF forwards and the page follows
+    (`fetchPages`, at most 10 pages); `approval.resolved` events carry `status`. SSE frames keep `turn_id` for their turn. The
+    board's own entry field `state` (the decision word shown in the feed) keeps its name: it is not a wire key.
+  - Tools: `DELETE` of a tool that is gone is `204` (the BFF already checked the etag first, so its `409 gone` is unchanged); `PUT`
+    `201`/`200` and the paging (`limit`/`cursor`) are as before.
+  - `kca-fake` mirrors all of it (`status`, `integration` on `decided_by` which is always present, ms instants, `invalid_status`,
+    activity cursor paging by core's list order, `user` on turns, repeatable tool delete, `/control/add_user` answers `{id,
+    username}`). Its other `/control/*` inputs keep their names (`/control/resolve {state}`).
+  - Tests: approval and activity fixtures, the unit tests, the cluster fixture's run helpers (`terminal` and `kind` instead of a status list).
+
 - Core's session API (kubeclaw-core `api/cycle-c`, `docs/ADMIN-API.md` "Session"): the routes moved with no alias. Login is
   `POST /v1/session` (`201 {token, session}`; a failed login is still a bodiless 401, throttling a 429 with `Retry-After`),
   whoami is `GET /v1/session` and logout `DELETE /v1/session`, so a UI built from this needs that core (an older core answers

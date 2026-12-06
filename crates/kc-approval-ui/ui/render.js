@@ -457,7 +457,7 @@
   // Why a pending request has no arguments and no buttons, or '' when it can be decided. `scopes` are the grant's scopes for
   // that person (from the people list). With the decide scope the missing piece is a permission the delegate does not hold themself (the tool, an agent profile, credentials, volumes).
   function cannotDecideText(view, scopes) {
-    if (!view || view.state !== 'pending' || view.can_decide === true) return '';
+    if (!view || view.status !== 'pending' || view.can_decide === true) return '';
     return holdsDecide(scopes) ? 'You need every permission this call uses before you can decide.' : 'You can see this request but not decide it.';
   }
 
@@ -469,7 +469,7 @@
     const name = by && typeof by === 'object' && typeof by.username === 'string' && by.username ? by.username : '';
     if (!name) return 'decided by a delegate';
     if (typeof me === 'string' && me !== '' && name === me) return 'Decided by you';
-    const verb = view.state === 'approved' ? 'Approved' : view.state === 'denied' ? 'Declined' : 'Decided';
+    const verb = view.status === 'approved' ? 'Approved' : view.status === 'denied' ? 'Declined' : 'Decided';
     return verb + ' by ' + escapeInvisible(name);
   }
 

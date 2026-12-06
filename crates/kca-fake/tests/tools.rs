@@ -664,7 +664,7 @@ async fn volumes_widening_needs_volumes_admin() {
 }
 
 #[tokio::test]
-async fn delete_is_204_404_and_409_while_referenced() {
+async fn delete_is_204_repeatable_and_409_while_referenced() {
     let (f, t) = with_user("admin", false).await;
     ctl(
         &f,
@@ -702,10 +702,17 @@ async fn delete_is_204_404_and_409_while_referenced() {
         .unwrap();
     assert_eq!(r.status().as_u16(), 204);
     assert_eq!(r.text().await.unwrap(), "");
-    let (st, b) = send(&f, &t, "DELETE", p, None).await;
-    assert_eq!(st, 404);
-    assert_eq!(b["code"], "not_found");
-    assert_eq!(b["message"], "no tool named `a`");
+    // Repeatable, like core: a tool that is gone (or never was) is 204 too.
+    for path in [p, "/admin/registry/tools/never-was"] {
+        let r = client()
+            .delete(format!("{}{path}", f.admin_url))
+            .bearer_auth(&t)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 204, "{path}");
+        assert_eq!(r.text().await.unwrap(), "");
+    }
 }
 
 #[tokio::test]

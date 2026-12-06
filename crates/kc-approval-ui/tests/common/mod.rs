@@ -180,7 +180,7 @@ impl Env {
         let v = self
             .ctl("add_user", json!({"username": name, "password": pw}))
             .await;
-        v["user_id"].as_str().unwrap().parse().unwrap()
+        v["id"].as_str().unwrap().parse().unwrap()
     }
 
     /// `add_user` with extra control members merged in (`tools_grant`, `volumes_admin`, ...).
@@ -192,7 +192,7 @@ impl Env {
             }
         }
         let v = self.ctl("add_user", body).await;
-        v["user_id"].as_str().unwrap().parse().unwrap()
+        v["id"].as_str().unwrap().parse().unwrap()
     }
 
     /// The fake's `{gets, lists, puts, deletes}` counters.

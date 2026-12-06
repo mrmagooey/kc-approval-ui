@@ -845,7 +845,7 @@ async fn poll_pending(
     loop {
         let path = {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
-            q.append_pair("state", "pending");
+            q.append_pair("status", "pending");
             if let Some(c) = &cursor {
                 q.append_pair("cursor", c);
             }
@@ -888,7 +888,7 @@ async fn poll_pending(
                 StatusCode::OK => {
                     let v: Value =
                         serde_json::from_slice(&body).map_err(|_| UpstreamError::Unavailable)?;
-                    if v.get("state").and_then(Value::as_str) == Some("pending") {
+                    if v.get("status").and_then(Value::as_str) == Some("pending") {
                         // Moved between the two calls: still pending, so keep it listed.
                         current.push(v);
                     } else {
@@ -897,7 +897,7 @@ async fn poll_pending(
                 }
                 StatusCode::NOT_FOUND => {
                     let mut v = k.clone();
-                    v["state"] = json!("cancelled");
+                    v["status"] = json!("cancelled");
                     resolved.push(v);
                 }
                 StatusCode::UNAUTHORIZED => return Err(UpstreamError::Unauthorized.into()),

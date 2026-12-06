@@ -10,6 +10,8 @@ Targets kubeclaw-core `main` 41f3d5ba or later (`docs/ADMIN-API.md`, "User appro
 
 **Required backend since API cycle C (kubeclaw-core branch `api/cycle-c` or later): the session routes moved and the old ones are gone, with no alias.** The UI logs in with `POST /v1/session` (`201 {token, session}`), reads `GET /v1/session` and logs out with `DELETE /v1/session`; a core that still serves `POST /authenticate`, `GET /admin/whoami` and `POST /admin/logout` does not work with this UI (the sign-in answers "Cannot reach the coordinator"). There is no compatibility mode. Everything else the UI asks of the session object (`permissions`, `features`, `expires_at`) is optional: a member that is missing is treated as unknown, never as a refusal.
 
+**Required backend since API cycle D (kubeclaw-core branch `api/cycle-d` or later): keys, filters and shapes were renamed with no alias, and the browser-facing `/api/*` uses the backend's names unchanged (nothing is translated in the BFF).** An approval's lifecycle key is `status` (was `state`; the list filter is `status=`, the code `invalid_status`, and the `409 not_pending` body carries `status`), `decided_by` is `{id, username, integration}` or `null`, a user reference is `{id, username, integration}`, and every instant is `YYYY-MM-DDTHH:MM:SS.mmmZ`. An activity turn summary has `id` (was `turn_id`), `status` (`running` or `ended`; was `state`) and a `user` reference (was the `owner` string), the list answers `{epoch, items, next_cursor}` with `limit` 1 to 500 (default 100) and `cursor`, and `approval.resolved` events carry `status`; the SSE frames keep `turn_id` for the turn they belong to. `DELETE` of a tool that is gone is `204`. A core of cycle C or older shows empty or wrong pages (`status=` is refused there with `400 unknown_parameter`); there is no compatibility mode.
+
 Each approval shows the assistant's own stated reason for the call when the core provides one (the `rationale` field,
 present only with cores that have the tool-call rationale feature; older cores still work and the card says "No reason
 given"). It is model-written text and **unverified**: a prompt-injected model can lie in it. The UI labels it as such,
@@ -428,9 +430,9 @@ Decisions made through this UI are decisions made through KubeClaw's user API, s
 
 ## Browser API
 
-All routes need a session. `GET /api/me`, `GET /api/approvals`, `GET /api/approvals/:id`,
+All routes need a session. `GET /api/me`, `GET /api/approvals?status=&limit=&cursor=`, `GET /api/approvals/:id`,
 `POST /api/approvals/:id/decision` and `GET /api/events` (Server-Sent Events); the activity hub passes through at
-`GET /api/activity/turns?conversation=&limit=`, `GET /api/activity/turns/:turn_id` and `GET /api/activity/events?turn=`
+`GET /api/activity/turns?conversation=&limit=&cursor=` (`{epoch, items, next_cursor}`; the UI follows `next_cursor`), `GET /api/activity/turns/:turn_id` and `GET /api/activity/events?turn=`
 (SSE; ids must be UUIDs, else 400 `invalid_conversation` or 404 `not_found`). The tool registry is reached through
 `GET /api/tools?limit=&cursor=`, `GET /api/tools/:name` (the manifest plus its `etag`), `PUT /api/tools/:name` (body
 `{manifest, etag}`; `etag: null` creates, 201; 200 on update) and `DELETE /api/tools/:name?etag=` (204). Their own codes are
@@ -438,7 +440,7 @@ All routes need a session. `GET /api/me`, `GET /api/approvals`, `GET /api/approv
 outcome is unknown is a 502 `upstream_outcome_unknown` ("the change may or may not have been applied"), an ended session a
 401 `session_expired`, and an oversize `PUT` body a 413 with an empty body; core's 403 and validation errors pass through.
 Upstream statuses (200, 201, 404, 409, 400, 403,
-429) pass through (204 only for a delete); error bodies are reduced to `{code, message, state?, field?}`; an unreachable coordinator is a 502
+429) pass through (204 only for a delete); error bodies are reduced to `{code, message, status?, field?}` (`status` only on a `409 not_pending`: the approval's status); an unreachable coordinator is a 502
 `upstream_unavailable`. `GET /healthz` is unauthenticated and used by the probes.
 
 The Acting for others tab adds `GET /api/delegated/users?limit=&cursor=`, `GET /api/delegated/approvals?user=&status=&limit=&cursor=`,
@@ -446,7 +448,7 @@ The Acting for others tab adds `GET /api/delegated/users?limit=&cursor=`, `GET /
 the own route), `GET /api/delegated/approvals/events` (an event stream relayed per tab: `snapshot`, `approval.created`,
 `approval.resolved`, `reset`, `session_expired`) and `GET /api/access-grants?limit=&cursor=`. Each is core's route of the same
 shape, called with the signed-in user's own session; core refuses any other query parameter (`400 unknown_parameter`), so the BFF
-forwards only the keys above (`state=` is the owner route's name and is dropped; the filter is `status=`) and none on the single
+forwards only the keys above (`state=` is the old name on every route and is dropped; the filter is `status=`) and none on the single
 approval, the stream and the decision. The two lists page by keyset: the page follows `next_cursor` to the end (largest page, 500),
 so an older active grant is never missed, and sorts grants itself (active first, newest first). The decision body goes to core
 as it came, so its `unknown_field`, `missing_field` and `invalid_body` answers pass through; a body that is not JSON or not sent

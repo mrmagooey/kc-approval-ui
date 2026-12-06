@@ -138,6 +138,42 @@ async fn turns_passthrough_and_whitelist() {
     );
     let (st, v) = json_get(&e, &c, "/api/activity/turns?limit=1&limit=50").await;
     assert_eq!((st, v["items"].as_array().unwrap().len()), (200, 1));
+
+    // The cursor is forwarded (first one wins, re-encoded) and the next page is core's.
+    let first = v["next_cursor"]
+        .as_str()
+        .expect("a cursor with a second page")
+        .to_string();
+    let (st, p2) = json_get(
+        &e,
+        &c,
+        &format!("/api/activity/turns?limit=1&cursor={first}&cursor=zz"),
+    )
+    .await;
+    assert_eq!(st, 200, "{p2}");
+    assert_eq!(p2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        p2,
+        direct(
+            &e,
+            &tok,
+            &format!("/v1/activity/turns?limit=1&cursor={first}")
+        )
+        .await
+        .1
+    );
+    assert_ne!(p2["items"][0]["id"], v["items"][0]["id"]);
+    // A turn summary names itself `id` and carries a `status` and a `user` reference (no `turn_id`, `state`, `owner`).
+    assert!(all_keys_renamed(&all["items"][0]));
+}
+
+fn all_keys_renamed(s: &Value) -> bool {
+    s["id"].is_string()
+        && matches!(s["status"].as_str(), Some("running" | "ended"))
+        && s["user"]["username"] == "alice"
+        && ["turn_id", "state", "owner"]
+            .iter()
+            .all(|k| s.get(*k).is_none())
 }
 
 #[tokio::test]

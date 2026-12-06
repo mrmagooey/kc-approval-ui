@@ -31,7 +31,7 @@
   // What to do with the current card ids given a list. Only an authoritative (complete or
   // snapshot) list may remove cards; an incomplete one only adds and updates.
   function planApply(currentIds, items, authoritative) {
-    const pending = items.filter((v) => v && v.state === 'pending');
+    const pending = items.filter((v) => v && v.status === 'pending');
     const keep = new Set(pending.map((v) => v.id));
     return {
       remove: authoritative ? currentIds.filter((id) => !keep.has(id)) : [],

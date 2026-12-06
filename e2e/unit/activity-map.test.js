@@ -10,8 +10,8 @@ const NOW = Date.parse('2026-11-27T10:10:00.000Z');
 const doc = createDocument();
 const TURN = '11111111-1111-4111-8111-111111111111';
 const summary = (o = {}) => ({
-  turn_id: TURN, kind: 'inbound', parent_turn_id: null, run: null, channel_instance: 'sig', conversation_id: 'c1',
-  conversation_ref: 'ref', conversation_kind: 'direct', owner: 'alice', model: 'claude-x', state: 'running', outcome: null,
+  id: TURN, kind: 'inbound', parent_turn_id: null, run: null, channel_instance: 'sig', conversation_id: 'c1',
+  conversation_ref: 'ref', conversation_kind: 'direct', user: { id: '22222222-2222-4222-8222-222222222222', username: 'alice', integration: false }, model: 'claude-x', status: 'running', outcome: null,
   started_at: new Date(NOW - 600000).toISOString(), ended_at: null, model_calls: 0, input_tokens: 0, output_tokens: 0,
   context_window_tokens: 200000, last_input_tokens: null, open_tools: 0, pending_approvals: 0, dropped: false, level: 'detail', ...o,
 });

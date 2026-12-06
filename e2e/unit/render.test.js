@@ -236,16 +236,16 @@ test('malformed JSON is refused', () => {
 });
 
 test('parseApproval separates metadata from wire-faithful arguments', () => {
-  const text = '{"id":"x","state":"pending","arguments_sha256":"ab","arguments":{"n":9007199254740993,"f":1.10}}';
+  const text = '{"id":"x","status":"pending","arguments_sha256":"ab","arguments":{"n":9007199254740993,"f":1.10}}';
   const r = R.parseApproval(text);
   assert.ok(r.ok);
-  assert.equal(r.meta.state, 'pending');
+  assert.equal(r.meta.status, 'pending');
   assert.equal(r.meta.arguments, undefined);
   assert.deepEqual(r.args.tree.entries.map((e) => e.value.text), ['9007199254740993', '1.10']);
 });
 
 test('parseApproval: no arguments, duplicate arguments, malformed, non-object', () => {
-  assert.equal(R.parseApproval('{"state":"approved"}').args, null);
+  assert.equal(R.parseApproval('{"status":"approved"}').args, null);
   assert.equal(R.parseApproval('{"arguments":1,"arguments":2}').ok, false);
   assert.equal(R.parseApproval('{"arguments":').ok, false);
   assert.equal(R.parseApproval('[1]').ok, false);
@@ -258,7 +258,7 @@ test('a nested "arguments" key is not mistaken for the top-level one', () => {
 });
 
 test('parseApproval refuses any duplicate top-level member', () => {
-  assert.equal(R.parseApproval('{"state":"pending","state":"approved"}').ok, false);
+  assert.equal(R.parseApproval('{"status":"pending","status":"approved"}').ok, false);
   assert.equal(R.parseApproval('{"arguments_sha256":"a","arguments_sha256":"b","arguments":1}').ok, false);
   assert.equal(R.parseApproval('{"a":{"x":1,"x":2},"arguments":{"y":1,"y":2}}').ok, true, 'nested duplicates are shown, not refused');
 });

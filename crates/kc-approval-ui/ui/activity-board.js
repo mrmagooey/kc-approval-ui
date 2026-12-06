@@ -301,7 +301,7 @@
       }
       if (!e && tool) e = b.entries.find((x) => x.kind === 'approval' && x.status === 'wait' && x.tool === tool) || null;
       // A decision that arrives after turn.ended lands on the wait that turn.ended closed (E8).
-      if (!e && b.turn && b.turn.state === 'ended' && typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id)) {
+      if (!e && b.turn && b.turn.status === 'ended' && typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id)) {
         e = b.entries.find((x) => x.kind === 'approval' && x.awaitingDecision === true && x.approvalId === ev.approval_id) || null;
       }
       if (!e) {
@@ -309,10 +309,10 @@
         if (tool) e.tool = tool;
         push(b, e);
       }
-      e.status = ev.state === 'approved' ? 'ok' : 'block';
+      e.status = ev.status === 'approved' ? 'ok' : 'block';
       e.endedAt = ctx.at;
       e.awaitingDecision = false;
-      const state = str(ev.state, 40);
+      const state = str(ev.status, 40);
       if (state) e.state = state;
       refreshParked(b);
     },
@@ -390,7 +390,7 @@
       b.outcome = outcome || null;
       const endedAt = timeOf(ev.ended_at);
       b.endedAt = endedAt !== null ? endedAt : ctx.at;
-      b.turn = Object.assign({}, b.turn, { state: 'ended', outcome: b.outcome });
+      b.turn = Object.assign({}, b.turn, { status: 'ended', outcome: b.outcome });
       if (endedAt !== null) b.turn.ended_at = typeof ev.ended_at === 'string' ? str(ev.ended_at) : endedAt;
       for (const k of ['model_calls', 'input_tokens', 'output_tokens']) {
         const n = num(ev[k]);
@@ -484,7 +484,7 @@
   // Whether the page still wants live events for this board: the turn runs, or it ended with work still open (a task
   // without a settle, an approval waiting, a tool call closed as "no result recorded"), which core may still report.
   function needsLive(board) {
-    if (!isObj(board) || !isObj(board.turn) || board.turn.state !== 'ended') return true;
+    if (!isObj(board) || !isObj(board.turn) || board.turn.status !== 'ended') return true;
     return (Array.isArray(board.entries) ? board.entries : []).some(
       (e) =>
         (e.kind === 'task' && e.status === 'open') ||
@@ -517,15 +517,15 @@
     const tid = typeof ev.turn_id === 'string' ? ev.turn_id : null;
     if (ev.kind === 'turn.started') {
       const s = ev.turn;
-      if (!isObj(s) || typeof s.turn_id !== 'string') return list.slice();
-      return [s, ...list.filter((x) => x.turn_id !== s.turn_id)];
+      if (!isObj(s) || typeof s.id !== 'string') return list.slice();
+      return [s, ...list.filter((x) => x.id !== s.id)];
     }
-    if (ev.kind === 'turn.evicted') return list.filter((x) => x.turn_id !== tid);
+    if (ev.kind === 'turn.evicted') return list.filter((x) => x.id !== tid);
     const patch = (s) => {
       const n = (k) => (Number.isFinite(s[k]) ? s[k] : 0);
       switch (ev.kind) {
         case 'turn.ended': {
-          const o = Object.assign({}, s, { state: 'ended', outcome: str(ev.outcome) });
+          const o = Object.assign({}, s, { status: 'ended', outcome: str(ev.outcome) });
           if (typeof ev.ended_at === 'string') o.ended_at = str(ev.ended_at);
           o.open_tools = 0;
           for (const k of ['model_calls', 'input_tokens', 'output_tokens']) if (num(ev[k]) !== null) o[k] = ev[k];
@@ -545,26 +545,26 @@
           return s;
       }
     };
-    return list.map((s) => (tid !== null && s.turn_id === tid ? patch(s) : s));
+    return list.map((s) => (tid !== null && s.id === tid ? patch(s) : s));
   }
 
   function startedMs(s) {
     return timeOf(s.started_at) || 0;
   }
-  const isLive = (s) => s.state === 'running';
+  const isLive = (s) => s.status === 'running';
 
   function groupTurns(items) {
-    const list = (Array.isArray(items) ? items : []).filter((s) => isObj(s) && typeof s.turn_id === 'string');
+    const list = (Array.isArray(items) ? items : []).filter((s) => isObj(s) && typeof s.id === 'string');
     const byId = new Map();
-    for (const s of list) if (!byId.has(s.turn_id)) byId.set(s.turn_id, s);
+    for (const s of list) if (!byId.has(s.id)) byId.set(s.id, s);
     // The root of each turn: follow parent_turn_id while the parent is listed; a cycle makes the turn its own root.
     const rootOf = (s) => {
-      const seen = new Set([s.turn_id]);
+      const seen = new Set([s.id]);
       let cur = s;
       while (typeof cur.parent_turn_id === 'string' && byId.has(cur.parent_turn_id)) {
         const p = byId.get(cur.parent_turn_id);
-        if (seen.has(p.turn_id)) return s;
-        seen.add(p.turn_id);
+        if (seen.has(p.id)) return s;
+        seen.add(p.id);
         cur = p;
       }
       return cur;
@@ -573,10 +573,10 @@
     const groups = new Map();
     const roots = new Map(); // root turn_id -> {turn, children}
     for (const s of list) {
-      if (byId.get(s.turn_id) !== s) continue;
+      if (byId.get(s.id) !== s) continue;
       const r = rootOf(s);
-      if (!roots.has(r.turn_id)) roots.set(r.turn_id, { turn: r, children: [] });
-      if (r !== s) roots.get(r.turn_id).children.push(s);
+      if (!roots.has(r.id)) roots.set(r.id, { turn: r, children: [] });
+      if (r !== s) roots.get(r.id).children.push(s);
     }
     for (const r of roots.values()) {
       const key = String(r.turn.channel_instance || '') + '\u0000' + String(r.turn.conversation_ref || '');

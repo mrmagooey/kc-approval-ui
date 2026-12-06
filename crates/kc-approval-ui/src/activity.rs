@@ -89,7 +89,7 @@ fn pairs(raw: Option<&str>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `conversation` (a UUID, else 400) and `limit` (1..=100, else dropped), each once, re-encoded.
+/// `conversation` (a UUID, else 400), `limit` (1..=500, else dropped) and `cursor` (opaque, at most 1024 bytes, else dropped), each once, re-encoded.
 pub(crate) fn turns_query(raw: Option<&str>) -> Result<String, ApiError> {
     let p = pairs(raw);
     let mut out = url::form_urlencoded::Serializer::new(String::new());
@@ -105,9 +105,12 @@ pub(crate) fn turns_query(raw: Option<&str>) -> Result<String, ApiError> {
     }
     if let Some(n) = first(&p, "limit")
         .and_then(|l| l.parse::<u32>().ok())
-        .filter(|n| (1..=100).contains(n))
+        .filter(|n| (1..=500).contains(n))
     {
         out.append_pair("limit", &n.to_string());
+    }
+    if let Some(c) = first(&p, "cursor").filter(|c| !c.is_empty() && c.len() <= 1024) {
+        out.append_pair("cursor", c);
     }
     Ok(out.finish())
 }
@@ -321,10 +324,15 @@ mod tests {
             turns_query(Some(&format!("limit=5&conversation={U}&limit=9"))).unwrap(),
             format!("conversation={L}&limit=5")
         );
-        for bad in ["limit=0", "limit=101", "limit=x"] {
+        for bad in ["limit=0", "limit=501", "limit=x"] {
             assert_eq!(turns_query(Some(bad)).unwrap(), "", "{bad}");
         }
-        assert_eq!(turns_query(Some("limit=100")).unwrap(), "limit=100");
+        assert_eq!(turns_query(Some("limit=500")).unwrap(), "limit=500");
+        assert_eq!(
+            turns_query(Some("cursor=a+b%26c&cursor=x&limit=3")).unwrap(),
+            "limit=3&cursor=a+b%26c"
+        );
+        assert_eq!(turns_query(Some("cursor=")).unwrap(), "");
         let e = turns_query(Some("conversation=zz")).unwrap_err();
         assert_eq!(e.status, StatusCode::BAD_REQUEST);
         assert_eq!(e.code, "invalid_conversation");

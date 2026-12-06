@@ -108,6 +108,8 @@ pub struct StoredEvent {
 
 pub struct ActTurn {
     pub id: Uuid,
+    /// Creation order (the fake's `started_at` has millisecond precision): the list key's newest-first part.
+    pub ord: u64,
     pub owner: Uuid,
     pub summary: Value,
     /// The summary as it was when the turn opened (what `turn.started` carries).
@@ -123,6 +125,8 @@ pub struct ActivityState {
     pub stream_cap: usize,
     pub epoch: String,
     pub next_seq: u64,
+    /// The next turn's creation ordinal.
+    pub next_ord: u64,
     /// The oldest seq a `Last-Event-ID` replay can still serve (a reconnect at `floor - 1` is current).
     pub replay_floor: u64,
     /// Oldest first.
@@ -215,8 +219,13 @@ pub struct Approval {
     pub parked: bool,
     /// The notice was delivered to the conversation.
     pub announced: bool,
-    /// `{id, username}` of the delegate who decided it (resolution `delegate`); the member is left out of the JSON when `None`.
+    /// `{id, username, integration}` of the delegate who decided it (resolution `delegate`); `null` in the JSON when `None`.
     pub decided_by: Option<Value>,
+}
+
+/// An instant in the one wire format: RFC 3339 UTC, exactly three fractional digits, `Z`.
+pub fn ms(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 impl Approval {
@@ -227,16 +236,14 @@ impl Approval {
     /// The approval object; `arguments` only when asked (single GET while pending).
     pub fn view(&self, with_arguments: bool) -> Value {
         let mut v = json!({
-            "id": self.id, "state": self.state, "resolution": self.resolution, "tool": self.tool,
+            "id": self.id, "status": self.state, "resolution": self.resolution, "tool": self.tool,
             "source": self.source, "reasons": self.reasons, "rewritten_by": self.rewritten_by,
             "arguments_sha256": self.digest, "turn_id": self.turn_id,
             "channel_instance": self.channel_instance, "conversation_ref": self.conversation_ref,
-            "created_at": self.created_at, "expires_at": self.expires_at, "decided_at": self.decided_at,
-            "announced": self.announced,
+            "created_at": ms(self.created_at), "expires_at": ms(self.expires_at),
+            "decided_at": self.decided_at.map(ms), "announced": self.announced,
+            "decided_by": self.decided_by,
         });
-        if let Some(d) = &self.decided_by {
-            v["decided_by"] = d.clone();
-        }
         if let Some(r) = &self.rationale {
             v["rationale"] = json!(r);
         }
@@ -411,6 +418,7 @@ impl Shared {
                     stream_cap: 4,
                     epoch: new_epoch(),
                     next_seq: 1,
+                    next_ord: 1,
                     replay_floor: 1,
                     turns: vec![],
                     streams_by_user: HashMap::new(),

@@ -227,7 +227,7 @@ async fn list_passes_through_with_filters_and_paging() {
     .await;
 
     let r = e
-        .get("/api/approvals?state=pending&limit=2", &c)
+        .get("/api/approvals?status=pending&limit=2", &c)
         .send()
         .await
         .unwrap();
@@ -238,7 +238,7 @@ async fn list_passes_through_with_filters_and_paging() {
     let cursor = page["next_cursor"].as_str().unwrap().to_string();
     let r = e
         .get("/api/approvals", &c)
-        .query(&[("state", "pending"), ("limit", "2"), ("cursor", &cursor)])
+        .query(&[("status", "pending"), ("limit", "2"), ("cursor", &cursor)])
         .send()
         .await
         .unwrap();
@@ -252,13 +252,13 @@ async fn list_passes_through_with_filters_and_paging() {
 
     // Unknown parameters are not forwarded; upstream's own validation errors pass through.
     let r = e
-        .get("/api/approvals?state=pending&evil=1&state=x", &c)
+        .get("/api/approvals?status=pending&evil=1&status=x", &c)
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
     let r = e
-        .get("/api/approvals?state=bogus", &c)
+        .get("/api/approvals?status=bogus", &c)
         .send()
         .await
         .unwrap();
@@ -266,7 +266,7 @@ async fn list_passes_through_with_filters_and_paging() {
     let j = body(r).await;
     assert_eq!(
         (j["code"].as_str(), j["field"].as_str()),
-        (Some("invalid_state"), Some("state"))
+        (Some("invalid_status"), Some("status"))
     );
 }
 
@@ -324,13 +324,13 @@ async fn decision_outcomes_pass_through() {
     )
     .await;
     assert_eq!(r.status(), 200);
-    assert_eq!(body(r).await["state"], "approved");
+    assert_eq!(body(r).await["status"], "approved");
     // 409 not_pending, with the state
     let r = decide(id, json!({"decision": "approve", "arguments_sha256": sha})).await;
     assert_eq!(r.status(), 409);
     let j = body(r).await;
     assert_eq!(
-        (j["code"].as_str(), j["state"].as_str()),
+        (j["code"].as_str(), j["status"].as_str()),
         (Some("not_pending"), Some("approved"))
     );
     // 409 arguments_mismatch
@@ -376,7 +376,7 @@ async fn decision_outcomes_pass_through() {
     let (id, sha) = e.approval("alice", "t", json!({"a": 3})).await;
     let r = decide(id, json!({"decision": "approve", "arguments_sha256": sha})).await;
     assert_eq!(r.status(), 202);
-    assert_eq!(body(r).await["state"], "pending");
+    assert_eq!(body(r).await["status"], "pending");
 }
 
 #[tokio::test]
@@ -387,7 +387,7 @@ async fn upstream_errors_are_whitelisted_and_clamped() {
     e.ctl(
         "fail_next",
         json!({"path": "/v1/approvals", "status": 409, "body": {
-            "code": "not_pending", "message": "m", "state": "denied",
+            "code": "not_pending", "message": "m", "status": "denied",
             "token": "SECRET-TOKEN", "detail": {"x": 1}}}),
     )
     .await;
@@ -396,7 +396,7 @@ async fn upstream_errors_are_whitelisted_and_clamped() {
     let j = body(r).await;
     assert_eq!(
         j,
-        json!({"code": "not_pending", "message": "m", "state": "denied"})
+        json!({"code": "not_pending", "message": "m", "status": "denied"})
     );
 
     e.ctl("fail_next", json!({"path": "/v1/approvals", "status": 429, "code": "slow_down", "message": "later", "retry_after": 3})).await;
