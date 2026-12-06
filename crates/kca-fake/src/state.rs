@@ -248,7 +248,12 @@ impl Approval {
             v["rationale"] = json!(r);
         }
         if let Some(run) = &self.agent_run {
-            v["agent_run"] = run.clone();
+            // Every key of a view is always present: `api_key` is `null` when no key started the run.
+            let mut run = run.clone();
+            if let Some(o) = run.as_object_mut() {
+                o.entry("api_key").or_insert(Value::Null);
+            }
+            v["agent_run"] = run;
             v["parked"] = json!(self.parked);
         }
         if with_arguments && self.state == "pending" {

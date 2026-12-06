@@ -196,3 +196,23 @@ test('delegatedLink accepts exactly #delegated', () => {
     assert.equal(R.delegatedLink(v), false, JSON.stringify(v));
   }
 });
+
+test('an erased user ({id, username: null}) reads "a former user", never "null" or a blank', () => {
+  const gone = { id: 'u', username: null, integration: false };
+  assert.equal(R.userLabel(gone, 'x'), 'a former user');
+  assert.equal(R.userLabel({ id: 'u', username: '' }, 'x'), 'x');
+  assert.equal(R.userLabel(null, 'someone'), 'someone');
+  assert.equal(R.userLabel('bob', 'someone'), 'someone');
+  assert.equal(R.userLabel({ id: 'u', username: 'bo\u202Eb' }, 'x'), 'bo\\u202Eb');
+  assert.equal(R.whoseRequestText({ user: gone, agent_run: { api_key: null, mode: 'background' } }).includes('a former user'), true);
+  assert.equal(R.delegateDecisionText({ status: 'approved', decided_by: gone }), 'decided by a former user');
+  assert.equal(R.delegateDecisionText({ status: 'approved', decided_by: null }), 'decided by a delegate');
+  assert.equal(R.grantRows([{ delegate: gone, scopes: ['approvals_read'], created_at: '2026-12-01T00:00:00.000Z' }], (t) => t, Date.now()).ended.concat([])[0].who, 'a former user');
+  assert.equal(R.personRow({ user: gone, scopes: [] }).name, 'a former user');
+});
+
+test('api_key null and absent read alike', () => {
+  assert.equal(R.apiKeyText({ agent_run: { id: 'r', api_key: null } }), '');
+  assert.equal(R.apiKeyText({ agent_run: { id: 'r' } }), '');
+  assert.equal(R.apiKeyText({ agent_run: { api_key: { id: '0123456789', name: 'ci' } } }), 'ci (key 01234567)');
+});

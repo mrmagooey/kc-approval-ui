@@ -166,7 +166,7 @@
 
   // ---- pending cards -------------------------------------------------------------------------
 
-  const nameOf = (view) => S(view && view.user && view.user.username ? view.user.username : 'someone');
+  const nameOf = (view) => S(R.userLabel(view && view.user, 'someone'));
 
   function updateTab() {
     const n = st.cards.size;
