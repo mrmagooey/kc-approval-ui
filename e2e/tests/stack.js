@@ -49,7 +49,10 @@ function start(procs, cmd, env, re) {
   procs.push(child);
   live.add(child);
   const lines = [];
+  // KCA_E2E_LOG=<file>: every output line of every started process is appended there (opt-in debugging).
+  const logFile = process.env.KCA_E2E_LOG;
   const keep = (l) => {
+    if (logFile) fs.appendFileSync(logFile, `${new Date().toISOString()} [${require('node:path').basename(cmd)}] ${l}\n`);
     lines.push(l);
     if (lines.length > 50) lines.shift();
   };

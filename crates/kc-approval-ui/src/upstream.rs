@@ -14,6 +14,11 @@ use crate::config::Config;
 use crate::secret::SecretString;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an idle pooled connection to the coordinator is kept. The coordinator's admin listener closes a
+/// keep-alive connection that sends no request for 10 s (its header read timeout), and a request written just as
+/// that close arrives fails with "connection closed before message completed" (a 502 on sign-in). Retiring idle
+/// connections well before that leaves no such race; a port-forward in between widens it.
+pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(35);
 /// Upstream bodies larger than this are treated as an unavailable upstream.
 const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -80,13 +85,27 @@ pub struct Upstream {
 }
 
 fn log_err(op: &str, e: reqwest::Error) -> UpstreamError {
-    tracing::warn!(op, error = %e.without_url(), "upstream request failed");
+    // The source chain tells a refused connect from a reset or a half-closed pooled connection.
+    let e = e.without_url();
+    let mut chain = e.to_string();
+    let mut src = std::error::Error::source(&e);
+    while let Some(s) = src {
+        chain.push_str(": ");
+        chain.push_str(&s.to_string());
+        src = s.source();
+    }
+    tracing::warn!(op, error = %chain, connect = e.is_connect(), timeout = e.is_timeout(), "upstream request failed");
     UpstreamError::Unavailable
 }
 
 impl Upstream {
     pub fn new(config: &Config) -> Result<Upstream, String> {
+        Self::with_pool_idle_timeout(config, POOL_IDLE_TIMEOUT)
+    }
+
+    pub fn with_pool_idle_timeout(config: &Config, idle: Duration) -> Result<Upstream, String> {
         let mut b = reqwest::Client::builder()
+            .pool_idle_timeout(idle)
             .connect_timeout(CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
         if let Some(path) = &config.coordinator_ca {
@@ -382,7 +401,7 @@ impl Upstream {
     }
 }
 
-fn error_code(body: &[u8]) -> Option<String> {
+pub fn error_code(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()?
         .get("code")?
