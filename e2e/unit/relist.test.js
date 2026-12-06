@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const L = require('../../crates/kc-approval-ui/ui/relist.js');
 
-const pending = (id) => ({ id, state: 'pending' });
+const pending = (id) => ({ id, status: 'pending' });
 
 test('listAll follows cursors to the end and reports complete', async () => {
   const pages = { null: { items: [pending('a')], next_cursor: 'c1' }, c1: { items: [pending('b')], next_cursor: null } };
@@ -27,7 +27,7 @@ test('a capped list is incomplete and removes nothing', async () => {
 });
 
 test('a complete or snapshot list removes the cards it does not mention', () => {
-  const plan = L.planApply(['a', 'b', 'c'], [pending('b'), { id: 'z', state: 'approved' }], true);
+  const plan = L.planApply(['a', 'b', 'c'], [pending('b'), { id: 'z', status: 'approved' }], true);
   assert.deepEqual(plan.remove, ['a', 'c']);
   assert.deepEqual(plan.upsert, [pending('b')]);
 });

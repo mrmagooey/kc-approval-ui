@@ -1,4 +1,4 @@
-//! Browser-facing error bodies: `{code, message, state?, field?}`.
+//! Browser-facing error bodies: `{code, message, status?, field?}`.
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -13,7 +13,8 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: String,
     pub message: String,
-    pub state: Option<String>,
+    /// The approval's status on a `409 not_pending` (the body key is `status`).
+    pub approval_status: Option<String>,
     pub field: Option<String>,
 }
 
@@ -22,7 +23,7 @@ struct Body {
     code: String,
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    state: Option<String>,
+    status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     field: Option<String>,
 }
@@ -32,7 +33,7 @@ impl From<ApiError> for Body {
         Body {
             code: e.code,
             message: e.message,
-            state: e.state,
+            status: e.approval_status,
             field: e.field,
         }
     }
@@ -44,7 +45,7 @@ impl ApiError {
             status,
             code: code.into(),
             message: message.into(),
-            state: None,
+            approval_status: None,
             field: None,
         }
     }
@@ -124,7 +125,7 @@ impl ApiError {
             message: field("message")
                 .map(|m| m.chars().take(MAX_MESSAGE_CHARS).collect())
                 .unwrap_or_else(|| "request failed".into()),
-            state: field("state"),
+            approval_status: field("status"),
             field: field("field"),
         }
     }
@@ -142,14 +143,14 @@ mod tests {
 
     #[test]
     fn upstream_body_is_whitelisted() {
-        let body = br#"{"code":"not_pending","message":"nope","state":"approved","field":"x",
+        let body = br#"{"code":"not_pending","message":"nope","status":"approved","field":"x",
             "token":"SECRET","detail":{"a":1}}"#;
         let e = ApiError::from_upstream(StatusCode::CONFLICT, body);
         assert_eq!(e.status, StatusCode::CONFLICT);
         let j = serde_json::to_value(&e).unwrap();
         assert_eq!(
             j,
-            serde_json::json!({"code":"not_pending","message":"nope","state":"approved","field":"x"})
+            serde_json::json!({"code":"not_pending","message":"nope","status":"approved","field":"x"})
         );
     }
 
@@ -159,10 +160,10 @@ mod tests {
         let j = serde_json::to_value(&e).unwrap();
         assert_eq!(j["code"], "upstream_error");
         assert!(!j.to_string().contains("secret"));
-        assert!(j.get("state").is_none() && j.get("field").is_none());
-        let e = ApiError::from_upstream(StatusCode::BAD_REQUEST, br#"{"code":5,"state":{"x":1}}"#);
+        assert!(j.get("status").is_none() && j.get("field").is_none());
+        let e = ApiError::from_upstream(StatusCode::BAD_REQUEST, br#"{"code":5,"status":{"x":1}}"#);
         assert_eq!(e.code, "upstream_error");
-        assert_eq!(e.state, None);
+        assert_eq!(e.approval_status, None);
     }
 
     #[test]

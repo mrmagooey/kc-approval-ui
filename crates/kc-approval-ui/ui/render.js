@@ -440,10 +440,20 @@
     return 'Until ' + escapeInvisible(String(fmt ? fmt(expiresAt) : expiresAt));
   }
 
-  // The username of a delegated object's `user` label, escaped; "someone" when there is none.
+  // What is shown for a user whose row is gone: core answers `{id, username: null, integration: false}` for an erased user.
+  const FORMER_USER = 'a former user';
+
+  // A user reference `{id, username, integration}` as a name, escaped. A reference whose `username` is null is an erased user
+  // (FORMER_USER); `fallback` is for no reference at all, one that is not an object, or one without a name.
+  function userLabel(u, fallback) {
+    if (!u || typeof u !== 'object') return fallback;
+    if (typeof u.username === 'string' && u.username) return escapeInvisible(u.username);
+    return u.username === null ? FORMER_USER : fallback;
+  }
+
+  // The username of a delegated object's `user` label, escaped; "someone" when there is none, a former user when erased.
   function targetName(view) {
-    const u = view && view.user;
-    return u && typeof u === 'object' && typeof u.username === 'string' && u.username ? escapeInvisible(u.username) : 'someone';
+    return userLabel(view && view.user, 'someone');
   }
 
   // Whose request a delegate is looking at, so it cannot be taken for one of their own. A direct tool call has no assistant
@@ -457,7 +467,7 @@
   // Why a pending request has no arguments and no buttons, or '' when it can be decided. `scopes` are the grant's scopes for
   // that person (from the people list). With the decide scope the missing piece is a permission the delegate does not hold themself (the tool, an agent profile, credentials, volumes).
   function cannotDecideText(view, scopes) {
-    if (!view || view.state !== 'pending' || view.can_decide === true) return '';
+    if (!view || view.status !== 'pending' || view.can_decide === true) return '';
     return holdsDecide(scopes) ? 'You need every permission this call uses before you can decide.' : 'You can see this request but not decide it.';
   }
 
@@ -466,10 +476,11 @@
   // and "decided by a delegate" when core names nobody (another delegate's decision, or an erased user).
   function delegateDecisionText(view, me) {
     const by = view && view.decided_by;
+    if (by && typeof by === 'object' && by.username === null) return 'decided by ' + FORMER_USER;
     const name = by && typeof by === 'object' && typeof by.username === 'string' && by.username ? by.username : '';
     if (!name) return 'decided by a delegate';
     if (typeof me === 'string' && me !== '' && name === me) return 'Decided by you';
-    const verb = view.state === 'approved' ? 'Approved' : view.state === 'denied' ? 'Declined' : 'Decided';
+    const verb = view.status === 'approved' ? 'Approved' : view.status === 'denied' ? 'Declined' : 'Decided';
     return verb + ' by ' + escapeInvisible(name);
   }
 
@@ -482,7 +493,7 @@
       if (!g || typeof g !== 'object') continue;
       const d = g.delegate && typeof g.delegate === 'object' ? g.delegate : {};
       const row = {
-        who: (typeof d.username === 'string' && d.username ? escapeInvisible(d.username) : 'unknown') + (d.integration === true ? ' (integration)' : ''),
+        who: userLabel(g.delegate, 'unknown') + (d.integration === true ? ' (integration)' : ''),
         can: scopeList(g.scopes),
         reason: typeof g.reason === 'string' ? escapeInvisible(g.reason) : '',
         since: typeof g.created_at === 'string' ? show(g.created_at) : '',
@@ -507,7 +518,7 @@
   function personRow(item, fmt) {
     const u = item && item.user && typeof item.user === 'object' ? item.user : {};
     return {
-      name: typeof u.username === 'string' && u.username ? escapeInvisible(u.username) : 'unknown',
+      name: userLabel(item && item.user, 'unknown'),
       integration: u.integration === true,
       can: scopeList(item && item.scopes),
       until: untilText(item && item.expires_at, fmt),
@@ -569,6 +580,8 @@
     delegateDecisionText,
     grantRows,
     personRow,
+    userLabel,
+    FORMER_USER,
     scopesFor,
     delegatedLink,
     resolutionText,

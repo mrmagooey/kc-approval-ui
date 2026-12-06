@@ -30,7 +30,7 @@ async fn snapshot_then_created_and_resolved() {
     let (second, _) = e.approval("alice", "t2", json!({"b": 2})).await;
     let created = tab.expect("approval.created").await;
     assert_eq!(created["id"], second.as_str());
-    assert_eq!(created["state"], "pending");
+    assert_eq!(created["status"], "pending");
 
     e.ctl(
         "resolve",
@@ -39,7 +39,7 @@ async fn snapshot_then_created_and_resolved() {
     .await;
     let resolved = tab.expect("approval.resolved").await;
     assert_eq!(
-        (resolved["id"].as_str(), resolved["state"].as_str()),
+        (resolved["id"].as_str(), resolved["status"].as_str()),
         (Some(first.as_str()), Some("approved"))
     );
 
@@ -403,7 +403,7 @@ async fn polling_fallback_reports_real_final_states() {
             "approval.resolved" => {
                 resolved.insert(
                     d["id"].as_str().unwrap().to_string(),
-                    d["state"].as_str().unwrap().to_string(),
+                    d["status"].as_str().unwrap().to_string(),
                 );
             }
             other => panic!("unexpected {other}"),

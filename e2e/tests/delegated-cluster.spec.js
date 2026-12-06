@@ -11,7 +11,6 @@ const T = (page, id) => page.getByTestId(id);
 const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 let seq = 0;
 const newMarker = (what) => `deleg-${what}-${Date.now()}-${(seq += 1)}`;
-const TERMINAL = ['completed', 'max_iterations', 'context_exhausted', 'timed_out', 'cancelled', 'failed'];
 
 const contexts = [];
 test.afterEach(async () => {
@@ -50,15 +49,19 @@ async function api(cluster, method, path, body) {
   return { status: r.status, json, text };
 }
 
-async function waitStatus(cluster, path, want) {
+async function waitRun(cluster, path, label, done) {
   let last = null;
   for (let i = 0; i < 240; i++) {
     last = await api(cluster, 'GET', path);
-    if (last.status === 200 && want.includes(last.json.status)) return last.json;
+    if (last.status === 200 && done(last.json)) return last.json;
     await new Promise((r) => setTimeout(r, 500));
   }
-  throw new Error(`${path} never became ${want}: ${last && last.text}`);
+  throw new Error(`${path} never became ${label}: ${last && last.text}`);
 }
+// `want` is a list of statuses.
+const waitStatus = (cluster, path, want) => waitRun(cluster, path, want, (run) => want.includes(run.status));
+// Every run object says itself when it has ended (`terminal`), whatever the final status is.
+const waitTerminal = (cluster, path) => waitRun(cluster, path, 'terminal', (run) => run.terminal === true);
 
 test('a delegate approves the owner\'s direct tool call on "Acting for others", and the owner sees who decided', async ({ browser, cluster }) => {
   const owner = { user: cluster.approvals.user, password: cluster.approvals.password };
@@ -116,13 +119,13 @@ test('a delegate approves the owner\'s direct tool call on "Acting for others", 
     await card.getByTestId('approve').click();
     await expect(card).toHaveCount(0);
     await expect(T(ui, 'toasts')).toContainText(`Approved: ${cluster.tools.gated} for ${owner.user}`);
-    done = await waitStatus(cluster, path, TERMINAL);
+    done = await waitTerminal(cluster, path);
     scan();
   } finally {
     watching = false;
     await watch;
   }
-  expect(done.status).toBe('completed');
+  expect([done.kind, done.status, done.terminal]).toEqual(['tool_call', 'completed', true]);
   expect(done.is_error).toBe(false);
   expect(done.result).toContain(marker);
   expect(Object.values(started).filter((image) => image.includes('tool-http-get'))).toHaveLength(1);

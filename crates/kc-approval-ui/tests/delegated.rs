@@ -162,7 +162,7 @@ async fn strict_input_is_core_s_and_the_bff_never_sends_what_core_refuses() {
     let e = env(Opts::default()).await;
     let (bob, _) = setup(&e, json!(["approvals_decide"])).await;
     let (id, _) = e.approval("alice", "files__delete", json!({"p": 1})).await;
-    // `state=` is the owner route's name: it is not forwarded (so not refused) and filters nothing.
+    // `state=` is the pre-rename name: it is not forwarded (so not refused) and filters nothing.
     let (st, v) = json_get(&e, &bob, "/api/delegated/approvals?state=approved").await;
     assert_eq!((st, v["items"].as_array().map(Vec::len)), (200, Some(1)));
     let (st, v) = json_get(&e, &bob, "/api/delegated/approvals?status=approved").await;
@@ -339,7 +339,7 @@ async fn decision_outcomes_pass_through_and_are_recorded_as_the_delegates() {
     .await;
     assert_eq!(st, 200, "{v}");
     assert_eq!(
-        (v["state"].as_str(), v["resolution"].as_str()),
+        (v["status"].as_str(), v["resolution"].as_str()),
         (Some("approved"), Some("delegate"))
     );
     assert_eq!(v["decided_by"]["username"], "bob");
@@ -351,7 +351,7 @@ async fn decision_outcomes_pass_through_and_are_recorded_as_the_delegates() {
     )
     .await;
     assert_eq!(
-        (st, v["code"].as_str(), v["state"].as_str()),
+        (st, v["code"].as_str(), v["status"].as_str()),
         (409, Some("not_pending"), Some("approved"))
     );
 
@@ -455,7 +455,7 @@ async fn stream_relays_snapshot_created_and_resolved_for_visible_owners_only() {
     assert_eq!(st, 200);
     let resolved = tab.expect("approval.resolved").await;
     assert_eq!(
-        (resolved["id"].clone(), resolved["state"].clone()),
+        (resolved["id"].clone(), resolved["status"].clone()),
         (json!(id), json!("denied"))
     );
     // The delegate who decided sees it; `can_decide` is over.

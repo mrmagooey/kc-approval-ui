@@ -225,6 +225,52 @@ fn no_id_line(fr: &Frame) {
 }
 
 #[tokio::test]
+async fn list_pages_by_cursor_in_list_order() {
+    let (f, a, _b, _c) = setup().await;
+    let mut ts = vec![];
+    for _ in 0..5 {
+        ts.push(turn(&f, json!({"owner": "alice"})).await);
+    }
+    // The oldest turn ends: it moves behind the live ones.
+    ctl(
+        &f,
+        "activity_end_turn",
+        json!({"turn_id": ts[0], "outcome": "completed"}),
+    )
+    .await;
+    let mut seen: Vec<String> = vec![];
+    let mut path = "/v1/activity/turns?limit=2".to_string();
+    let mut pages = 0;
+    loop {
+        let (st, v) = get(&f, &a, &path).await;
+        assert_eq!(st, 200);
+        assert!(v["epoch"].is_string());
+        pages += 1;
+        seen.extend(
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].as_str().unwrap().to_string()),
+        );
+        match v["next_cursor"].as_str() {
+            Some(c) => path = format!("/v1/activity/turns?limit=2&cursor={c}"),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    let want: Vec<String> = [4, 3, 2, 1, 0].iter().map(|i| ts[*i].clone()).collect();
+    assert_eq!(seen, want);
+    let (st, v) = get(&f, &a, "/v1/activity/turns?cursor=%25%25").await;
+    assert_eq!(
+        (st, v["code"].as_str(), v["field"].as_str()),
+        (400, Some("invalid_cursor"), Some("cursor"))
+    );
+    let (st, v) = get(&f, &a, "/v1/activity/turns?limit=500").await;
+    assert_eq!((st, v["items"].as_array().map(Vec::len)), (200, Some(5)));
+}
+
+#[tokio::test]
 async fn list_is_live_first_and_filtered() {
     let (f, a, _b, _c) = setup().await;
     let conv = "11111111-1111-4111-8111-111111111111";
@@ -247,11 +293,16 @@ async fn list_is_live_first_and_filtered() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|i| i["turn_id"].as_str().unwrap())
+        .map(|i| i["id"].as_str().unwrap())
         .collect();
     // Live first (newest first), then the ended one.
     assert_eq!(ids, [t2.as_str(), t1.as_str(), t3.as_str()]);
-    assert_eq!(v["items"][2]["state"], "ended");
+    assert_eq!(v["items"][2]["status"], "ended");
+    assert!(v["items"][2].get("state").is_none() && v["items"][2].get("turn_id").is_none());
+    assert_eq!(v["items"][0]["user"]["username"], "alice");
+    assert_eq!(v["items"][0]["user"]["integration"], false);
+    assert!(v["items"][0]["user"]["id"].is_string() && v["items"][0].get("owner").is_none());
+    assert!(v["next_cursor"].is_null());
     assert_eq!(v["items"][2]["outcome"], "completed");
     assert_eq!(v["items"][0]["level"], "detail");
 
@@ -260,15 +311,16 @@ async fn list_is_live_first_and_filtered() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|i| i["turn_id"].as_str().unwrap())
+        .map(|i| i["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, [t1.as_str(), t3.as_str()]);
 
     let (_, v) = get(&f, &a, "/v1/activity/turns?limit=1").await;
     assert_eq!(v["items"].as_array().unwrap().len(), 1);
-    assert_eq!(v["items"][0]["turn_id"], t2);
+    assert_eq!(v["items"][0]["id"], t2);
+    assert!(v["next_cursor"].is_string());
 
-    for bad in ["0", "101"] {
+    for bad in ["0", "501"] {
         let (st, v) = get(&f, &a, &format!("/v1/activity/turns?limit={bad}")).await;
         assert_eq!(st, 400, "{bad}");
         assert_eq!(v["code"], "invalid_limit");
@@ -349,7 +401,7 @@ async fn get_returns_ordered_events_with_epoch_ids() {
         .collect();
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
     assert_eq!(evs[0]["kind"], "turn.started");
-    assert_eq!(evs[0]["turn"]["turn_id"], t);
+    assert_eq!(evs[0]["turn"]["id"], t);
     // turn.started carries the summary as it was at creation; the GET summary is current.
     assert_eq!(evs[0]["turn"]["model_calls"], 0);
     assert_eq!(evs[0]["turn"]["open_tools"], 0);
@@ -369,7 +421,7 @@ async fn get_returns_ordered_events_with_epoch_ids() {
     publish(
         &f,
         &t,
-        json!({"kind": "approval.resolved", "tool": "files__write", "state": "approved", "resolution": "channel"}),
+        json!({"kind": "approval.resolved", "tool": "files__write", "status": "approved", "resolution": "channel"}),
     )
     .await;
     let (_, v) = get(&f, &a, &format!("/v1/activity/turns/{t}")).await;
@@ -507,7 +559,7 @@ async fn stream_snapshot_replay_reset_cases() {
     no_id_line(&fr);
     let d = json_of(&fr.data);
     assert_eq!(d["epoch"], epoch);
-    assert_eq!(d["items"][0]["turn_id"], t);
+    assert_eq!(d["items"][0]["id"], t);
     // A live event follows with an id: line.
     publish(
         &f,
@@ -778,7 +830,7 @@ async fn conversation_kind_and_unowned_turns() {
     .await;
     let (st, v) = get(&f, &a, &format!("/v1/activity/turns/{t3}")).await;
     assert_eq!(st, 200);
-    assert!(v["turn"]["owner"].is_null());
+    assert!(v["turn"]["user"].is_null());
 }
 
 #[tokio::test]
@@ -902,5 +954,5 @@ async fn ended_turn_accepts_only_late_task_approval_and_open_tool_events() {
             "task.settled"
         ]
     );
-    assert_eq!(v["turn"]["state"], "ended");
+    assert_eq!(v["turn"]["status"], "ended");
 }

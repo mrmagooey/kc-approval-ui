@@ -861,7 +861,7 @@ test('ended_turn_with_open_approval_takes_approval_resolved', async ({ page, sta
   await openTurn(page, id);
   await expect(rowText(page, 'waiting for approval: files__delete')).toBeVisible();
   await expect(T(page, 'activity-conn')).toHaveText('live');
-  await pub(stack, id, { kind: 'approval.resolved', approval_id: ap, tool: 'files__delete', state: 'approved' });
+  await pub(stack, id, { kind: 'approval.resolved', approval_id: ap, tool: 'files__delete', status: 'approved' });
   await expect(rowText(page, 'approval approved: files__delete')).toBeVisible();
   await expect(rowText(page, 'waiting for approval')).toHaveCount(0);
 });
@@ -891,7 +891,7 @@ test('failed_turn_with_pending_approval_keeps_its_stream_and_takes_a_late_resolu
   await expect(rowText(page, 'waiting for approval')).toHaveCount(0);
   await sleep(500);
   await expect.poll(async () => (await stack.controlGet('/control/activity_stream_count')).count).toBe(1);
-  await pub(stack, id, { kind: 'approval.resolved', approval_id: ap, tool: 'files__delete', state: 'denied' });
+  await pub(stack, id, { kind: 'approval.resolved', approval_id: ap, tool: 'files__delete', status: 'denied' });
   await expect(rowText(page, 'files__delete').filter({ hasText: /denied|declined|rejected/ })).toBeVisible();
   await expect.poll(async () => (await stack.controlGet('/control/activity_stream_count')).count).toBe(0);
 });

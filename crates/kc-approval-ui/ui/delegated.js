@@ -166,7 +166,7 @@
 
   // ---- pending cards -------------------------------------------------------------------------
 
-  const nameOf = (view) => S(view && view.user && view.user.username ? view.user.username : 'someone');
+  const nameOf = (view) => S(R.userLabel(view && view.user, 'someone'));
 
   function updateTab() {
     const n = st.cards.size;
@@ -340,7 +340,7 @@
   }
 
   function upsert(view) {
-    if (!view || view.state !== 'pending' || typeof view.id !== 'string') return;
+    if (!view || view.status !== 'pending' || typeof view.id !== 'string') return;
     const have = st.cards.get(view.id);
     if (have) {
       const incoming = view.arguments_sha256;
@@ -448,8 +448,8 @@
     if (r.status === 404) return removeCard(card.id, COPY.gone);
     if (r.status !== 200) return detailFailed(card, 'Could not load the arguments (' + (r.body.message || r.status) + ').');
     const p = R.parseApproval(r.text);
-    if (!p.ok || typeof p.meta.state !== 'string') return detailFailed(card, 'Could not read the arguments (invalid response).');
-    if (p.meta.state !== 'pending') return removeCard(card.id, 'Already ' + S(p.meta.state) + ': ' + S(card.view.tool));
+    if (!p.ok || typeof p.meta.status !== 'string') return detailFailed(card, 'Could not read the arguments (invalid response).');
+    if (p.meta.status !== 'pending') return removeCard(card.id, 'Already ' + S(p.meta.status) + ': ' + S(card.view.tool));
     if (p.meta.can_decide !== true) {
       // The grant or the user's tool permission changed: the card turns read-only, with its explanation.
       card.detail = null;
@@ -512,7 +512,7 @@
   function lateOutcome(card, decision, r) {
     const what = S(card.view.tool) + ' for ' + nameOf(card.view);
     const code = r.body && r.body.code;
-    if (r.status === 200) return kit().cap(S(r.body.state || decision)) + ': ' + what;
+    if (r.status === 200) return kit().cap(S(r.body.status || decision)) + ': ' + what;
     if (r.status === 202) return 'Decision sent, waiting for confirmation: ' + what;
     if (r.status === 409 && code === 'not_pending') return COPY.decided;
     if (r.status === 404) return COPY.gone;
@@ -541,7 +541,7 @@
     const code = r.body && r.body.code;
     const tool = S(card.view.tool);
     if (r.status === 200) {
-      removeCard(card.id, kit().cap(S(r.body.state || decision)) + ': ' + tool + ' for ' + nameOf(card.view));
+      removeCard(card.id, kit().cap(S(r.body.status || decision)) + ': ' + tool + ' for ' + nameOf(card.view));
       if (st.shown) loadHistory();
     } else if (r.status === 202) {
       waitForResolve(card, 'Recorded, waiting for confirmation...');
@@ -603,7 +603,7 @@
 
   function onResolved(view) {
     const card = view && st.cards.get(view.id);
-    if (card) removeCard(view.id, kit().cap(S(view.state)) + ': ' + S(card.view.tool) + ' for ' + nameOf(card.view));
+    if (card) removeCard(view.id, kit().cap(S(view.status)) + ': ' + S(card.view.tool) + ' for ' + nameOf(card.view));
     if (st.shown) loadHistory();
   }
 
@@ -696,10 +696,10 @@
   function historyRow(v) {
     const li = tid(el('li'), 'delegated-history-item');
     const name = nameOf(v);
-    li.dataset.state = String(v.state).replace(/[^a-z_]/g, '');
+    li.dataset.state = String(v.status).replace(/[^a-z_]/g, '');
     const left = el('span', null, S(v.tool) + ' for ' + name);
-    const badge = tid(el('span', 'badge', S(v.state)), 'delegated-history-state');
-    badge.dataset.state = String(v.state).replace(/[^a-z_]/g, '');
+    const badge = tid(el('span', 'badge', S(v.status)), 'delegated-history-state');
+    badge.dataset.state = String(v.status).replace(/[^a-z_]/g, '');
     const bits = [];
     const by = v.resolution === 'delegate' ? R.delegateDecisionText(v, st.hooks.me) : R.resolutionText(v.resolution);
     if (by) bits.push(by);
@@ -740,7 +740,7 @@
     const at = (v) => Date.parse(v.created_at) || 0;
     const items = rs
       .flatMap((r) => r.body.items)
-      .filter((v) => v && typeof v === 'object' && v.state !== 'pending')
+      .filter((v) => v && typeof v === 'object' && v.status !== 'pending')
       .sort((a, b) => at(b) - at(a) || String(b.id).localeCompare(String(a.id)))
       .slice(0, HISTORY_LIMIT);
     const rows = items.map(historyRow);

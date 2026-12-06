@@ -83,19 +83,6 @@ fn ms(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/// Rewrites the instants of an approval object into the format of these routes.
-fn stamp(v: &mut Value) {
-    for k in ["created_at", "expires_at", "decided_at"] {
-        let t = v[k]
-            .as_str()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| ms(t.with_timezone(&Utc)));
-        if let Some(t) = t {
-            v[k] = json!(t);
-        }
-    }
-}
-
 /// `limit` (1..=500, default 100) of a strict query.
 fn limit_of(q: &[(String, String)]) -> Result<usize, Response> {
     limit_param(q, 100, 500)
@@ -171,7 +158,6 @@ fn project(g: &Inner, delegate: Uuid, a: &Approval, grant: &Grant) -> Value {
         .filter(|d| d["id"] == json!(delegate))
         .cloned();
     v["decided_by"] = mine.unwrap_or(Value::Null);
-    stamp(&mut v);
     v["user"] = label(g, grant);
     v["can_decide"] = json!(false);
     if a.state == "pending" && grant.has("approvals_decide") && tool_ok(g, delegate, &a.tool) {
@@ -543,7 +529,7 @@ pub async fn decide(
             StatusCode::CONFLICT,
             "not_pending",
             "the approval is no longer pending",
-            json!({"state": a.state}),
+            json!({"status": a.state}),
         );
     }
     if a.digest != b.arguments_sha256 {

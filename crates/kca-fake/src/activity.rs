@@ -12,6 +12,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
@@ -137,8 +139,23 @@ fn visible(g: &Inner, me: Uuid, only: Option<Uuid>) -> Vec<(&ActTurn, &str)> {
         .filter(|t| only.is_none_or(|o| t.id == o))
         .filter_map(|t| level_of(t, me).map(|l| (t, l)))
         .collect();
-    v.sort_by_key(|(t, _)| t.summary["state"] != "running");
+    v.sort_by_key(|(t, _)| order_key(t));
     v
+}
+
+/// The keyset position of a turn in the list order (live first, then newest first, then id), as core's `order_key`.
+fn order_key(t: &ActTurn) -> Vec<String> {
+    vec![
+        u8::from(t.summary["status"] != "running").to_string(),
+        format!("{:020}", u64::MAX - t.ord),
+        t.id.to_string(),
+    ]
+}
+
+fn decode_cursor(c: &str) -> Option<Vec<String>> {
+    let bytes = URL_SAFE_NO_PAD.decode(c).ok()?;
+    let parts: Vec<String> = serde_json::from_slice(&bytes).ok()?;
+    (parts.len() == 3).then_some(parts)
 }
 
 pub async fn list(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
@@ -150,11 +167,11 @@ pub async fn list(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> Res
         Ok(me) => me,
         Err(r) => return r,
     };
-    let q = match strict_query(q.as_deref(), &["limit", "conversation"]) {
+    let q = match strict_query(q.as_deref(), &["limit", "conversation", "cursor"]) {
         Ok(q) => q,
         Err(r) => return r,
     };
-    let limit = match limit_param(&q, 50, 100) {
+    let limit = match limit_param(&q, 100, 500) {
         Ok(n) => n,
         Err(r) => return r,
     };
@@ -171,16 +188,27 @@ pub async fn list(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> Res
             }
         },
     };
-    let items: Vec<Value> = visible(&g, me, None)
+    let after = match param(&q, "cursor").map(decode_cursor) {
+        None => None,
+        Some(Some(k)) => Some(k),
+        Some(None) => return bad("invalid_cursor", "the cursor is not valid", "cursor"),
+    };
+    let mut rows: Vec<(&ActTurn, &str)> = visible(&g, me, None)
         .into_iter()
         .filter(|(t, _)| {
             conv.as_ref()
                 .is_none_or(|c| t.summary["conversation_id"] == *c)
         })
-        .take(limit)
-        .map(|(t, l)| project_summary(t, l))
+        .filter(|(t, _)| after.as_ref().is_none_or(|a| order_key(t) > *a))
         .collect();
-    Json(json!({"epoch": g.activity.epoch, "items": items})).into_response()
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    let next = more
+        .then(|| rows.last())
+        .flatten()
+        .map(|(t, _)| URL_SAFE_NO_PAD.encode(json!(order_key(t)).to_string()));
+    let items: Vec<Value> = rows.iter().map(|(t, l)| project_summary(t, l)).collect();
+    Json(json!({"epoch": g.activity.epoch, "items": items, "next_cursor": next})).into_response()
 }
 
 pub async fn get_one(
@@ -239,7 +267,7 @@ pub fn publish_locked(
     // Core erratum E8: an ended turn still in retention accepts only task.settled, approval.resolved and
     // tool.finished for a call still open in it; every other kind is dropped. (`turn.ended` itself is
     // published after the summary flips, so the first one passes.)
-    if t.summary["state"] == "ended"
+    if t.summary["status"] == "ended"
         && !(kind == "turn.ended" && !has_kind(&t.events, "turn.ended"))
     {
         let open_call = |call: Option<&str>| {

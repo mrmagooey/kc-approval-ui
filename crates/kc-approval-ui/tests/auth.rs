@@ -108,7 +108,7 @@ impl Env {
         let v = self
             .ctl("add_user", json!({"username": name, "password": pw}))
             .await;
-        v["user_id"].as_str().unwrap().parse().unwrap()
+        v["id"].as_str().unwrap().parse().unwrap()
     }
 
     async fn logout_count(&self) -> u64 {
@@ -480,7 +480,7 @@ async fn oidc_env() -> (Env, Uuid) {
     .await;
     let v = e.ctl("add_user", json!({"sub": "carol-sub"})).await;
     e.ctl("idp", json!({"default_sub": "carol-sub"})).await;
-    let uid = v["user_id"].as_str().unwrap().parse().unwrap();
+    let uid = v["id"].as_str().unwrap().parse().unwrap();
     (e, uid)
 }
 

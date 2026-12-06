@@ -4,10 +4,10 @@ const B = require('../../crates/kc-approval-ui/ui/activity-board.js');
 
 const T0 = Date.parse('2026-11-27T10:00:00.000Z');
 const summary = (o = {}) => ({
-  turn_id: '11111111-1111-4111-8111-111111111111',
+  id: '11111111-1111-4111-8111-111111111111',
   kind: 'inbound', parent_turn_id: null, run: null,
   channel_instance: 'sig', conversation_id: 'c1', conversation_ref: 'ref', conversation_kind: 'direct',
-  owner: 'alice', model: 'claude-x', state: 'running', outcome: null, started_at: '2026-11-27T10:00:00.000Z',
+  user: { id: '22222222-2222-4222-8222-222222222222', username: 'alice', integration: false }, model: 'claude-x', status: 'running', outcome: null, started_at: '2026-11-27T10:00:00.000Z',
   ended_at: null, model_calls: 0, input_tokens: 0, output_tokens: 0, context_window_tokens: 200000,
   last_input_tokens: null, open_tools: 0, pending_approvals: 0, dropped: false, level: 'detail', ...o,
 });
@@ -144,18 +144,18 @@ test('approval_pending_resolved_by_id_and_by_oldest_same_tool', () => {
   assert.equal(p1.expiresAt, Date.parse('2026-11-27T11:00:00.000Z'));
   assert.equal(b.parked, true); // any open parked wait parks the board
   assert.equal(p3.approvalId, undefined);
-  B.apply(b, ev('approval.resolved', { tool: 'x__y', state: 'approved', resolution: 'user', approval_id: 'ap-2' }, 4));
+  B.apply(b, ev('approval.resolved', { tool: 'x__y', status: 'approved', resolution: 'user', approval_id: 'ap-2' }, 4));
   assert.equal(p2.status, 'ok');
   assert.equal(p1.status, 'wait');
   // no id: oldest waiting with same tool
-  B.apply(b, ev('approval.resolved', { tool: 'x__y', state: 'denied', resolution: 'user' }, 5));
+  B.apply(b, ev('approval.resolved', { tool: 'x__y', status: 'denied', resolution: 'user' }, 5));
   assert.equal(p1.status, 'block');
   assert.equal(p3.status, 'wait');
-  B.apply(b, ev('approval.resolved', { tool: 'x__y', state: 'expired', resolution: 'timeout' }, 6));
+  B.apply(b, ev('approval.resolved', { tool: 'x__y', status: 'expired', resolution: 'timeout' }, 6));
   assert.equal(p3.status, 'block');
   assert.deepEqual(b.faults, {});
   // a resolved with a different tool matches nothing waiting
-  const o = run([ev('approval.pending', { tool: 'a__b', parked: false }, 1), ev('approval.resolved', { tool: 'c__d', state: 'approved' }, 2)]);
+  const o = run([ev('approval.pending', { tool: 'a__b', parked: false }, 1), ev('approval.resolved', { tool: 'c__d', status: 'approved' }, 2)]);
   assert.equal(o.entries.find((e) => e.status === 'wait').tool, 'a__b');
 });
 
@@ -243,7 +243,7 @@ test('turn_ended_closes_open_entries_without_fault', () => {
   const done = b.entries.find((e) => e.mark === 'done');
   assert.equal(done.station, 'you');
   assert.equal(done.status, 'ok');
-  assert.equal(b.turn.state, 'ended');
+  assert.equal(b.turn.status, 'ended');
   assert.equal(b.turn.outcome, 'completed');
   assert.equal(b.turn.model_calls, 3);
   for (const out of ['failed', 'refused', 'timed_out']) {
@@ -341,9 +341,9 @@ test('strings_clipped_at_the_board_boundary', () => {
 test('fault_counts_exclude_approval_rows', () => {
   const b = run([
     ev('approval.pending', { tool: 'x__y' }, 1),
-    ev('approval.resolved', { tool: 'x__y', state: 'denied' }, 2),
+    ev('approval.resolved', { tool: 'x__y', status: 'denied' }, 2),
     ev('approval.pending', { tool: 'x__y' }, 3),
-    ev('approval.resolved', { tool: 'x__y', state: 'expired' }, 4),
+    ev('approval.resolved', { tool: 'x__y', status: 'expired' }, 4),
   ]);
   assert.deepEqual(b.faults, {});
   assert.equal(b.entries.filter((e) => e.status === 'block').length, 2);
@@ -355,7 +355,7 @@ const script = () => [
   ev('model.finished', { model_call: 1, input_tokens: 1000, output_tokens: 5 }, 3),
   ev('tool.started', { call_id: 'c1', tool: 'kubeclaw/sandbox_exec', arguments_json: '{}' }, 4),
   ev('approval.pending', { tool: 'kubeclaw/sandbox_exec', approval_id: 'ap1', parked: false }, 5),
-  ev('approval.resolved', { tool: 'kubeclaw/sandbox_exec', approval_id: 'ap1', state: 'approved' }, 6),
+  ev('approval.resolved', { tool: 'kubeclaw/sandbox_exec', approval_id: 'ap1', status: 'approved' }, 6),
   ev('tool.finished', { call_id: 'c1', tool: 'kubeclaw/sandbox_exec', ok: true, refused_by: null, result_text: 'ok' }, 7),
   ev('run.started', { run: { id: RID, profile: 'p', mode: 'background' }, run_id: RID }, 8),
   ev('model.started', { model_call: 1, model: 'x', run_id: RID }, 9),
@@ -430,30 +430,30 @@ test('parse_id_and_newer_than', () => {
   assert.equal(B.newerThan('junk', 'a-1'), false);
 });
 
-const sum = (id, o = {}) => summary({ turn_id: id, ...o });
+const sum = (id, o = {}) => summary({ id, ...o });
 
 test('group_turns_orders_live_first_and_nests_only_listed_parents', () => {
   const items = [
-    sum('t-old', { conversation_ref: 'A', started_at: '2026-11-27T09:00:00.000Z', state: 'ended' }),
+    sum('t-old', { conversation_ref: 'A', started_at: '2026-11-27T09:00:00.000Z', status: 'ended' }),
     sum('t-live', { conversation_ref: 'B', started_at: '2026-11-27T09:30:00.000Z' }),
-    sum('t-new-ended', { conversation_ref: 'C', started_at: '2026-11-27T09:59:00.000Z', state: 'ended' }),
-    sum('t-child', { conversation_ref: 'B', parent_turn_id: 't-live', kind: 'agent_run', started_at: '2026-11-27T09:40:00.000Z', state: 'ended' }),
+    sum('t-new-ended', { conversation_ref: 'C', started_at: '2026-11-27T09:59:00.000Z', status: 'ended' }),
+    sum('t-child', { conversation_ref: 'B', parent_turn_id: 't-live', kind: 'agent_run', started_at: '2026-11-27T09:40:00.000Z', status: 'ended' }),
     sum('t-live2', { conversation_ref: 'B', started_at: '2026-11-27T09:45:00.000Z' }),
-    sum('t-orphan', { conversation_ref: 'D', parent_turn_id: 'missing', kind: 'agent_run', started_at: '2026-11-27T09:50:00.000Z', state: 'ended' }),
-    sum('t-xchild', { conversation_ref: 'A', parent_turn_id: 't-live', kind: 'agent_run', started_at: '2026-11-27T09:41:00.000Z', state: 'ended' }),
+    sum('t-orphan', { conversation_ref: 'D', parent_turn_id: 'missing', kind: 'agent_run', started_at: '2026-11-27T09:50:00.000Z', status: 'ended' }),
+    sum('t-xchild', { conversation_ref: 'A', parent_turn_id: 't-live', kind: 'agent_run', started_at: '2026-11-27T09:41:00.000Z', status: 'ended' }),
   ];
   const g = B.groupTurns(items);
   assert.deepEqual(g.map((x) => x.conversation_ref), ['B', 'C', 'D', 'A']);
   assert.deepEqual(
-    g[0].turns.map((t) => [t.turn.turn_id, t.depth]),
+    g[0].turns.map((t) => [t.turn.id, t.depth]),
     [['t-live2', 0], ['t-live', 0], ['t-xchild', 1], ['t-child', 1]],
   );
   assert.equal(g[0].channel_instance, 'sig');
   assert.equal(g[0].conversation_kind, 'direct');
   // orphan: own group, standalone depth 0
-  assert.deepEqual(g[2].turns.map((t) => [t.turn.turn_id, t.depth]), [['t-orphan', 0]]);
+  assert.deepEqual(g[2].turns.map((t) => [t.turn.id, t.depth]), [['t-orphan', 0]]);
   // A holds only its own root; the cross-conversation child lives under its parent
-  assert.deepEqual(g[3].turns.map((t) => t.turn.turn_id), ['t-old']);
+  assert.deepEqual(g[3].turns.map((t) => t.turn.id), ['t-old']);
   // a parent cycle does not hang or lose turns
   const cyc = B.groupTurns([sum('a', { parent_turn_id: 'b' }), sum('b', { parent_turn_id: 'a' })]);
   assert.equal(cyc.reduce((n, x) => n + x.turns.length, 0), 2);
@@ -485,7 +485,7 @@ test('list_events_adjust_summaries', () => {
   items = B.applyListEvent(items, { kind: 'model.finished', turn_id: 'other' });
   assert.equal(items[0].model_calls, 1);
   items = B.applyListEvent(items, { kind: 'turn.ended', ...tid, outcome: 'failed', ended_at: '2026-11-27T10:05:00.000Z' });
-  assert.equal(items[0].state, 'ended');
+  assert.equal(items[0].status, 'ended');
   assert.equal(items[0].outcome, 'failed');
   assert.equal(items[0].ended_at, '2026-11-27T10:05:00.000Z');
   // started again with the same id replaces, a second turn is added
@@ -494,7 +494,7 @@ test('list_events_adjust_summaries', () => {
   items = B.applyListEvent(items, { kind: 'turn.started', ...tid, turn: summary() });
   assert.equal(items.length, 2);
   items = B.applyListEvent(items, { kind: 'turn.evicted', turn_id: 'z' });
-  assert.deepEqual(items.map((i) => i.turn_id), [id]);
+  assert.deepEqual(items.map((i) => i.id), [id]);
   // junk
   assert.equal(B.applyListEvent(items, null).length, 1);
   assert.equal(B.applyListEvent(items, { kind: 'turn.started', turn: 5 }).length, 1);
@@ -552,9 +552,9 @@ test('parked_clears_when_the_parked_approval_resolves', () => {
     ev('approval.pending', { tool: 'x__z', parked: false, approval_id: 'ap-2' }, 2),
   ]);
   assert.equal(b.parked, true);
-  B.apply(b, ev('approval.resolved', { tool: 'x__z', state: 'approved', approval_id: 'ap-2' }, 3));
+  B.apply(b, ev('approval.resolved', { tool: 'x__z', status: 'approved', approval_id: 'ap-2' }, 3));
   assert.equal(b.parked, true);
-  B.apply(b, ev('approval.resolved', { tool: 'x__y', state: 'denied', approval_id: 'ap-1' }, 4));
+  B.apply(b, ev('approval.resolved', { tool: 'x__y', status: 'denied', approval_id: 'ap-1' }, 4));
   assert.equal(b.parked, false);
 });
 
@@ -601,8 +601,8 @@ test('turn_ended_not_completed_closes_waiting_approvals_without_fault', () => {
 });
 
 test('list_turn_ended_zeroes_open_tools', () => {
-  let items = B.applyListEvent([], { kind: 'turn.started', turn_id: summary().turn_id, turn: summary({ open_tools: 3 }) });
-  items = B.applyListEvent(items, { kind: 'turn.ended', turn_id: summary().turn_id, outcome: 'failed' });
+  let items = B.applyListEvent([], { kind: 'turn.started', turn_id: summary().id, turn: summary({ open_tools: 3 }) });
+  items = B.applyListEvent(items, { kind: 'turn.ended', turn_id: summary().id, outcome: 'failed' });
   assert.equal(items[0].open_tools, 0);
 });
 
@@ -620,7 +620,7 @@ test('model_events_without_model_call_are_not_lost', () => {
 test('approval_resolved_keeps_the_state_word', () => {
   const b = run([
     ev('approval.pending', { tool: 'x__y', approval_id: 'ap-1' }, 1),
-    ev('approval.resolved', { tool: 'x__y', approval_id: 'ap-1', state: 'expired' }, 2),
+    ev('approval.resolved', { tool: 'x__y', approval_id: 'ap-1', status: 'expired' }, 2),
   ]);
   assert.equal(byId(b, 'a:ap-1').state, 'expired');
 });
@@ -636,20 +636,20 @@ test('late_task_settled_after_turn_ended_shows_the_outcome', () => {
   assert.equal(e.status, 'err');
   assert.equal(e.taskStatus, 'failed');
   assert.equal(e.endedAt, T0 + 3000);
-  assert.equal(b.turn.state, 'ended');
+  assert.equal(b.turn.status, 'ended');
   assert.equal(b.outcome, 'completed');
 });
 
 test('late_approval_resolved_after_turn_ended_updates_the_entry', () => {
   // completed: the wait stays open, the decision closes it
   const c = run([ev('approval.pending', { tool: 'x__y', approval_id: 'ap-1' }, 1), ev('turn.ended', { outcome: 'completed' }, 2)]);
-  B.apply(c, ev('approval.resolved', { tool: 'x__y', approval_id: 'ap-1', state: 'approved' }, 3));
+  B.apply(c, ev('approval.resolved', { tool: 'x__y', approval_id: 'ap-1', status: 'approved' }, 3));
   assert.equal(c.entries.filter((e) => e.kind === 'approval').length, 1);
   assert.equal(byId(c, 'a:ap-1').status, 'ok');
   assert.equal(byId(c, 'a:ap-1').state, 'approved');
   // failed: the wait was closed by turn.ended; the late decision still lands on the same entry
   const f = run([ev('approval.pending', { tool: 'x__y', approval_id: 'ap-1' }, 1), ev('turn.ended', { outcome: 'failed' }, 2)]);
-  B.apply(f, ev('approval.resolved', { tool: 'x__y', approval_id: 'ap-1', state: 'approved' }, 3));
+  B.apply(f, ev('approval.resolved', { tool: 'x__y', approval_id: 'ap-1', status: 'approved' }, 3));
   assert.equal(f.entries.filter((e) => e.kind === 'approval').length, 1);
   assert.equal(byId(f, 'a:ap-1').status, 'ok');
   assert.equal(byId(f, 'a:ap-1').state, 'approved');
@@ -681,8 +681,8 @@ test('other_kinds_after_turn_ended_do_not_change_the_board', () => {
 });
 
 test('needsLive: running turns, and ended turns with work still open', () => {
-  const mk = (evs, state = 'running') => {
-    const b = B.createBoard(summary({ state }));
+  const mk = (evs, status = 'running') => {
+    const b = B.createBoard(summary({ status }));
     B.ingest(b, evs);
     return b;
   };
@@ -690,7 +690,7 @@ test('needsLive: running turns, and ended turns with work still open', () => {
   const ended = (extra) => mk([...extra, ev('turn.ended', { outcome: 'completed' }, 9)]).turn && (() => {
     const b = mk(extra);
     B.apply(b, ev('turn.ended', { outcome: 'completed', ended_at: '2026-11-27T10:00:09.000Z' }, 20));
-    b.turn.state = 'ended';
+    b.turn.status = 'ended';
     return b;
   })();
   assert.equal(B.needsLive(ended([ev('task.started', { task_id: 'k1', source: 'agent', tool: 'kubeclaw/run_agent' }, 1)])), true);
@@ -701,36 +701,36 @@ test('needsLive: running turns, and ended turns with work still open', () => {
 });
 
 test('needsLive: a failed turn keeps listening for its pending approval until the late resolution (E8)', () => {
-  const b = B.createBoard(summary({ state: 'running' }));
+  const b = B.createBoard(summary({ status: 'running' }));
   const ap = '11111111-1111-4111-8111-111111111111';
   B.ingest(b, [ev('approval.pending', { approval_id: ap, tool: 'x__y' }, 1)]);
   B.apply(b, ev('turn.ended', { outcome: 'failed' }, 2));
-  b.turn.state = 'ended';
+  b.turn.status = 'ended';
   assert.equal(b.entries.find((e) => e.kind === 'approval').status, 'block');
   assert.equal(B.needsLive(b), true);
-  assert.equal(B.apply(b, ev('approval.resolved', { approval_id: ap, tool: 'x__y', state: 'denied' }, 3)), 'applied');
+  assert.equal(B.apply(b, ev('approval.resolved', { approval_id: ap, tool: 'x__y', status: 'denied' }, 3)), 'applied');
   assert.equal(B.needsLive(b), false);
 });
 
 test('needsLive: a tool whose name ends with the no-result note is not pinned by its name', () => {
-  const b = B.createBoard(summary({ state: 'running' }));
+  const b = B.createBoard(summary({ status: 'running' }));
   B.ingest(b, [
     ev('tool.started', { call_id: 'c1', tool: 'odd (no result recorded)' }, 1),
     ev('tool.finished', { call_id: 'c1', tool: 'odd (no result recorded)', ok: true }, 2),
   ]);
   B.apply(b, ev('turn.ended', { outcome: 'completed' }, 3));
-  b.turn.state = 'ended';
+  b.turn.status = 'ended';
   assert.equal(B.needsLive(b), false);
   assert.equal(B.apply(b, ev('tool.finished', { call_id: 'c1', tool: 'x', ok: true }, 4)), 'duplicate');
 });
 
 test('applyListEvent ignores non-object items', () => {
-  const out = B.applyListEvent([null, 3, { turn_id: 't1', state: 'running' }], { kind: 'tool.started', turn_id: 't1' });
+  const out = B.applyListEvent([null, 3, { id: 't1', status: 'running' }], { kind: 'tool.started', turn_id: 't1' });
   assert.equal(out.length, 1);
 });
 
 test('a GET of an ended turn replays its whole history: the end guard starts at turn.ended itself', () => {
-  const s = summary({ state: 'ended', outcome: 'completed', ended_at: '2026-11-27T10:00:09.000Z' });
+  const s = summary({ status: 'ended', outcome: 'completed', ended_at: '2026-11-27T10:00:09.000Z' });
   const events = [
     ev('turn.started', { turn: summary() }, 1),
     ev('tool.started', { call_id: 'c1', tool: 'http_get' }, 2),

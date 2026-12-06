@@ -256,7 +256,7 @@ test('someone else deciding first is a plain message, and the card goes', async 
     status: 409,
     code: 'not_pending',
     message: 'the approval is no longer pending',
-    body: { code: 'not_pending', message: 'the approval is no longer pending', state: 'approved' },
+    body: { code: 'not_pending', message: 'the approval is no longer pending', status: 'approved' },
   });
   await card(page, a.id).getByTestId('approve').click();
   await expect(cards(page)).toHaveCount(0);

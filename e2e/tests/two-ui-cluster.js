@@ -172,7 +172,7 @@ async function startCluster() {
   const admin = (args, input) =>
     run(adminBin, ['--url', undo.adminUrl, ...args], { input: input === undefined ? '' : input, env: { ...process.env, KUBECLAW_ADMIN_TOKEN: undo.token } });
   // The CLI prints a refusal as `<message> (<code>, field: <x>)`, and a 404 as `not found: <message> ...` (kubeclaw-admin `server_error`);
-  // the teardown tolerance below matches on the message text, which core did not change. `logout` is `DELETE /v1/session` now.
+  // the teardown tolerance below matches on the message text (a delete of a tool that is gone is `204` now, not `404`: the tolerance stays for older cores). `logout` is `DELETE /v1/session` now.
   const stop = () => {
     const failed = [];
     for (const name of undo.tools) {

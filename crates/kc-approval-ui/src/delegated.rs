@@ -75,7 +75,7 @@ fn filtered_query(raw: Option<&str>, keys: &[&str]) -> String {
     out.finish()
 }
 
-/// The approvals list: `user`, `status`, `limit` and `cursor` reach upstream (`state` is not a parameter of the delegated list).
+/// The approvals list: `user`, `status`, `limit` and `cursor` reach upstream (`state` was the old name and is no longer a parameter).
 pub(crate) fn list_query(raw: Option<&str>) -> String {
     filtered_query(raw, &["user", "status", "limit", "cursor"])
 }
@@ -185,7 +185,7 @@ mod tests {
     fn list_query_keeps_only_known_keys_once_and_reencodes() {
         assert_eq!(list_query(None), "");
         assert_eq!(list_query(Some("evil=1&other=2")), "");
-        // `state` is the owner route's name; the delegated list takes `status` only.
+        // `state` is the pre-rename name: no route takes it any more.
         assert_eq!(list_query(Some("state=pending")), "");
         assert_eq!(
             list_query(Some(

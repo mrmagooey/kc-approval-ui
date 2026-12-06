@@ -58,20 +58,20 @@ test('whoseRequestText escapes the username and survives a missing user', () => 
 });
 
 test('cannotDecideText: nothing to explain when the request can be decided or is over', () => {
-  assert.equal(R.cannotDecideText({ state: 'pending', can_decide: true }, ['approvals_decide']), '');
-  assert.equal(R.cannotDecideText({ state: 'approved', can_decide: false }, ['approvals_read']), '');
+  assert.equal(R.cannotDecideText({ status: 'pending', can_decide: true }, ['approvals_decide']), '');
+  assert.equal(R.cannotDecideText({ status: 'approved', can_decide: false }, ['approvals_read']), '');
   assert.equal(R.cannotDecideText(null, []), '');
 });
 
 test('cannotDecideText: see-only grant versus a missing tool permission', () => {
-  const view = { state: 'pending', can_decide: false };
+  const view = { status: 'pending', can_decide: false };
   assert.equal(R.cannotDecideText(view, ['approvals_read']), 'You can see this request but not decide it.');
   assert.equal(R.cannotDecideText(view, ['approvals_read', 'usage_read']), 'You can see this request but not decide it.');
   assert.equal(R.cannotDecideText(view, ['approvals_decide']), 'You need every permission this call uses before you can decide.');
   assert.equal(R.cannotDecideText(view, ['usage_read', 'approvals_decide']), 'You need every permission this call uses before you can decide.');
   // The scopes are unknown (the list has not arrived): the safe line.
   assert.equal(R.cannotDecideText(view, undefined), 'You can see this request but not decide it.');
-  assert.equal(R.cannotDecideText({ state: 'pending' }, ['approvals_decide']), 'You need every permission this call uses before you can decide.');
+  assert.equal(R.cannotDecideText({ status: 'pending' }, ['approvals_decide']), 'You need every permission this call uses before you can decide.');
 });
 
 test('scopesFor finds the grant for the person a request is about, by id or username', () => {
@@ -86,29 +86,29 @@ test('scopesFor finds the grant for the person a request is about, by id or user
 });
 
 test('delegateDecisionText: the owner reads Approved by / Declined by, a delegate reads Decided by you', () => {
-  const approved = { state: 'approved', resolution: 'delegate', decided_by: { id: 'u', username: 'bob' } };
-  const denied = { state: 'denied', resolution: 'delegate', decided_by: { id: 'u', username: 'bob' } };
+  const approved = { status: 'approved', resolution: 'delegate', decided_by: { id: 'u', username: 'bob' } };
+  const denied = { status: 'denied', resolution: 'delegate', decided_by: { id: 'u', username: 'bob' } };
   assert.equal(R.delegateDecisionText(approved), 'Approved by bob');
   assert.equal(R.delegateDecisionText(denied), 'Declined by bob');
   assert.equal(R.delegateDecisionText(approved, 'bob'), 'Decided by you');
   assert.equal(R.delegateDecisionText(denied, 'bob'), 'Decided by you');
   assert.equal(R.delegateDecisionText(approved, 'carol'), 'Approved by bob');
   assert.equal(R.delegateDecisionText(approved, ''), 'Approved by bob');
-  assert.equal(R.delegateDecisionText({ state: 'expired', decided_by: { username: 'bob' } }), 'Decided by bob');
+  assert.equal(R.delegateDecisionText({ status: 'expired', decided_by: { username: 'bob' } }), 'Decided by bob');
 });
 
 test('delegateDecisionText: no name (another delegate, or an erased user) and escaping', () => {
   for (const by of [null, undefined, {}, { username: '' }, { username: 5 }, 'bob']) {
-    assert.equal(R.delegateDecisionText({ state: 'approved', resolution: 'delegate', decided_by: by }), 'decided by a delegate', JSON.stringify(by));
+    assert.equal(R.delegateDecisionText({ status: 'approved', resolution: 'delegate', decided_by: by }), 'decided by a delegate', JSON.stringify(by));
   }
   assert.equal(R.delegateDecisionText(null), 'decided by a delegate');
-  assert.equal(R.delegateDecisionText({ state: 'approved', decided_by: { username: 'b' + c(0x202e) + 'ob' } }), 'Approved by b\\u202Eob');
+  assert.equal(R.delegateDecisionText({ status: 'approved', decided_by: { username: 'b' + c(0x202e) + 'ob' } }), 'Approved by b\\u202Eob');
 });
 
 test('resolutionText names the delegate when it is given the approval', () => {
-  const v = { state: 'approved', resolution: 'delegate', decided_by: { username: 'bob' } };
+  const v = { status: 'approved', resolution: 'delegate', decided_by: { username: 'bob' } };
   assert.equal(R.resolutionText('delegate', v), 'Approved by bob');
-  assert.equal(R.resolutionText('delegate', { ...v, state: 'denied' }), 'Declined by bob');
+  assert.equal(R.resolutionText('delegate', { ...v, status: 'denied' }), 'Declined by bob');
   assert.equal(R.resolutionText('delegate', { ...v, decided_by: null }), 'decided by a delegate');
   assert.equal(R.resolutionText('delegate'), 'decided by someone acting for you');
   assert.equal(R.resolutionText('api', v), 'decided in the approval UI');
@@ -195,4 +195,24 @@ test('delegatedLink accepts exactly #delegated', () => {
   for (const v of ['#delegated ', '#Delegated', '#delegated=1', '#delegated#delegated', '', '#', null, undefined, 5]) {
     assert.equal(R.delegatedLink(v), false, JSON.stringify(v));
   }
+});
+
+test('an erased user ({id, username: null}) reads "a former user", never "null" or a blank', () => {
+  const gone = { id: 'u', username: null, integration: false };
+  assert.equal(R.userLabel(gone, 'x'), 'a former user');
+  assert.equal(R.userLabel({ id: 'u', username: '' }, 'x'), 'x');
+  assert.equal(R.userLabel(null, 'someone'), 'someone');
+  assert.equal(R.userLabel('bob', 'someone'), 'someone');
+  assert.equal(R.userLabel({ id: 'u', username: 'bo\u202Eb' }, 'x'), 'bo\\u202Eb');
+  assert.equal(R.whoseRequestText({ user: gone, agent_run: { api_key: null, mode: 'background' } }).includes('a former user'), true);
+  assert.equal(R.delegateDecisionText({ status: 'approved', decided_by: gone }), 'decided by a former user');
+  assert.equal(R.delegateDecisionText({ status: 'approved', decided_by: null }), 'decided by a delegate');
+  assert.equal(R.grantRows([{ delegate: gone, scopes: ['approvals_read'], created_at: '2026-12-01T00:00:00.000Z' }], (t) => t, Date.now()).ended.concat([])[0].who, 'a former user');
+  assert.equal(R.personRow({ user: gone, scopes: [] }).name, 'a former user');
+});
+
+test('api_key null and absent read alike', () => {
+  assert.equal(R.apiKeyText({ agent_run: { id: 'r', api_key: null } }), '');
+  assert.equal(R.apiKeyText({ agent_run: { id: 'r' } }), '');
+  assert.equal(R.apiKeyText({ agent_run: { api_key: { id: '0123456789', name: 'ci' } } }), 'ci (key 01234567)');
 });

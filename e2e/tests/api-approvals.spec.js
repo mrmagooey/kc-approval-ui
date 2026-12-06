@@ -10,7 +10,6 @@ const { test, expect } = require('./two-ui-cluster');
 const T = (page, id) => page.getByTestId(id);
 let seq = 0;
 const newMarker = (what) => `apiapp-${what}-${Date.now()}-${(seq += 1)}`;
-const TERMINAL = ['completed', 'max_iterations', 'context_exhausted', 'timed_out', 'cancelled', 'failed'];
 
 const contexts = [];
 test.afterEach(async () => {
@@ -50,16 +49,20 @@ async function api(cluster, method, path, body) {
   return { status: r.status, json, text };
 }
 
-// Polls a run or a tool call until its status is one of `want`.
-async function waitStatus(cluster, path, want) {
+// Polls a run or a tool call until it is in a status of `want`, or until it is terminal.
+async function waitRun(cluster, path, label, done) {
   let last = null;
   for (let i = 0; i < 240; i++) {
     last = await api(cluster, 'GET', path);
-    if (last.status === 200 && want.includes(last.json.status)) return last.json;
+    if (last.status === 200 && done(last.json)) return last.json;
     await new Promise((r) => setTimeout(r, 500));
   }
-  throw new Error(`${path} never became ${want}: ${last && last.text}`);
+  throw new Error(`${path} never became ${label}: ${last && last.text}`);
 }
+// `want` is a list of statuses.
+const waitStatus = (cluster, path, want) => waitRun(cluster, path, want, (run) => want.includes(run.status));
+// Every run object says itself when it has ended (`terminal`), whatever the final status is.
+const waitTerminal = (cluster, path) => waitRun(cluster, path, 'terminal', (run) => run.terminal === true);
 
 // The Jobs that appear in the namespace while `during` runs, as { name: image }.
 async function jobsDuring(cluster, during) {
@@ -120,7 +123,7 @@ async function decideInUi({ cluster, ui, start, pathOf, marker, decision, descri
     await card.getByTestId(decision).click();
     await expect(card).toHaveCount(0);
     await expect(T(ui, 'toasts')).toContainText(`${decision === 'approve' ? 'Approved' : 'Denied'}: ${cluster.tools.gated}`);
-    final = await waitStatus(cluster, path, TERMINAL);
+    final = await waitTerminal(cluster, path);
   });
   const toolJobs = Object.values(started).filter((image) => image.includes('tool-http-get'));
   expect(toolJobs, `Jobs after ${decision}: ${JSON.stringify(started)}`).toHaveLength(decision === 'approve' ? 1 : 0);
@@ -147,7 +150,7 @@ test('a direct tool call waiting for approval is picked up by the UI and approve
 
   const approved = newMarker('call-approved');
   const done = await decideInUi({ ...toolCall(approved), decision: 'approve' });
-  expect(done.status).toBe('completed');
+  expect([done.kind, done.status, done.terminal]).toEqual(['tool_call', 'completed', true]);
   expect(done.is_error).toBe(false);
   expect(done.result).toContain(approved);
 
@@ -186,7 +189,7 @@ test('an API-started agent run waiting for approval is picked up by the UI and a
 
   const approved = newMarker('run-approved');
   const done = await decideInUi({ ...run(approved), decision: 'approve' });
-  expect(done.status).toBe('completed');
+  expect([done.kind, done.status, done.terminal]).toEqual(['agent_run', 'completed', true]);
   expect(done.result).toContain(approved);
 
   const denied = newMarker('run-denied');

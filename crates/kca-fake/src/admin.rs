@@ -327,7 +327,7 @@ async fn list(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Respo
         Ok(me) => me,
         Err(r) => return r,
     };
-    let q = match strict_query(raw.as_deref(), &["state", "limit", "cursor"]) {
+    let q = match strict_query(raw.as_deref(), &["status", "limit", "cursor"]) {
         Ok(q) => q,
         Err(r) => return r,
     };
@@ -335,13 +335,13 @@ async fn list(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Respo
         Ok(n) => n,
         Err(r) => return r,
     };
-    let state_q = param(&q, "state").map(str::to_string);
+    let state_q = param(&q, "status").map(str::to_string);
     if let Some(st) = &state_q {
         if !STATES.contains(&st.as_str()) {
             return bad(
-                "invalid_state",
-                "state must be one of pending, approved, denied, expired, cancelled",
-                "state",
+                "invalid_status",
+                "status must be one of pending, approved, denied, expired, cancelled",
+                "status",
             );
         }
     }
@@ -435,7 +435,7 @@ async fn decide(
             StatusCode::CONFLICT,
             "not_pending",
             "the approval is no longer pending",
-            json!({"state": a.state}),
+            json!({"status": a.state}),
         );
     }
     if a.digest != b.arguments_sha256 {

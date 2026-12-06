@@ -23,6 +23,8 @@
   const BACKOFF_MAX_MS = 30000;
   const AGE_MS = 10000;
   const LIST_LIMIT = 100;
+  const RELATED_MAX = 500;
+  const MAX_PAGES = 10;
   const MAX_BUFFER = 5000;
   const KIND_WORDS = { inbound: 'Message', scheduled: 'Scheduled turn', task_result: 'Task result', agent_run: 'Subagent run' };
   const GLYPHS = { ok: '✓', done: '✓', err: '✗', block: '⊘', run: '…', clock: '◔', wait: '⏸', open: '○' };
@@ -113,6 +115,28 @@
       return { status: 401, text, body: null };
     }
     return { status: r.status, text, body: parseJson(text) };
+  }
+
+  // GET a list and follow `next_cursor` (an opaque string; core pages at `limit` 1..500, default 100) until `max` items are held, the
+  // cursor is spent or repeats, or a page fails: the first failing page is returned as it came, a good run as the first page with
+  // every item concatenated. At most MAX_PAGES requests.
+  async function fetchPages(path, signal, max) {
+    const sep = path.includes('?') ? '&' : '?';
+    let first = null;
+    let items = [];
+    let cursor = null;
+    const seen = new Set();
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const r = await fetchJson(cursor === null ? path : path + sep + 'cursor=' + encodeURIComponent(cursor), signal);
+      if (r.status !== 200 || !r.body || !Array.isArray(r.body.items)) return page === 0 ? r : first;
+      if (first === null) first = r;
+      items = items.concat(r.body.items);
+      const next = typeof r.body.next_cursor === 'string' && r.body.next_cursor !== '' ? r.body.next_cursor : null;
+      if (next === null || seen.has(next) || items.length >= max) break;
+      seen.add(next);
+      cursor = next;
+    }
+    return { status: 200, text: '', body: Object.assign({}, first.body, { items: items.slice(0, max) }) };
   }
 
   const codeOf = (r) => (r.body && typeof r.body.code === 'string' ? r.body.code : '');
@@ -308,7 +332,7 @@
     v.gone = () => {};
     v.stopPoll = () => false;
     v.sync = async (poll) => {
-      const r = await fetchJson('/api/activity/turns?limit=' + LIST_LIMIT, v.abort.signal);
+      const r = await fetchPages('/api/activity/turns?limit=' + LIST_LIMIT, v.abort.signal, LIST_LIMIT);
       if (!alive(v)) return 'dead';
       if (r.status === 200 && r.body && Array.isArray(r.body.items)) {
         v.items = r.body.items.slice(0, LIST_LIMIT);
@@ -391,9 +415,9 @@
   }
 
   function turnRow(v, s, depth, parentOf) {
-    const id = typeof s.turn_id === 'string' ? s.turn_id.toLowerCase() : '';
+    const id = typeof s.id === 'string' ? s.id.toLowerCase() : '';
     if (!isUuid(id)) return null;
-    const live = s.state === 'running';
+    const live = s.status === 'running';
     const a = el('a', 'turn-row' + (depth > 0 ? ' nested' : ''));
     a.href = '#turn=' + id;
     tid(a, 'turn-row');
@@ -421,12 +445,12 @@
     const focus = doc.activeElement && doc.activeElement.getAttribute && doc.activeElement.getAttribute('data-turn');
     v.ageNodes = [];
     if (st.ended.size > 2000) st.ended.clear();
-    for (const s of v.items) if (s && s.state === 'ended' && typeof s.turn_id === 'string') st.ended.add(s.turn_id.toLowerCase());
+    for (const s of v.items) if (s && s.status === 'ended' && typeof s.id === 'string') st.ended.add(s.id.toLowerCase());
     const frag = doc.createDocumentFragment();
     if (!v.loaded) frag.append(el('p', 'empty', COPY.loading));
     else if (v.items.length === 0) frag.append(el('p', 'empty', COPY.empty));
     else {
-      const ids = new Set(v.items.map((s) => s.turn_id));
+      const ids = new Set(v.items.map((s) => s.id));
       const parentOf = (s) => typeof s.parent_turn_id === 'string' && ids.has(s.parent_turn_id);
       for (const g of B.groupTurns(v.items)) {
         const sec = el('section', 'group');
@@ -631,7 +655,7 @@
     const events = Array.isArray(b.events) ? b.events : [];
     const board = B.createBoard(b.turn);
     const res = B.ingest(board, events);
-    if (poll && v.board && v.board.lastId === board.lastId && v.board.turn.state === board.turn.state && v.board.dropped === board.dropped) {
+    if (poll && v.board && v.board.lastId === board.lastId && v.board.turn.status === board.turn.status && v.board.dropped === board.dropped) {
       v.ready = true;
       return 'ok';
     }
@@ -743,7 +767,7 @@
       }, timing().runningRebuildMs);
       v.timers.add(v.runT);
     }
-    if (b.turn.state === 'ended' && !b.entries.some((e) => e.status === 'run') && v.runT) {
+    if (b.turn.status === 'ended' && !b.entries.some((e) => e.status === 'run') && v.runT) {
       root.clearInterval(v.runT);
       v.timers.delete(v.runT);
       v.runT = 0;
@@ -764,7 +788,7 @@
   function renderHead(v) {
     const t = v.board.turn;
     const h = v.refs.head;
-    const live = t.state === 'running';
+    const live = t.status === 'running';
     const line = el('p', 'turn-conv');
     line.append(clip(t.channel_instance || '', 60), ' / ', clip(t.conversation_ref || '', 60), ' (' + (t.conversation_kind === 'direct' || t.conversation_kind === 'group' ? t.conversation_kind : 'unknown') + ')');
     const meta = el('p', 'turn-meta');
@@ -944,7 +968,7 @@
       v.related = null;
       return;
     }
-    const r = await fetchJson('/api/activity/turns?conversation=' + encodeURIComponent(t.conversation_id), v.abort.signal);
+    const r = await fetchPages('/api/activity/turns?conversation=' + encodeURIComponent(t.conversation_id), v.abort.signal, RELATED_MAX);
     if (!alive(v) || r.status !== 200 || !r.body || !Array.isArray(r.body.items)) return;
     v.related = r.body.items;
     renderRelated(v);
@@ -957,13 +981,13 @@
       box.replaceChildren();
       return;
     }
-    const me = String(t.turn_id || v.id).toLowerCase();
-    const kids = v.related.filter((s) => s && typeof s.parent_turn_id === 'string' && s.parent_turn_id.toLowerCase() === me && isUuid(s.turn_id));
-    const parent = typeof t.parent_turn_id === 'string' ? v.related.find((s) => s && s.turn_id === t.parent_turn_id && isUuid(s.turn_id)) : null;
+    const me = String(t.id || v.id).toLowerCase();
+    const kids = v.related.filter((s) => s && typeof s.parent_turn_id === 'string' && s.parent_turn_id.toLowerCase() === me && isUuid(s.id));
+    const parent = typeof t.parent_turn_id === 'string' ? v.related.find((s) => s && s.id === t.parent_turn_id && isUuid(s.id)) : null;
     const out = [];
     if (parent) {
       const a = el('a', 'parent-link', 'Started by ' + kindWord(parent.kind));
-      a.href = '#turn=' + parent.turn_id.toLowerCase();
+      a.href = '#turn=' + parent.id.toLowerCase();
       out.push(tid(a, 'parent-link'));
     }
     if (kids.length > 0) {
@@ -972,8 +996,8 @@
       const ul = el('ul', 'child-list');
       for (const s of kids) {
         const li = el('li');
-        const a = el('a', 'child-link', 'Subagent ' + clip(s.run && s.run.profile ? s.run.profile : 'agent', 60) + ' · ' + (s.state === 'running' ? 'live' : S(s.outcome || 'ended')));
-        a.href = '#turn=' + s.turn_id.toLowerCase();
+        const a = el('a', 'child-link', 'Subagent ' + clip(s.run && s.run.profile ? s.run.profile : 'agent', 60) + ' · ' + (s.status === 'running' ? 'live' : S(s.outcome || 'ended')));
+        a.href = '#turn=' + s.id.toLowerCase();
         li.append(tid(a, 'child-link'));
         ul.append(li);
       }

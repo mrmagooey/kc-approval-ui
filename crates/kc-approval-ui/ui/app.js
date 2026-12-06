@@ -440,7 +440,7 @@
   }
 
   function upsert(view) {
-    if (!view || view.state !== 'pending') return;
+    if (!view || view.status !== 'pending') return;
     const have = app.cards.get(view.id);
     if (have) {
       have.view = R.mergeView(have.view, view);
@@ -509,10 +509,10 @@
       // The arguments are rendered from the response text, not from a parsed copy, so numbers and
       // member order are shown exactly as sent.
       const p = R.parseApproval(r.text);
-      if (!p.ok || typeof p.meta.state !== 'string') {
+      if (!p.ok || typeof p.meta.status !== 'string') {
         detailFailed(card, 'Could not read the arguments (invalid response).');
-      } else if (p.meta.state !== 'pending') {
-        removeCard(card.id, 'Already ' + S(p.meta.state) + ': ' + S(card.view.tool));
+      } else if (p.meta.status !== 'pending') {
+        removeCard(card.id, 'Already ' + S(p.meta.status) + ': ' + S(card.view.tool));
       } else if (!p.args || !/^[0-9a-f]{64}$/.test(String(p.meta.arguments_sha256))) {
         detailFailed(card, 'The response has no usable arguments or digest.');
       } else {
@@ -569,12 +569,12 @@
     const code = r.body && r.body.code;
     const tool = S(card.view.tool);
     if (r.status === 200) {
-      removeCard(card.id, cap(S(r.body.state || decision)) + ': ' + tool);
+      removeCard(card.id, cap(S(r.body.status || decision)) + ': ' + tool);
     } else if (r.status === 202) {
       waitForResolve(card, 'Recorded, waiting for confirmation...');
     } else if (r.status === 409 && code === 'not_pending') {
-      if (r.body.state === 'pending') waitForResolve(card, 'A decision is already in progress, waiting for confirmation...');
-      else removeCard(card.id, 'Already ' + (typeof r.body.state === 'string' ? S(r.body.state) : 'resolved') + ': ' + tool);
+      if (r.body.status === 'pending') waitForResolve(card, 'A decision is already in progress, waiting for confirmation...');
+      else removeCard(card.id, 'Already ' + (typeof r.body.status === 'string' ? S(r.body.status) : 'resolved') + ': ' + tool);
     } else if (r.status === 409 && code === 'arguments_mismatch') {
       await reviewAgain(card);
       restoreFocus(card, decision);
@@ -612,7 +612,7 @@
 
   function listPending() {
     return L.listAll(async (cursor) => {
-      const q = new URLSearchParams({ state: 'pending', limit: '100' });
+      const q = new URLSearchParams({ status: 'pending', limit: '100' });
       if (cursor) q.set('cursor', cursor);
       const r = await api('/api/approvals?' + q);
       return r.status === 200 && r.body && Array.isArray(r.body.items) ? r.body : null;
@@ -678,10 +678,10 @@
     api('/api/approvals/' + encodeURIComponent(raw)).then((r) => {
       if (app.leaving || app.linkedHash !== hash) return;
       clear();
-      if (r.status === 200 && r.body && r.body.state === 'pending' && typeof r.body.id === 'string') {
+      if (r.status === 200 && r.body && r.body.status === 'pending' && typeof r.body.id === 'string') {
         upsert(r.body);
         if (!showLinked(r.body.id)) setLinkNotice('That request could not be loaded.');
-      } else if (r.status === 200 && r.body && r.body.state) setLinkNotice('That request was already decided.');
+      } else if (r.status === 200 && r.body && r.body.status) setLinkNotice('That request was already decided.');
       else if (r.status === 404) setLinkNotice('That request was not found.');
       else setLinkNotice('That request could not be loaded.');
     });
@@ -697,7 +697,7 @@
   function onResolved(view) {
     if (view && app.cards.has(view.id)) {
       const tool = app.cards.get(view.id).view.tool;
-      removeCard(view.id, cap(S(view.state)) + ': ' + S(tool));
+      removeCard(view.id, cap(S(view.status)) + ': ' + S(tool));
     }
     if (app.view === 'history') {
       // Do not throw away pages the user loaded: offer a refresh instead.
@@ -852,7 +852,7 @@
     // "all" has no server filter, so pending items are skipped; keep paging until something shows.
     for (let guard = 0; guard < 10; guard++) {
       const q = new URLSearchParams({ limit: '25' });
-      if (h.filter !== 'all') q.set('state', h.filter);
+      if (h.filter !== 'all') q.set('status', h.filter);
       if (h.cursor) q.set('cursor', h.cursor);
       const r = await api('/api/approvals?' + q);
       if (gen !== h.gen || app.leaving) return;
@@ -863,7 +863,7 @@
         break;
       }
       for (const v of r.body.items) {
-        if (v.state === 'pending') continue;
+        if (v.status === 'pending') continue;
         $('history-list').append(historyRow(v));
         shown += 1;
       }
@@ -878,10 +878,10 @@
   function historyRow(v) {
     const li = el('li');
     li.setAttribute('data-testid', 'history-item');
-    li.dataset.state = String(v.state).replace(/[^a-z_]/g, '');
+    li.dataset.state = String(v.status).replace(/[^a-z_]/g, '');
     const left = el('span', null, S(v.tool));
-    const badge = el('span', 'badge', S(v.state));
-    badge.dataset.state = String(v.state).replace(/[^a-z_]/g, '');
+    const badge = el('span', 'badge', S(v.status));
+    badge.dataset.state = String(v.status).replace(/[^a-z_]/g, '');
     badge.setAttribute('data-testid', 'history-state');
     const sub = el('span', 'sub');
     const bits = [];
