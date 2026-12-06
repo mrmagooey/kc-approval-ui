@@ -566,6 +566,10 @@
     if (code === 'upstream_outcome_unknown' || s === 408 || s === 0) return verb === 'save' ? COPY.unknownSave : COPY.unknownDelete;
     if (s === 502) return verb === 'save' ? COPY.downSave : COPY.downDelete;
     if (s === 429) return 'Too many requests. Wait a moment and try again.';
+    // An unknown property of the manifest: `field` is its dotted path. The text is ours, so it reads the same on every backend version.
+    if (s === 400 && code === 'unknown_field' && typeof r.body.field === 'string' && r.body.field !== '') {
+      return 'kubeclaw does not accept the property "' + S(R.clip(r.body.field, 200)) + '". Remove it from the manifest and save again.';
+    }
     if (msg.trim() !== '') return shown(msg) + (typeof r.body.field === 'string' && r.body.field ? ' (field: ' + S(r.body.field) + ')' : '');
     return 'kubeclaw answered ' + s + '. Reload the tool to check.';
   }

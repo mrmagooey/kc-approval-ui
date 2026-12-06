@@ -4,7 +4,6 @@
 //!
 //! The level rules live in one place ([`level_of`], [`project_event`], [`project_summary`], [`project`]).
 
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -19,7 +18,7 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::admin::{approver, bearer};
-use crate::json::{bad, err};
+use crate::json::{bad, err, limit_param, param, strict_query};
 use crate::state::{ActEv, ActTurn, Inner, Shared, StoredEvent};
 
 type S = State<Arc<Shared>>;
@@ -142,14 +141,6 @@ fn visible(g: &Inner, me: Uuid, only: Option<Uuid>) -> Vec<(&ActTurn, &str)> {
     v
 }
 
-fn query_pairs(q: &Option<String>) -> HashMap<String, String> {
-    let mut m = HashMap::new();
-    for (k, v) in url::form_urlencoded::parse(q.as_deref().unwrap_or("").as_bytes()) {
-        m.entry(k.into_owned()).or_insert_with(|| v.into_owned());
-    }
-    m
-}
-
 pub async fn list(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
     let g = s.lock();
     if !g.activity.enabled {
@@ -159,15 +150,15 @@ pub async fn list(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> Res
         Ok(me) => me,
         Err(r) => return r,
     };
-    let q = query_pairs(&q);
-    let limit = match q.get("limit") {
-        None => 50,
-        Some(n) => match n.parse::<usize>() {
-            Ok(n) if (1..=100).contains(&n) => n,
-            _ => return bad("invalid_limit", "limit must be between 1 and 100", "limit"),
-        },
+    let q = match strict_query(q.as_deref(), &["limit", "conversation"]) {
+        Ok(q) => q,
+        Err(r) => return r,
     };
-    let conv = match q.get("conversation") {
+    let limit = match limit_param(&q, 50, 100) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let conv = match param(&q, "conversation") {
         None => None,
         Some(c) => match c.parse::<Uuid>() {
             Ok(u) => Some(u.to_string()),
@@ -192,7 +183,12 @@ pub async fn list(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> Res
     Json(json!({"epoch": g.activity.epoch, "items": items})).into_response()
 }
 
-pub async fn get_one(State(s): S, headers: HeaderMap, Path(turn_id): Path<String>) -> Response {
+pub async fn get_one(
+    State(s): S,
+    headers: HeaderMap,
+    Path(turn_id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let g = s.lock();
     if !g.activity.enabled {
         return disabled();
@@ -201,6 +197,9 @@ pub async fn get_one(State(s): S, headers: HeaderMap, Path(turn_id): Path<String
         Ok(me) => me,
         Err(r) => return r,
     };
+    if let Err(r) = strict_query(raw.as_deref(), &[]) {
+        return r;
+    }
     let Some(id) = turn_id.parse::<Uuid>().ok() else {
         return not_found();
     };
@@ -390,7 +389,16 @@ pub async fn events(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> R
         return disabled();
     }
     // An unparsable `turn` behaves like an unknown one: an empty snapshot, no leak.
-    let turn_param = query_pairs(&q).remove("turn");
+    let turn_param = {
+        let g = s.lock();
+        if let Err(r) = approver(&g, &headers) {
+            return r;
+        }
+        match strict_query(q.as_deref(), &["turn"]) {
+            Ok(q) => param(&q, "turn").map(str::to_string),
+            Err(r) => return r,
+        }
+    };
     let only = turn_param
         .as_deref()
         .map(|t| t.parse::<Uuid>().unwrap_or(Uuid::nil()));

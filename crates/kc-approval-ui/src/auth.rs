@@ -166,6 +166,18 @@ fn throttled(w: Duration) -> Response {
 ///
 /// A session the request already carried (`previous`) is replaced: it is removed just before the
 /// new one is created (so it does not cost a slot) and logged out upstream in a spawned task.
+/// What a failed upstream call looked like, for the log: the status and error code, never a body.
+fn upstream_failure(e: &UpstreamError) -> String {
+    match e {
+        UpstreamError::Status(s, body) => format!(
+            "status {} code {}",
+            s.as_u16(),
+            crate::upstream::error_code(body).unwrap_or_default()
+        ),
+        other => format!("{other:?}"),
+    }
+}
+
 async fn establish(
     state: &AppState,
     token: SecretString,
@@ -173,7 +185,8 @@ async fn establish(
 ) -> Result<(SessionId, Duration), ()> {
     let who = match state.upstream.whoami(&token).await {
         Ok(w) => w,
-        Err(_) => {
+        Err(e) => {
+            tracing::warn!(error = %upstream_failure(&e), "sign-in: the follow-up whoami failed");
             let _ = tokio::time::timeout(DROP_TOKEN_WAIT, state.upstream.logout(&token)).await;
             return Err(());
         }
@@ -296,9 +309,12 @@ async fn login(
             reservation.release();
             throttled(w)
         }
-        Err(UpstreamError::OidcDisabled)
-        | Err(UpstreamError::Status(..))
-        | Err(UpstreamError::Unavailable) => {
+        Err(
+            e @ (UpstreamError::OidcDisabled
+            | UpstreamError::Status(..)
+            | UpstreamError::Unavailable),
+        ) => {
+            tracing::warn!(error = %upstream_failure(&e), "sign-in: the coordinator's authenticate failed");
             reservation.release();
             ApiError::upstream_unavailable().into_response()
         }

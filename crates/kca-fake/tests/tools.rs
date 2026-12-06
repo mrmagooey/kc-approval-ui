@@ -330,13 +330,20 @@ async fn list_pages_by_name_with_a_base64url_cursor() {
         assert_eq!(b["field"], "cursor");
     }
 
+    // An unknown key is refused, never ignored (core's `StrictQuery`).
+    let (st, b) = send(&f, &t, "GET", "/admin/registry/tools?junk=1", None).await;
+    assert_eq!(
+        (st, b["code"].as_str(), b["field"].as_str()),
+        (400, Some("unknown_parameter"), Some("junk"))
+    );
+
     let mut seen = vec![];
     let mut cursor: Option<String> = None;
     let mut pages = 0;
     loop {
         let q = match &cursor {
-            Some(c) => format!("?limit=2&cursor={c}&junk=1"),
-            None => "?limit=2&junk=1".to_string(),
+            Some(c) => format!("?limit=2&cursor={c}"),
+            None => "?limit=2".to_string(),
         };
         let (st, p) = send(&f, &t, "GET", &format!("/admin/registry/tools{q}"), None).await;
         assert_eq!(st, 200);
@@ -427,7 +434,7 @@ async fn put_creates_201_then_updates_200_and_adds_warnings_only_when_any() {
 async fn expect_bad(f: &FakeHandle, t: &str, name: &str, body: Value, field: &str, what: &str) {
     let (st, b) = put(f, t, name, body).await;
     assert_eq!(st, 400, "{what}: {b}");
-    assert_eq!(b["code"], "bad_request", "{what}");
+    assert_eq!(b["code"], "invalid_manifest", "{what}");
     assert_eq!(b["field"], field, "{what}");
     assert!(
         b["message"].as_str().unwrap().contains(field),
@@ -448,25 +455,18 @@ async fn put_validation_is_core_shaped() {
         "timeout_seconds",
         "needs_workspace",
     ] {
-        expect_bad(
-            &f,
-            &t,
-            "a",
-            without(base.clone(), k),
-            k,
-            &format!("missing {k}"),
-        )
-        .await;
+        // A failure at the root of the document names no field (core: `schema_error` with an empty pointer).
+        let (st, b) = put(&f, &t, "a", without(base.clone(), k)).await;
+        assert_eq!(st, 400, "missing {k}");
+        assert_eq!(b["code"], "invalid_manifest", "missing {k}");
+        assert!(b.get("field").is_none(), "missing {k}: {b}");
+        assert!(b["message"].as_str().unwrap().contains(k), "missing {k}");
     }
-    expect_bad(
-        &f,
-        &t,
-        "a",
-        with(base.clone(), "bogus", json!(1)),
-        "bogus",
-        "unknown",
-    )
-    .await;
+    let (st, b) = put(&f, &t, "a", with(base.clone(), "bogus", json!(1))).await;
+    assert_eq!(
+        (st, b["code"].as_str(), b["field"].as_str()),
+        (400, Some("unknown_field"), Some("bogus"))
+    );
     for (v, what) in [
         (json!(0), "0"),
         (json!(3601), "3601"),
@@ -545,7 +545,7 @@ async fn put_validation_is_core_shaped() {
     for n in ["kubeclaw", "kubeclaw_x", "kubeclaw-x"] {
         let (st, b) = put(&f, &t, n, named(n)).await;
         assert_eq!(st, 400, "{n}");
-        assert_eq!(b["code"], "bad_request");
+        assert_eq!(b["code"], "invalid_manifest");
         assert_eq!(b["field"], "name");
         assert_eq!(
             b["message"],
@@ -591,7 +591,7 @@ async fn put_validation_is_core_shaped() {
 
     let (st, b) = put(&f, &t, "other", base.clone()).await;
     assert_eq!(st, 400);
-    assert_eq!(b["code"], "bad_request");
+    assert_eq!(b["code"], "name_mismatch");
     assert_eq!(b["field"], "name");
     assert!(b["message"].as_str().unwrap().contains("other"));
 
@@ -609,7 +609,8 @@ async fn put_validation_is_core_shaped() {
     for v in [json!([1]), json!("s"), json!(null), json!(5)] {
         let (st, b) = put(&f, &t, "a", v).await;
         assert_eq!(st, 400);
-        assert_eq!(b["code"], "bad_request");
+        assert_eq!(b["code"], "invalid_manifest");
+        assert!(b.get("field").is_none(), "{b}");
     }
     assert_eq!(
         ctl_get(&f, "tools").await["tools"]

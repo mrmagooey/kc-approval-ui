@@ -380,3 +380,46 @@ fn the_coordinator_ca_file_is_loaded_and_validated() {
     let e = Upstream::new(&cfg_with_ca(&missing)).err().unwrap();
     assert!(e.contains("cannot be read"), "{e}");
 }
+
+/// A coordinator that closes a keep-alive connection after 300 ms without a request (as its 10 s header read timeout
+/// does): a client that keeps idle connections longer sometimes writes into the close and fails. With the pool
+/// retiring idle connections first, every request after the pause opens a fresh connection and succeeds.
+#[tokio::test]
+async fn idle_pooled_connections_are_retired_before_the_server_closes_them() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    match tokio::time::timeout(Duration::from_millis(300), s.read(&mut buf)).await {
+                        Ok(Ok(n)) if n > 0 => {
+                            let body = r#"{"user_id":"11111111-1111-1111-1111-111111111111","username":"u"}"#;
+                            let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                            if s.write_all(resp.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+    let cfg = Config::from_vars(|k| match k {
+        "KCA_PUBLIC_ORIGIN" => Some("http://127.0.0.1:1".into()),
+        "KCA_COORDINATOR_ADMIN_URL" => Some(format!("http://{addr}")),
+        _ => None,
+    })
+    .unwrap();
+    let up = Upstream::with_pool_idle_timeout(&cfg, Duration::from_millis(100)).unwrap();
+    let t = pw("t");
+    for _ in 0..8 {
+        assert!(up.get_json(&t, "/admin/whoami").await.is_ok());
+        // Past the pool's retirement, around the server's close.
+        tokio::time::sleep(Duration::from_millis(290)).await;
+    }
+}

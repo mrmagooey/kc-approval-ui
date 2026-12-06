@@ -85,9 +85,13 @@ function portForward(procs, service, port, ns = NS) {
     const seen = [];
     const t = setTimeout(() => reject(new Error(`port-forward ${service}:${port}: not ready; saw ${seen.join(' | ')}`)), 20_000);
     child.on('exit', (c) => reject(new Error(`port-forward ${service}:${port} exited ${c}: ${seen.join(' | ')}`)));
-    readline.createInterface({ input: child.stderr }).on('line', (l) => seen.push(l));
+    readline.createInterface({ input: child.stderr }).on('line', (l) => {
+      seen.push(l);
+      if (process.env.KCA_E2E_LOG) fs.appendFileSync(process.env.KCA_E2E_LOG, `${new Date().toISOString()} [port-forward ${service}:${port}] ${l}\n`);
+    });
     readline.createInterface({ input: child.stdout }).on('line', (l) => {
       seen.push(l);
+      if (process.env.KCA_E2E_LOG) fs.appendFileSync(process.env.KCA_E2E_LOG, `${new Date().toISOString()} [port-forward ${service}:${port}] ${l}\n`);
       const m = l.match(/Forwarding from 127\.0\.0\.1:(\d+)/);
       if (m) {
         clearTimeout(t);
@@ -171,7 +175,7 @@ async function startCluster() {
     const failed = [];
     for (const name of undo.tools) {
       const r = admin(['registry', 'delete', 'tool', '--name', name]);
-      if (r.status !== 0 && !/404|not found/i.test(r.stderr)) failed.push(`delete tool ${name}: ${r.stderr.trim()}`);
+      if (r.status !== 0 && !/404|not found|no such/i.test(r.stderr)) failed.push(`delete tool ${name}: ${r.stderr.trim()}`);
     }
     if (undo.apiInstance) {
       const file = path.join(dir, 'api-instance-restore.json');
