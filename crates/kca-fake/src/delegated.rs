@@ -29,7 +29,7 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::admin::{approver, bearer, decode_cursor, STATES};
-use crate::json::{bad, err};
+use crate::json::{bad, err, limit_param, param, strict_query};
 use crate::state::{Approval, Ev, Inner, Shared};
 
 type S = State<Arc<Shared>>;
@@ -96,49 +96,9 @@ fn stamp(v: &mut Value) {
     }
 }
 
-/// The query of a strict route: every parameter must be one of `allowed`, none may repeat (`400 unknown_parameter`,
-/// `400 duplicate_parameter`, each with `field`); the values come back by name.
-fn strict_query(raw: Option<&str>, allowed: &[&str]) -> Result<Vec<(String, String)>, Response> {
-    let mut seen: Vec<(String, String)> = Vec::new();
-    for (k, v) in url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
-        if !allowed.contains(&k.as_ref()) {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                "unknown_parameter",
-                "that is not a parameter of this route",
-                json!({"field": k.chars().take(64).collect::<String>()}),
-            ));
-        }
-        if seen.iter().any(|(n, _)| *n == k) {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                "duplicate_parameter",
-                "a parameter was given more than once",
-                json!({"field": k.as_ref()}),
-            ));
-        }
-        seen.push((k.into_owned(), v.into_owned()));
-    }
-    Ok(seen)
-}
-
-fn param<'a>(q: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    q.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
-}
-
 /// `limit` (1..=500, default 100) of a strict query.
 fn limit_of(q: &[(String, String)]) -> Result<usize, Response> {
-    match param(q, "limit") {
-        None => Ok(100),
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) if (1..=500).contains(&n) => Ok(n),
-            _ => Err(bad(
-                "invalid_limit",
-                "limit must be between 1 and 500",
-                "limit",
-            )),
-        },
-    }
+    limit_param(q, 100, 500)
 }
 
 /// A cursor over `[a, b]` strings, as the fake issues them.

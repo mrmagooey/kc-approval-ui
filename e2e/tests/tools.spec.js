@@ -582,13 +582,35 @@ test('a core 400 from the editor shows inline with its field and keeps the draft
   await T(page, 'tool-back').click();
   await expect(T(page, 'tool-json-input')).toBeVisible();
   expect(await T(page, 'tool-json-input').inputValue()).toContain('"image": "bad"');
-  // Core's own validation 400s carry no field: the message alone is shown.
-  await stack.control('/control/fail_next', { path: '/admin/registry/tools/alpha', method: 'PUT', status: 400, body: { code: 'bad_request', message: 'core says no' } });
+  // Core's `invalid_manifest` for a failure at the document root carries no field: the message alone is shown.
+  await stack.control('/control/fail_next', { path: '/admin/registry/tools/alpha', method: 'PUT', status: 400, body: { code: 'invalid_manifest', message: 'core says no' } });
   await T(page, 'tool-review-btn').click();
   await T(page, 'tool-ack').check();
   await T(page, 'tool-save').click();
   await expect(T(page, 'tool-save-error')).toHaveText('core says no');
   expect(await T(page, 'tool-json-input').inputValue()).toContain('"image": "bad"');
+});
+
+test('an unknown manifest property and an invalid_manifest with a dotted field render inline', async ({ page, stack }) => {
+  await seed(stack, [tool('alpha')]);
+  await admin(page, stack);
+  await editAndReview(page, 'alpha', (m) => {
+    m.description = 'changed';
+  });
+  const save = async (body) => {
+    await stack.control('/control/fail_next', { path: '/admin/registry/tools/alpha', method: 'PUT', status: 400, body });
+    await T(page, 'tool-ack').check();
+    await T(page, 'tool-save').click();
+  };
+  await save({ code: 'unknown_field', message: '`limits.zzz` is not a field of this request', field: 'limits.zzz' });
+  const err = T(page, 'tool-save-error');
+  await expect(err).toHaveAttribute('role', 'alert');
+  await expect(err).toHaveText('kubeclaw does not accept the property "limits.zzz". Remove it from the manifest and save again.');
+  expect(await T(page, 'tool-json-input').inputValue()).toContain('changed');
+  await T(page, 'tool-review-btn').click();
+  await save({ code: 'invalid_manifest', message: '"x" is not of type "integer"', field: 'resources.cpu' });
+  await expect(T(page, 'tool-save-error')).toHaveText('"x" is not of type "integer" (field: resources.cpu)');
+  expect(await T(page, 'tool-json-input').inputValue()).toContain('changed');
 });
 
 test('create shows the skeleton and lists every set sensitive field', async ({ page, stack }) => {

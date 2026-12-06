@@ -198,7 +198,7 @@ async fn authenticate_malformed_bodies_are_400_with_upstream_codes() {
     .await;
     assert_eq!(
         (st, b["code"].as_str(), b["field"].as_str()),
-        (400, Some("invalid_body"), Some("password"))
+        (400, Some("missing_field"), Some("password"))
     );
     let (st, b) = post_authenticate(&f, Some("application/json"), r#"{"type":"oidc"}"#).await;
     assert_eq!((st, b["field"].as_str()), (400, Some("id_token")));
@@ -760,11 +760,14 @@ async fn list_query_errors_use_upstream_codes() {
         ("limit=0", "invalid_limit"),
         ("limit=501", "invalid_limit"),
         ("cursor=%21", "invalid_cursor"),
-        ("limit=abc", "invalid_query"),
-        ("limit=-1", "invalid_query"),
+        ("limit=abc", "invalid_limit"),
+        ("limit=-1", "invalid_limit"),
     ] {
         let (st, b) = get(&f, &tok, &format!("/v1/approvals?{q}")).await;
         assert_eq!((st, b["code"].as_str()), (400, Some(code)), "{q}");
+        if q.starts_with("limit") {
+            assert_eq!(b["field"], "limit", "{q}");
+        }
     }
 }
 
@@ -860,7 +863,15 @@ async fn decision_answers_200_409_404_and_400() {
         (400, Some("invalid_decision"), Some("decision"))
     );
     let (st, b) = decide(&f, &tok, &id, json!({"nonsense": true})).await;
-    assert_eq!((st, b["code"].as_str()), (400, Some("invalid_body")));
+    assert_eq!(
+        (st, b["code"].as_str(), b["field"].as_str()),
+        (400, Some("unknown_field"), Some("nonsense"))
+    );
+    let (st, b) = decide(&f, &tok, &id, json!({"decision": "approve"})).await;
+    assert_eq!(
+        (st, b["code"].as_str(), b["field"].as_str()),
+        (400, Some("missing_field"), Some("arguments_sha256"))
+    );
 
     let (st, b) = decide(
         &f,
@@ -1532,4 +1543,89 @@ async fn announced_defaults_false_is_settable_at_create_and_later() {
     )
     .await;
     assert_eq!(d["announced"], true);
+}
+
+// ---- the envelope of the router and strict input ----------------------------------------------------------
+
+#[tokio::test]
+async fn every_route_refuses_unknown_and_repeated_query_parameters() {
+    let (f, tok) = setup().await;
+    let (id, _) = create(&f, "alice", json!({}), 600).await;
+    ctl(
+        &f,
+        "set_tools_grant",
+        json!({"username": "alice", "grant": "admin"}),
+    )
+    .await;
+    let uuid = "00000000-0000-0000-0000-000000000001";
+    for path in [
+        "/admin/whoami".to_string(),
+        "/v1/approvals".to_string(),
+        "/v1/approvals/events".to_string(),
+        format!("/v1/approvals/{id}"),
+        "/v1/activity/turns".to_string(),
+        format!("/v1/activity/turns/{uuid}"),
+        "/v1/activity/events".to_string(),
+        "/admin/registry/tools".to_string(),
+        "/admin/registry/tools/a".to_string(),
+        "/v1/delegated/users".to_string(),
+        "/v1/access-grants".to_string(),
+    ] {
+        let (st, b) = get(&f, &tok, &format!("{path}?bogus=1")).await;
+        assert_eq!(
+            (st, b["code"].as_str(), b["field"].as_str()),
+            (400, Some("unknown_parameter"), Some("bogus")),
+            "{path}"
+        );
+    }
+    let (st, b) = get(&f, &tok, "/v1/approvals?limit=1&limit=2").await;
+    assert_eq!(
+        (st, b["code"].as_str(), b["field"].as_str()),
+        (400, Some("duplicate_parameter"), Some("limit"))
+    );
+    let (st, b) = get(&f, &tok, "/v1/activity/turns?limit=abc").await;
+    assert_eq!(
+        (st, b["code"].as_str(), b["field"].as_str()),
+        (400, Some("invalid_limit"), Some("limit"))
+    );
+    // Authentication answers before the query is read.
+    let (st, b) = get(&f, "nope", "/v1/approvals?bogus=1").await;
+    assert_eq!((st, b["code"].as_str()), (401, Some("unauthorized")));
+    // The decision and the login take no query either.
+    let r = client()
+        .post(format!("{}/v1/approvals/{id}/decision?x=1", f.admin_url))
+        .bearer_auth(&tok)
+        .json(&json!({"decision": "approve", "arguments_sha256": "0"}))
+        .send()
+        .await
+        .unwrap();
+    let (st, b) = read(r).await;
+    assert_eq!((st, b["code"].as_str()), (400, Some("unknown_parameter")));
+    let r = client()
+        .post(format!("{}/authenticate?x=1", f.admin_url))
+        .json(&json!({"type": "local", "username": "alice", "password": "pw"}))
+        .send()
+        .await
+        .unwrap();
+    let (st, b) = read(r).await;
+    assert_eq!((st, b["code"].as_str()), (400, Some("unknown_parameter")));
+}
+
+#[tokio::test]
+async fn unknown_paths_and_wrong_methods_answer_the_json_envelope() {
+    let (f, tok) = setup().await;
+    let (st, b) = get(&f, &tok, "/v1/nothing-here").await;
+    assert_eq!((st, b["code"].as_str()), (404, Some("not_found")));
+    assert!(b["message"].is_string());
+    let r = client()
+        .delete(format!("{}/v1/approvals", f.admin_url))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 405);
+    let allow = r.headers()["allow"].to_str().unwrap().to_string();
+    assert!(allow.contains("GET"), "{allow}");
+    let (_, b) = read(r).await;
+    assert_eq!(b["code"], "method_not_allowed");
 }

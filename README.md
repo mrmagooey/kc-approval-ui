@@ -6,7 +6,7 @@ It is a Rust (axum 0.7) backend-for-frontend with an embedded vanilla-JS UI. The
 session token server-side (page JavaScript never sees it) and proxies the coordinator's `/v1/approvals*` API on the admin
 listener (port 9002). People see their pending approvals live, with the full arguments, can approve or deny with one
 click, and can browse a history of resolved approvals. Design: `docs/superpowers/specs/2026-11-20-approval-ui-design.md`.
-Targets kubeclaw-core `main` 41f3d5ba or later (`docs/ADMIN-API.md`, "User approvals").
+Targets kubeclaw-core `main` 41f3d5ba or later (`docs/ADMIN-API.md`, "User approvals"). For the unified error envelope and strict input (`unknown_field`, `invalid_manifest`, `name_mismatch`, `unknown_parameter`, `invalid_<name>`; see CHANGELOG) use core branch `api/cycle-b` or later; `kca-fake` mirrors that behaviour.
 
 Each approval shows the assistant's own stated reason for the call when the core provides one (the `rationale` field,
 present only with cores that have the tool-call rationale feature; older cores still work and the card says "No reason

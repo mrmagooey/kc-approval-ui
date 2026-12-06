@@ -7,29 +7,32 @@
 //! named) and docs/ADMIN-API.md "Registry". Where a test of this crate pins something core does not do, it is called out.
 //!
 //! - **Grants.** Every route needs a live bearer token (else 401 `unauthorized`, like the other routes), then a grant on
-//!   `admin:tools`: the verb `read` for the two GETs, `admin` for PUT and DELETE (`require_admin_grant`). A refusal is
+//!   `admin:tools`: the verb `read` for the two GETs, `admin` for PUT and DELETE (`require_admin_grant`). The query is
+//!   checked after the grant (`StrictQuery`): on every route an unknown key is 400 `unknown_parameter`, a repeated one
+//!   `duplicate_parameter` (both with `field`). A refusal is
 //!   `403 {code: "forbidden", message, required_permission: "admin:tools", required_verb}` (`AdminError::forbidden`
 //!   in `error.rs`). `bare_403` turns every 403 into an empty body, the shape of a proxy or an older core.
 //! - **List.** `{items, next_cursor}` sorted by name (`Page::from_all`, `pagination.rs`); `limit` 1..=500, default 100,
-//!   else 400 `invalid_limit` with `field: "limit"` (core also rejects a non-numeric `limit`, but as `invalid_query`;
-//!   this fake answers `invalid_limit` for it too); the cursor is the base64url (no padding) of the JSON array holding
-//!   the last name of the page (`encode_cursor`), a malformed one is 400 `invalid_cursor` with `field: "cursor"`; an
-//!   unknown query key is ignored (`serde` default).
+//!   else 400 `invalid_limit` with `field: "limit"` (also for a non-numeric one, core parses it as `u32`); the cursor is the base64url (no padding) of the JSON array holding
+//!   the last name of the page (`encode_cursor`), a malformed one is 400 `invalid_cursor` with `field: "cursor"`.
 //! - **GET one.** The manifest, with `requires_approval` and `parallel_safe` always present (core serialises its
 //!   `ToolManifest` with both booleans defaulted to `false`); object members sorted at every level (`serde_json`
 //!   without `preserve_order`), so two GETs are byte-identical. A missing tool is 404 `not_found`
 //!   "no tool named `<name>`".
 //! - **PUT.** Upsert: 201 when created, 200 when updated; the body is what a GET would return, plus `warnings` only when
 //!   there are any (`put_response`). The only warning simulated is `parallel_safe` with `requires_approval`, with core's
-//!   exact text (`validation::parallel_safe_warnings`). Validation failures are `400 bad_request` (core's
-//!   `(StatusCode::BAD_REQUEST, message)` bridge) and, unlike core, always carry `field` naming the member. Checks, in
-//!   order: the body is a JSON object; the required members (`name image description args_json_schema credentials
-//!   timeout_seconds needs_workspace`) and the allowed members (`crates/proto/schemas/manifest-tool.schema.json`
-//!   `properties`, `additionalProperties: false`) and each member's type and range; the URL name equals the manifest's;
-//!   `name` is not reserved (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`; `validation::is_reserved_name`; the fake checks
+//!   exact text (`validation::parallel_safe_warnings`). Validation failures are `400 invalid_manifest` with
+//!   `field` naming the member (core: the dotted path of the schema error, none for a failure at the root; the fake adds it
+//!   for the reserved-name rule too), except an unknown member, which is `400 unknown_field` with `field` = the member
+//!   (`manifest_error.rs`; the fake only knows top-level members), and a URL name that differs from the manifest's,
+//!   `400 name_mismatch` with `field: "name"`, checked last as core does. Checks, in order: the body is a JSON object; the
+//!   required members (`name image description args_json_schema credentials timeout_seconds needs_workspace`) and the
+//!   allowed members (`crates/proto/schemas/manifest-tool.schema.json` `properties`, `additionalProperties: false`) and
+//!   each member's type and range; `name` is not reserved (`kubeclaw`, `kubeclaw_*`, `kubeclaw-*`; `validation::is_reserved_name`; the fake checks
 //!   it before the name pattern so `kubeclaw-x` gets the reserved message, where core's schema would answer first);
-//!   `name` matches `^[a-z0-9_]+$`; `image` matches `^[^\s]+@sha256:[a-f0-9]{64}$`; the volumes rule below.
-//!   A body that is not JSON at all is core's `AdminJson` rejection (`invalid_json`), before the handler runs.
+//!   `name` matches `^[a-z0-9_]+$`; `image` matches `^[^\s]+@sha256:[a-f0-9]{64}$`; the volumes rule below; the URL name.
+//!   A body that is not JSON is `400 invalid_json`, one without a JSON content type `400 invalid_content_type` (core's
+//!   `StrictJson`), both after the grant and the query check.
 //! - **Volumes (`admin:volumes`).** A manifest naming a volume class the stored manifest did not name (any class, for a
 //!   new tool) needs `admin` on `admin:volumes`, else 403 `forbidden` with core's text "this operation requires the
 //!   `admin admin:volumes` permission" and the two `required_*` members (core: `PutToolError::NeedsVolumesAdmin`).
@@ -40,12 +43,12 @@
 //! - **Stats** count requests after the grant check, per kind: list, get, put (whether or not validation then fails),
 //!   delete.
 //!
-//! - **Validation fidelity warning (downstream tests).** Core's schema and reserved-name 400s are `bad_request` with NO
-//!   `field` member; this fake adds `field` and a message naming the member for convenience. Tests of other components
+//! - **Validation fidelity warning (downstream tests).** Core's reserved-name `invalid_manifest` carries NO `field` member
+//!   (a schema failure carries the dotted path); this fake adds `field` and a message naming the member for convenience. Tests of other components
 //!   must not rely on `field`, and must not assert that a message contains the member name or any validation message text
 //!   (reserved, name mismatch, pattern, type): the check order here also differs from core's (see the PUT paragraph), so
 //!   only the status and `code` are contract. A test that wants core's exact shape can use `fail_next {path, method:
-//!   "PUT", status: 400, body: {code: "bad_request", message}}`.
+//!   "PUT", status: 400, body: {code: "invalid_manifest", message}}`.
 //! - **Serving.** Every served manifest (GET one, list items, PUT response) is normalised as core re-serialises it (see
 //!   `view`): `credentials`, `resources`, `uses` (`llm` and `capabilities` always; `embeddings`/`chat`/`attachments` only
 //!   when true), the two booleans always; `user_services` false and empty `volumes` omitted. `/control/tools` and the
@@ -81,7 +84,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::admin::{bearer, unauthorized};
-use crate::json::{bad, err, AdminJson};
+use crate::json::{bad, err, limit_param, param, parse_json, strict_query};
 use crate::state::{Inner, Shared};
 
 type S = State<Arc<Shared>>;
@@ -265,12 +268,6 @@ fn view(stored: &Value) -> Value {
     v
 }
 
-fn query_param(uri: &Uri, key: &str) -> Option<String> {
-    url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.into_owned())
-}
-
 fn decode_cursor(c: &str) -> Option<String> {
     let bytes = URL_SAFE_NO_PAD.decode(c).ok()?;
     let parts: Vec<String> = serde_json::from_slice(&bytes).ok()?;
@@ -291,14 +288,15 @@ pub async fn list(State(s): S, headers: HeaderMap, uri: Uri) -> Response {
         tokio::time::sleep(delay).await;
     }
     let g = s.lock();
-    let limit = match query_param(&uri, "limit") {
-        None => 100,
-        Some(l) => match l.parse::<usize>() {
-            Ok(n) if (1..=500).contains(&n) => n,
-            _ => return bad("invalid_limit", "limit must be between 1 and 500", "limit"),
-        },
+    let q = match strict_query(uri.query(), &["limit", "cursor"]) {
+        Ok(q) => q,
+        Err(r) => return r,
     };
-    let after = match query_param(&uri, "cursor").map(|c| decode_cursor(&c)) {
+    let limit = match limit_param(&q, 100, 500) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let after = match param(&q, "cursor").map(decode_cursor) {
         None => None,
         Some(Some(n)) => Some(n),
         Some(None) => return bad("invalid_cursor", "the cursor is not valid", "cursor"),
@@ -319,10 +317,18 @@ pub async fn list(State(s): S, headers: HeaderMap, uri: Uri) -> Response {
     Json(json!({"items": items, "next_cursor": next})).into_response()
 }
 
-pub async fn get_one(State(s): S, headers: HeaderMap, Path(name): Path<String>) -> Response {
+pub async fn get_one(
+    State(s): S,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    uri: Uri,
+) -> Response {
     let delay = {
         let mut g = s.lock();
         if let Err(r) = gate(&g, &headers, Verb::Read) {
+            return r;
+        }
+        if let Err(r) = strict_query(uri.query(), &[]) {
             return r;
         }
         g.tools_stats.gets += 1;
@@ -338,9 +344,17 @@ pub async fn get_one(State(s): S, headers: HeaderMap, Path(name): Path<String>) 
     }
 }
 
-pub async fn delete(State(s): S, headers: HeaderMap, Path(name): Path<String>) -> Response {
+pub async fn delete(
+    State(s): S,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    uri: Uri,
+) -> Response {
     let mut g = s.lock();
     if let Err(r) = gate(&g, &headers, Verb::Admin) {
+        return r;
+    }
+    if let Err(r) = strict_query(uri.query(), &[]) {
         return r;
     }
     g.tools_stats.deletes += 1;
@@ -363,7 +377,8 @@ pub async fn put(
     State(s): S,
     headers: HeaderMap,
     Path(name): Path<String>,
-    AdminJson(body): AdminJson<Value>,
+    uri: Uri,
+    raw: axum::body::Bytes,
 ) -> Response {
     let delay = {
         let mut g = s.lock();
@@ -372,6 +387,14 @@ pub async fn put(
         }
         g.tools_stats.puts += 1;
         g.tools_put_delay
+    };
+    // As core's extractors, after the grant: the query, then the body (content type, JSON).
+    if let Err(r) = strict_query(uri.query(), &[]) {
+        return r;
+    }
+    let body: Value = match parse_json(&headers, &raw) {
+        Ok(b) => b,
+        Err(r) => return r,
     };
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
@@ -426,8 +449,19 @@ fn classes(m: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
+/// `400 invalid_manifest` with the member (a dotted path) in `field`.
 fn invalid(field: &str, message: String) -> Response {
-    bad("bad_request", &message, field)
+    bad("invalid_manifest", &message, field)
+}
+
+/// `400 invalid_manifest` without `field`: core has none for a failure at the root of the document.
+fn invalid_root(message: &str) -> Response {
+    err(
+        StatusCode::BAD_REQUEST,
+        "invalid_manifest",
+        message,
+        json!({}),
+    )
 }
 
 fn is_int_in(v: &Value, lo: i64, hi: i64) -> bool {
@@ -468,18 +502,19 @@ fn class_pattern(s: &str) -> bool {
 #[allow(clippy::result_large_err)]
 fn validate(url_name: &str, body: &Value) -> Result<Map<String, Value>, Response> {
     let Some(m) = body.as_object() else {
-        return Err(invalid(
-            "manifest",
-            "the manifest must be a JSON object".into(),
-        ));
+        return Err(invalid_root("the manifest must be a JSON object"));
     };
     for k in REQUIRED {
         if !m.contains_key(k) {
-            return Err(invalid(k, format!("missing required member \"{k}\"")));
+            return Err(invalid_root(&format!("\"{k}\" is a required property")));
         }
     }
     if let Some(k) = m.keys().find(|k| !ALLOWED.contains(&k.as_str())) {
-        return Err(invalid(k, format!("unknown member \"{k}\"")));
+        return Err(bad(
+            "unknown_field",
+            &format!("`{k}` is not a field of this request"),
+            k,
+        ));
     }
     let ty = |k: &str, ok: bool, what: &str| -> Result<(), Response> {
         if ok {
@@ -531,12 +566,6 @@ fn validate(url_name: &str, body: &Value) -> Result<Map<String, Value>, Response
         }
     }
     let name = m["name"].as_str().unwrap_or_default();
-    if name != url_name {
-        return Err(invalid(
-            "name",
-            format!("URL name {url_name:?} does not match manifest name {name:?}"),
-        ));
-    }
     if name == "kubeclaw" || name.starts_with("kubeclaw_") || name.starts_with("kubeclaw-") {
         return Err(invalid(
             "name",
@@ -553,6 +582,14 @@ fn validate(url_name: &str, body: &Value) -> Result<Map<String, Value>, Response
         return Err(invalid(
             "image",
             "\"image\" must match ^[^\\s]+@sha256:[a-f0-9]{64}$".to_string(),
+        ));
+    }
+    // Core checks the URL name last, once the manifest is otherwise valid.
+    if name != url_name {
+        return Err(bad(
+            "name_mismatch",
+            &format!("the URL value {url_name:?} does not match the body's `name` {name:?}"),
+            "name",
         ));
     }
     Ok(m.clone())

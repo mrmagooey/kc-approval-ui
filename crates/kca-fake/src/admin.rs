@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
-use crate::json::{bad, err, AdminJson, AdminQuery};
+use crate::json::{bad, err, limit_param, param, strict_query, AdminJson};
 use crate::state::{Ev, Shared, TokenInfo, CLIENT_ID, IDP_SECRET};
 
 type S = State<Arc<Shared>>;
@@ -82,7 +82,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
             post(crate::delegated::decide),
         )
         .route("/v1/access-grants", get(crate::delegated::grants))
+        .fallback(crate::json::fallback)
         .layer(middleware::from_fn_with_state(shared.clone(), fail_next))
+        .layer(middleware::from_fn(crate::json::seal_405))
         .with_state(shared)
 }
 
@@ -132,7 +134,7 @@ async fn fail_next(State(s): S, req: Request, next: Next) -> Response {
 
 /// The body of `POST /authenticate`, as upstream's `Credentials`.
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Credentials {
     Local { username: String, password: String },
     Oidc { id_token: String },
@@ -150,7 +152,14 @@ fn verify_id_token(s: &Shared, token: &str) -> Option<String> {
     data.claims.get("sub")?.as_str().map(str::to_string)
 }
 
-async fn authenticate(State(s): S, AdminJson(creds): AdminJson<Credentials>) -> Response {
+async fn authenticate(
+    State(s): S,
+    RawQuery(raw): RawQuery,
+    AdminJson(creds): AdminJson<Credentials>,
+) -> Response {
+    if let Err(r) = strict_query(raw.as_deref(), &[]) {
+        return r;
+    }
     let key = match &creds {
         Credentials::Local { username, .. } => username.clone(),
         Credentials::Oidc { .. } => String::new(),
@@ -210,21 +219,29 @@ async fn authenticate(State(s): S, AdminJson(creds): AdminJson<Credentials>) -> 
     Json(json!({"token": token})).into_response()
 }
 
-async fn whoami(State(s): S, headers: HeaderMap) -> Response {
+async fn whoami(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     let g = s.lock();
     match bearer(&headers).and_then(|t| g.user_for_token(&t)) {
-        Some(u) => Json(json!({"user_id": u.id, "username": u.username})).into_response(),
+        Some(u) => {
+            if let Err(r) = strict_query(raw.as_deref(), &[]) {
+                return r;
+            }
+            Json(json!({"user_id": u.id, "username": u.username})).into_response()
+        }
         None => unauthorized(),
     }
 }
 
-async fn logout(State(s): S, headers: HeaderMap) -> Response {
+async fn logout(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     let mut g = s.lock();
     let Some(tok) = bearer(&headers) else {
         return unauthorized();
     };
     if g.user_for_token(&tok).is_none() {
         return unauthorized();
+    }
+    if let Err(r) = strict_query(raw.as_deref(), &[]) {
+        return r;
     }
     g.tokens.remove(&tok);
     g.logout_count += 1;
@@ -240,13 +257,6 @@ pub(crate) fn approver(g: &crate::state::Inner, headers: &HeaderMap) -> Result<U
         .ok_or_else(unauthorized)
 }
 
-#[derive(Deserialize)]
-struct ListQuery {
-    state: Option<String>,
-    limit: Option<u32>,
-    cursor: Option<String>,
-}
-
 pub(crate) const STATES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
 
 pub(crate) fn decode_cursor(c: &str) -> Option<(i64, Uuid)> {
@@ -256,13 +266,22 @@ pub(crate) fn decode_cursor(c: &str) -> Option<(i64, Uuid)> {
     Some((ts.parse().ok()?, id.parse().ok()?))
 }
 
-async fn list(State(s): S, headers: HeaderMap, AdminQuery(q): AdminQuery<ListQuery>) -> Response {
+async fn list(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     let g = s.lock();
     let me = match approver(&g, &headers) {
         Ok(me) => me,
         Err(r) => return r,
     };
-    if let Some(st) = &q.state {
+    let q = match strict_query(raw.as_deref(), &["state", "limit", "cursor"]) {
+        Ok(q) => q,
+        Err(r) => return r,
+    };
+    let limit = match limit_param(&q, 100, 500) {
+        Ok(n) => n,
+        Err(r) => return r,
+    };
+    let state_q = param(&q, "state").map(str::to_string);
+    if let Some(st) = &state_q {
         if !STATES.contains(&st.as_str()) {
             return bad(
                 "invalid_state",
@@ -271,12 +290,7 @@ async fn list(State(s): S, headers: HeaderMap, AdminQuery(q): AdminQuery<ListQue
             );
         }
     }
-    let limit = match q.limit {
-        None => 100,
-        Some(n) if (1..=500).contains(&n) => n as usize,
-        Some(_) => return bad("invalid_limit", "limit must be between 1 and 500", "limit"),
-    };
-    let after = match q.cursor.as_deref().map(decode_cursor) {
+    let after = match param(&q, "cursor").map(decode_cursor) {
         None => None,
         Some(Some(k)) => Some(k),
         Some(None) => return bad("invalid_cursor", "the cursor is not valid", "cursor"),
@@ -284,7 +298,7 @@ async fn list(State(s): S, headers: HeaderMap, AdminQuery(q): AdminQuery<ListQue
     let mut rows: Vec<&crate::state::Approval> = g
         .approvals
         .iter()
-        .filter(|a| a.owner == me && q.state.as_ref().is_none_or(|st| &a.state == st))
+        .filter(|a| a.owner == me && state_q.as_ref().is_none_or(|st| &a.state == st))
         .filter(|a| after.is_none_or(|k| a.key() < k))
         .collect();
     rows.sort_by_key(|a| std::cmp::Reverse(a.key()));
@@ -297,12 +311,20 @@ async fn list(State(s): S, headers: HeaderMap, AdminQuery(q): AdminQuery<ListQue
     Json(json!({"items": items, "next_cursor": next})).into_response()
 }
 
-async fn get_one(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> Response {
+async fn get_one(
+    State(s): S,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
     let g = s.lock();
     let me = match approver(&g, &headers) {
         Ok(me) => me,
         Err(r) => return r,
     };
+    if let Err(r) = strict_query(raw.as_deref(), &[]) {
+        return r;
+    }
     let found = id
         .parse::<Uuid>()
         .ok()
@@ -314,6 +336,7 @@ async fn get_one(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> Res
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DecisionBody {
     decision: String,
     arguments_sha256: String,
@@ -323,6 +346,7 @@ async fn decide(
     State(s): S,
     headers: HeaderMap,
     Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
     AdminJson(b): AdminJson<DecisionBody>,
 ) -> Response {
     let mut g = s.lock();
@@ -330,6 +354,9 @@ async fn decide(
         Ok(me) => me,
         Err(r) => return r,
     };
+    if let Err(r) = strict_query(raw.as_deref(), &[]) {
+        return r;
+    }
     let Ok(id) = id.parse::<Uuid>() else {
         return not_found();
     };
@@ -408,7 +435,7 @@ fn sse(name: &str, data: &Value) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
-async fn events(State(s): S, headers: HeaderMap) -> Response {
+async fn events(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     let delay = {
         let mut g = s.lock();
         g.stream_requests += 1;
@@ -423,6 +450,9 @@ async fn events(State(s): S, headers: HeaderMap) -> Response {
             Ok(me) => me,
             Err(r) => return r,
         };
+        if let Err(r) = strict_query(raw.as_deref(), &[]) {
+            return r;
+        }
         let mine = g.streams_by_user.get(&me).copied().unwrap_or(0);
         if mine >= g.stream_cap {
             return err(

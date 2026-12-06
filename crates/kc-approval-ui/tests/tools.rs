@@ -616,13 +616,18 @@ async fn core_400_passes_through_with_message_and_field() {
     tag_only["image"] = json!("registry.invalid/alpha:latest");
     let mut unknown = manifest("alpha");
     unknown["bogus"] = json!(1);
-    for (name, m, field) in [
-        ("alpha", tag_only, "image"),
-        ("alpha", unknown, "bogus"),
-        ("kubeclaw_x", manifest("kubeclaw_x"), "name"),
+    for (name, m, code, field) in [
+        ("alpha", tag_only, "invalid_manifest", "image"),
+        ("alpha", unknown, "unknown_field", "bogus"),
+        (
+            "kubeclaw_x",
+            manifest("kubeclaw_x"),
+            "invalid_manifest",
+            "name",
+        ),
     ] {
         let (st, v) = put_json(&e, &c, name, json!({"manifest": m, "etag": null})).await;
-        assert_eq!((st, code_of(&v)), (400, "bad_request"), "{v}");
+        assert_eq!((st, code_of(&v)), (400, code), "{v}");
         assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
         assert_eq!(v["field"], field, "{v}");
     }

@@ -1,10 +1,8 @@
-//! Request extractors and error bodies matching upstream's `AdminJson` / `AdminQuery` (admin/mod.rs, pagination.rs):
+//! Request extractors and error bodies matching upstream's `StrictJson` / `StrictQuery` (admin/strict.rs, admin/envelope.rs):
 //! fixed message text, a field name only when serde reports one, never the offending value.
 
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, FromRequestParts, Request};
-use axum::http::request::Parts;
-use axum::http::StatusCode;
+use axum::extract::{FromRequest, Request};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
@@ -36,7 +34,79 @@ pub fn invalid_body() -> Response {
     )
 }
 
-/// `Json<T>` with upstream's rejection mapping.
+/// Whether the headers announce a JSON body (`application/json` or any `+json` type), as core's `is_json`.
+pub fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|m| m.trim().to_ascii_lowercase())
+        .is_some_and(|m| m == "application/json" || m.ends_with("+json"))
+}
+
+/// A name fit to echo: the parameter or field name the caller sent, capped, never a value.
+fn echoable(name: &str) -> String {
+    name.chars().take(64).collect()
+}
+
+pub fn invalid_content_type() -> Response {
+    err(
+        StatusCode::BAD_REQUEST,
+        "invalid_content_type",
+        "the request needs a `Content-Type: application/json` header",
+        json!({}),
+    )
+}
+
+/// The name in the first backtick pair of a serde message (`unknown field `x`, expected ...`).
+fn quoted(msg: &str) -> Option<&str> {
+    msg.split_once('`')?.1.split_once('`').map(|(n, _)| n)
+}
+
+/// The 400 for a body that does not parse into the route's struct (which carries `deny_unknown_fields`): `invalid_json`,
+/// `unknown_field`, `missing_field`, else `invalid_body`.
+pub fn body_error(e: &serde_json::Error) -> Response {
+    if e.is_syntax() || e.is_eof() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            "the request body is not valid JSON",
+            json!({}),
+        );
+    }
+    let msg = e.to_string();
+    let name = quoted(&msg).map(echoable);
+    match (name, msg.as_str()) {
+        (Some(n), m) if m.starts_with("unknown field") => bad(
+            "unknown_field",
+            &format!("`{n}` is not a field of this request"),
+            &n,
+        ),
+        (Some(n), m) if m.starts_with("missing field") => {
+            bad("missing_field", &format!("the field `{n}` is required"), &n)
+        }
+        _ => err(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            "the request body does not match the expected shape",
+            json!({}),
+        ),
+    }
+}
+
+/// A body checked and parsed as core's `StrictJson` does (content type, then JSON, then shape).
+#[allow(clippy::result_large_err)]
+pub fn parse_json<T: serde::de::DeserializeOwned>(
+    headers: &HeaderMap,
+    bytes: &[u8],
+) -> Result<T, Response> {
+    if !is_json(headers) {
+        return Err(invalid_content_type());
+    }
+    serde_json::from_slice(bytes).map_err(|e| body_error(&e))
+}
+
+/// `StrictJson<T>`: `T` must carry `#[serde(deny_unknown_fields)]`.
 pub struct AdminJson<T>(pub T);
 
 #[axum::async_trait]
@@ -44,78 +114,93 @@ impl<T: serde::de::DeserializeOwned, S: Send + Sync> FromRequest<S> for AdminJso
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, Response> {
-        match Json::<T>::from_request(req, state).await {
-            Ok(Json(v)) => Ok(Self(v)),
-            Err(rej) => Err(match &rej {
-                JsonRejection::JsonDataError(_) => match field_from_serde_text(&rej.body_text()) {
-                    Some(f) => err(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_body",
-                        &format!("the request body has a missing or invalid `{f}` field"),
-                        json!({"field": f}),
-                    ),
-                    None => err(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_body",
-                        "the request body does not match the expected shape",
-                        json!({}),
-                    ),
-                },
-                JsonRejection::JsonSyntaxError(_) => err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_json",
-                    "the request body is not valid JSON",
-                    json!({}),
-                ),
-                JsonRejection::MissingJsonContentType(_) => err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_content_type",
-                    "the request needs a `Content-Type: application/json` header",
-                    json!({}),
-                ),
-                _ => invalid_body(),
-            }),
+        let headers = req.headers().clone();
+        if !is_json(&headers) {
+            return Err(invalid_content_type());
         }
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|_| invalid_body())?;
+        parse_json(&headers, &bytes).map(Self)
     }
 }
 
-fn field_from_serde_text(text: &str) -> Option<String> {
-    let rest = text.split_once("target type: ").map(|(_, r)| r)?;
-    let ident = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-'))
-    };
-    for marker in ["missing field `", "unknown field `"] {
-        if let Some((_, after)) = rest.split_once(marker) {
-            if let Some((name, _)) = after.split_once('`') {
-                if ident(name) {
-                    return Some(name.to_string());
-                }
-            }
+/// The query of a strict route: every parameter must be one of `allowed`, none may repeat (`400 unknown_parameter`,
+/// `400 duplicate_parameter`, each with `field`); the values come back in order.
+#[allow(clippy::result_large_err)]
+pub fn strict_query(
+    raw: Option<&str>,
+    allowed: &[&str],
+) -> Result<Vec<(String, String)>, Response> {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for (k, v) in url::form_urlencoded::parse(raw.unwrap_or("").as_bytes()) {
+        if !allowed.contains(&k.as_ref()) {
+            return Err(bad(
+                "unknown_parameter",
+                "that is not a parameter of this route",
+                &echoable(&k),
+            ));
         }
+        if seen.iter().any(|(n, _)| *n == k) {
+            return Err(bad(
+                "duplicate_parameter",
+                "a parameter was given more than once",
+                &k,
+            ));
+        }
+        seen.push((k.into_owned(), v.into_owned()));
     }
-    let (path, _) = rest.split_once(": ")?;
-    (ident(path) && path != ".").then(|| path.to_string())
+    Ok(seen)
 }
 
-/// `Query<T>` that rejects with `400 invalid_query`.
-pub struct AdminQuery<T>(pub T);
+pub fn param<'a>(q: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    q.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
 
-#[axum::async_trait]
-impl<T: serde::de::DeserializeOwned, S: Send + Sync> FromRequestParts<S> for AdminQuery<T> {
-    type Rejection = Response;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Response> {
-        axum::extract::Query::<T>::try_from_uri(&parts.uri)
-            .map(|q| AdminQuery(q.0))
-            .map_err(|_| {
-                err(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_query",
-                    "a query parameter is missing or invalid",
-                    json!({}),
-                )
-            })
+/// `limit` of a strict query: a number in `1..=max`, else `400 invalid_limit` (core parses it as `u32`, so a non-number is the
+/// same code).
+#[allow(clippy::result_large_err)]
+pub fn limit_param(q: &[(String, String)], default: usize, max: usize) -> Result<usize, Response> {
+    match param(q, "limit") {
+        None => Ok(default),
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if (1..=max).contains(&n) => Ok(n),
+            _ => Err(bad(
+                "invalid_limit",
+                &format!("limit must be between 1 and {max}"),
+                "limit",
+            )),
+        },
     }
+}
+
+/// The router's net (core's `envelope::seal`) for what axum answers without a body: `405` becomes the JSON envelope, keeping
+/// `Allow`. (A bodiless 404 or 403 a handler chose, to simulate an older core, is left as it is.)
+pub async fn seal_405(req: Request, next: axum::middleware::Next) -> Response {
+    let resp = next.run(req).await;
+    if resp.status() != StatusCode::METHOD_NOT_ALLOWED
+        || resp.headers().contains_key(header::CONTENT_TYPE)
+    {
+        return resp;
+    }
+    let mut out = err(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "this route does not take that method",
+        json!({}),
+    );
+    if let Some(a) = resp.headers().get(header::ALLOW) {
+        out.headers_mut().insert(header::ALLOW, a.clone());
+    }
+    out
+}
+
+/// The fallback for an unknown path: `404 not_found` as JSON.
+pub async fn fallback() -> Response {
+    err(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "no such route",
+        json!({}),
+    )
 }

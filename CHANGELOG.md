@@ -2,6 +2,17 @@
 
 ## Unreleased / 0.1.0
 
+- Core's error and strictness changes (kubeclaw-core `api/cycle-b`, `docs/ADMIN-API.md` "Errors"): every error is one JSON envelope
+  (`code`, `message`, `field?`), unknown query parameters and body fields are refused on every route, and generic codes became
+  specific ones. The BFF needed no change (it forwards only the keys core accepts and passes `code`/`message`/`field` through);
+  what shows in the UI: in the Tools editor an unknown manifest property is `unknown_field` (shown as "kubeclaw does not accept the
+  property "limits.zzz". Remove it from the manifest and save again."), any other manifest failure is `invalid_manifest` (core's
+  message, plus "(field: path)" when core names the member; `bad_request` is gone), a body that names another tool is
+  `name_mismatch`. `kca-fake` mirrors this: `unknown_parameter`/`duplicate_parameter`/`invalid_<name>` (e.g. `limit=abc` is
+  `invalid_limit`, not `invalid_query`) on every route, `unknown_field`/`missing_field` for login and decision bodies, tools
+  `invalid_manifest`/`unknown_field`/`name_mismatch`, and JSON `not_found` / `method_not_allowed` (with `Allow`) for unknown paths and
+  wrong methods. Needs a kubeclaw-core with these changes for the fake and the real backend to agree; an older core still works
+  (the UI reads only `code`, `message` and `field`).
 - Acting for others tab (needs kubeclaw-core with delegated access, `feat/delegated-access`): the people the signed-in user
   acts for and what each grant allows; their pending approvals live, grouped by person, on the user's own card layout with a
   line saying whose request it is, arguments and Approve/Deny only where core says `can_decide`, otherwise one line saying why
