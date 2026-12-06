@@ -46,7 +46,7 @@ const IDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IDP_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// The best-effort upstream logout of a user's own session must not hold the response long.
 const LOGOUT_WAIT: Duration = Duration::from_secs(5);
-/// Bound on the upstream logout of a token whose whoami failed.
+/// Bound on the upstream logout of a token whose session object could not be read.
 const DROP_TOKEN_WAIT: Duration = Duration::from_secs(3);
 
 pub fn routes() -> Router<AppState> {
@@ -161,7 +161,7 @@ fn throttled(w: Duration) -> Response {
 
 // ---- finishing a sign-in ---------------------------------------------------------------------
 
-/// Turns a fresh upstream token into a session. If whoami fails the token is dropped (logged out
+/// Turns a fresh upstream token into a session. If the session object cannot be read the token is dropped (logged out
 /// upstream, best effort) and no session exists.
 ///
 /// A session the request already carried (`previous`) is replaced: it is removed just before the
@@ -180,19 +180,30 @@ fn upstream_failure(e: &UpstreamError) -> String {
 
 async fn establish(
     state: &AppState,
-    token: SecretString,
+    login: upstream::Login,
     previous: Option<SessionId>,
 ) -> Result<(SessionId, Duration), ()> {
-    let who = match state.upstream.whoami(&token).await {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::warn!(error = %upstream_failure(&e), "sign-in: the follow-up whoami failed");
-            let _ = tokio::time::timeout(DROP_TOKEN_WAIT, state.upstream.logout(&token)).await;
-            return Err(());
-        }
+    let token = login.token;
+    // The session object that came with the login; when it is missing or unreadable, ask for it.
+    let who = match login.info {
+        Some(w) => w,
+        None => match state.upstream.session(&token).await {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!(error = %upstream_failure(&e), "sign-in: the follow-up GET /v1/session failed");
+                let _ = tokio::time::timeout(DROP_TOKEN_WAIT, state.upstream.logout(&token)).await;
+                return Err(());
+            }
+        },
     };
     let replaced = previous.and_then(|p| state.sessions.remove(&p));
-    let (id, mut evicted) = state.sessions.create(who.user_id, &who.username, token);
+    let (id, mut evicted) = state.sessions.create_with(
+        who.user_id,
+        &who.username,
+        token,
+        who.meta,
+        who.expires_at_ms,
+    );
     evicted.extend(replaced.map(|s| s.token));
     for t in evicted {
         let up = state.upstream.clone();
@@ -286,9 +297,9 @@ async fn login(
         .authenticate_local(&creds.username, &password)
         .await
     {
-        Ok(token) => {
+        Ok(login) => {
             reservation.success();
-            match establish(&st, token, session_id_from(&headers, &st.config)).await {
+            match establish(&st, login, session_id_from(&headers, &st.config)).await {
                 Ok((id, remaining)) => (
                     StatusCode::NO_CONTENT,
                     [(
@@ -624,15 +635,15 @@ async fn oidc_callback(
         tracing::warn!("oidc id_token nonce mismatch");
         return generic();
     }
-    let token = match st.upstream.authenticate_oidc(&id_token).await {
-        Ok(t) => t,
+    let login = match st.upstream.authenticate_oidc(&id_token).await {
+        Ok(l) => l,
         Err(UpstreamError::Throttled { retry_after }) => {
             return failure_page(&st.config, Failure::Throttled(retry_after))
         }
         Err(UpstreamError::OidcDisabled) => return failure_page(&st.config, Failure::Disabled),
         Err(_) => return generic(),
     };
-    let Ok((id, remaining)) = establish(&st, token, session_id_from(&headers, &st.config)).await
+    let Ok((id, remaining)) = establish(&st, login, session_id_from(&headers, &st.config)).await
     else {
         return generic();
     };

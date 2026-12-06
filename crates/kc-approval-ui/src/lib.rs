@@ -10,6 +10,7 @@ pub mod errors;
 pub mod http;
 pub mod hub;
 pub mod limiter;
+pub mod permissions;
 pub mod secret;
 pub mod session;
 pub mod tools;

@@ -123,13 +123,6 @@ impl ToolsGrant {
             _ => None,
         }
     }
-
-    pub fn allows(self, verb: Verb) -> bool {
-        match verb {
-            Verb::Read => matches!(self, Self::Read | Self::Admin),
-            Verb::Admin => self == Self::Admin,
-        }
-    }
 }
 
 const REQUIRED: [&str; 7] = [
@@ -198,7 +191,7 @@ fn gate(g: &Inner, headers: &HeaderMap, verb: Verb) -> Result<(), Response> {
     let user = bearer(headers)
         .and_then(|t| g.user_for_token(&t))
         .ok_or_else(unauthorized)?;
-    if user.tools_grant.allows(verb) {
+    if user.allows(verb.word(), "admin:tools") {
         Ok(())
     } else {
         Err(forbidden(g, "admin:tools", verb, None))

@@ -134,16 +134,10 @@ test('a tools deep link without access lands on Pending with the notice', async 
   }
 });
 
-test('a transient probe failure keeps the tab and Try again recovers', async ({ page, stack }) => {
+test('a transient list failure keeps the tab and Try again recovers', async ({ page, stack }) => {
   {
     await seed(stack, [tool('alpha')]);
-    await user(stack, 'reader', 'read');
-    await stack.control('/control/fail_next', { path: LIST, status: 500, method: 'GET' });
-    await page.goto('/login');
-    await T(page, 'username').fill('reader');
-    await T(page, 'password').fill(PASSWORD);
-    await T(page, 'login-submit').click();
-    await expect(T(page, 'me')).toHaveText('reader');
+    await signIn(page, stack, 'reader', 'read');
     await expect(T(page, 'tab-tools')).toBeVisible();
     await stack.control('/control/fail_next', { path: LIST, status: 500, method: 'GET' });
     await T(page, 'tab-tools').click();
@@ -152,6 +146,67 @@ test('a transient probe failure keeps the tab and Try again recovers', async ({ 
     await expect(T(page, 'tool-row')).toHaveCount(1);
     await expect(T(page, 'tools-status')).toBeHidden();
   }
+});
+
+// The tab comes from the session object's grants (computed in the BFF by core's matching rule), with no request to the tools routes.
+const toolsRequests = (page) => {
+  const seen = [];
+  page.on('request', (r) => {
+    const p = new URL(r.url()).pathname;
+    if (p.startsWith('/api/tools')) seen.push(r.method() + ' ' + p);
+  });
+  return seen;
+};
+
+async function signInWith(page, stack, username, extra) {
+  await stack.control('/control/add_user', { username, password: PASSWORD, ...extra });
+  await page.context().clearCookies();
+  await page.goto('/login');
+  await T(page, 'username').fill(username);
+  await T(page, 'password').fill(PASSWORD);
+  await T(page, 'login-submit').click();
+  await expect(T(page, 'me')).toHaveText(username);
+  await expect(T(page, 'tab-tools')).toHaveAttribute('data-probed', '1');
+}
+
+test('the Tools tab follows the session grants, and no probe request is made', async ({ page, stack }) => {
+  const seen = toolsRequests(page);
+  const grant = (resource, verb) => ({ permissions: [{ resource, verb }] });
+  const cases = [
+    ['reader', { tools_grant: 'read' }, true],
+    ['editor', { tools_grant: 'admin' }, true],
+    ['wild', grant('admin:*', 'admin'), true],
+    ['wildread', grant('admin:*', 'read'), true],
+    ['operator', grant('admin:users', 'admin'), false],
+    ['invoker', grant('admin:tools', 'invoke'), false],
+    ['crosskind', grant('tool:*', 'admin'), false],
+    ['plain', {}, false],
+  ];
+  for (const [name, extra, visible] of cases) {
+    await signInWith(page, stack, name, extra);
+    if (visible) await expect(T(page, 'tab-tools'), name).toBeVisible();
+    else await expect(T(page, 'tab-tools'), name).toBeHidden();
+    // The session object said so: nothing asked the tools routes.
+    expect(seen, name).toEqual([]);
+    expect((await stats(stack)).lists, name).toBe(0);
+  }
+  // The route itself agrees with the matcher for the wildcard operator.
+  await signInWith(page, stack, 'wild2', grant('admin:*', 'admin'));
+  await T(page, 'tab-tools').click();
+  await expect(T(page, 'tools-list-view')).toBeVisible();
+  await expect(T(page, 'tools-status')).toBeHidden();
+  expect(seen).toEqual(['GET /api/tools']);
+});
+
+test('a session object without grants falls back to one probe of the list', async ({ page, stack }) => {
+  await stack.control('/control/session_shape', { omit: ['permissions'] });
+  const seen = toolsRequests(page);
+  await signInWith(page, stack, 'reader', { tools_grant: 'read' });
+  await expect(T(page, 'tab-tools')).toBeVisible();
+  expect(seen).toEqual(['GET /api/tools']);
+  await signInWith(page, stack, 'nobody', { tools_grant: 'none' });
+  await expect(T(page, 'tab-tools')).toBeHidden();
+  expect(seen).toEqual(['GET /api/tools', 'GET /api/tools']);
 });
 
 test('list rows show name repository 12 hex and badges and Load more appends the rest', async ({ page, stack }) => {

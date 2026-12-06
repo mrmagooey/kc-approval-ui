@@ -27,8 +27,9 @@
     loggingOut: false,
     probing: false,
     view: 'pending',
-    delegated: { access: 'unknown' }, // as tools.access: 'no' (a backend without the routes) hides the tab and sends a link to Pending
-    tools: { access: 'unknown' }, // 'unknown' until the probe answers, then 'yes' or 'no' (no keeps the tab hidden)
+    features: {}, // the boolean members of the session object's `features`, as /api/me serves them
+    delegated: { access: 'yes' }, // 'no' (features.delegated_access is false) hides the tab and sends a link to Pending
+    tools: { access: 'unknown' }, // 'yes' or 'no' from /api/me (can_read_tools); 'unknown' only while the fallback probe runs (no keeps the tab hidden)
     history: { filter: 'all', cursor: null, loading: false, gen: 0, userMore: 0 },
   };
 
@@ -1021,24 +1022,28 @@
     showView(name);
   }
 
-  // One probe after sign-in decides whether the Tools tab exists at all.
-  async function probeTools() {
-    const result = await T.probe();
-    if (app.leaving) return;
+  // The session object says whether the user may read tools (`can_read_tools`, computed from their grants). When the coordinator did
+  // not say (null), one probe of the list route decides instead.
+  async function decideTools(canRead) {
+    let result = canRead === true ? 'yes' : canRead === false ? 'no' : null;
+    if (result === null) {
+      app.tools.access = 'unknown';
+      result = await T.probe();
+      if (app.leaving) return;
+    }
     app.tools.access = result === 'no' ? 'no' : 'yes';
     $('tab-tools').hidden = result === 'no';
     $('tab-tools').dataset.probed = '1'; // for tests: the tab's visibility is final
     if (R.toolsLinkId(location.hash) || location.hash.startsWith('#tool=')) route();
   }
 
-  // One probe after sign-in decides whether the "Acting for others" tab exists: it stays hidden on a backend without the routes.
-  async function probeDelegated() {
-    const result = await D.probe();
-    if (app.leaving) return;
-    app.delegated.access = result === 'no' ? 'no' : 'yes';
-    $('tab-delegated').hidden = result === 'no';
+  // features.delegated_access false hides the "Acting for others" tab; anything else shows it.
+  function decideDelegated() {
+    const off = app.features.delegated_access === false;
+    app.delegated.access = off ? 'no' : 'yes';
+    $('tab-delegated').hidden = off;
     $('tab-delegated').dataset.probed = '1';
-    if (result === 'no' && R.delegatedLink(location.hash)) route();
+    if (off && R.delegatedLink(location.hash)) route();
   }
 
   // ---- start --------------------------------------------------------------------------------
@@ -1066,9 +1071,10 @@
     }
     app.me = r.body.username;
     app.expiresAt = r.body.session_expires_at;
+    app.features = r.body.features && typeof r.body.features === 'object' ? r.body.features : {};
     $('me').textContent = S(app.me);
     $('session-end').textContent = 'session ends ' + fmtClock(app.expiresAt);
-    A.init({ expired: () => goLogin(true) });
+    A.init({ expired: () => goLogin(true), disabled: () => app.features.activity === false });
     T.init({
       expired: () => goLogin(true),
       toast,
@@ -1111,8 +1117,8 @@
     setInterval(tick, 1000);
     tick();
     connect();
-    probeTools();
-    probeDelegated();
+    decideDelegated();
+    decideTools(r.body.can_read_tools);
     route();
   }
 

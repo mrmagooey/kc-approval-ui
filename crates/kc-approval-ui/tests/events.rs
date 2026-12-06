@@ -129,12 +129,10 @@ async fn events_checks_accept_and_fetch_site_and_sets_headers() {
 
 #[tokio::test]
 async fn one_sessions_expiry_ends_only_its_tabs() {
-    let e = env(Opts {
-        ttl: Duration::from_secs(5),
-        ..Opts::default()
-    })
-    .await;
+    let e = env(Opts::default()).await;
     e.add_user("alice", "pw").await;
+    // The coordinator's session lasts 5 s; the ui's ends with it.
+    e.ctl("set_token_ttl", json!({"ttl_ms": 5000})).await;
     let (ca, _) = e.login("alice", "pw").await;
     tokio::time::sleep(Duration::from_millis(2500)).await;
     let (cb, _) = e.login("alice", "pw").await;

@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::secret::SecretString;
 
-/// Kubeclaw's own session lifetime; ours never outlives it.
+/// The session lifetime when the coordinator's session object does not say when it ends (it says so today: one hour).
 pub const SESSION_TTL: Duration = Duration::from_secs(3600);
 pub const MAX_SESSIONS_PER_USER: usize = 5;
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -53,6 +53,20 @@ pub fn random_token() -> String {
     URL_SAFE_NO_PAD.encode(b)
 }
 
+/// What the coordinator's session object said about the user, kept for `/api/me`. `None` is "not stated", which is
+/// different from `false`: the browser then asks the coordinator instead of deciding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionMeta {
+    pub is_operator: Option<bool>,
+    /// The user's grants allow `read` on `admin:tools` (the tools list and detail routes).
+    pub can_read_tools: Option<bool>,
+    /// The user's grants allow `admin` on `admin:tools` (the tools write routes).
+    pub can_edit_tools: Option<bool>,
+    /// The boolean members of the session object's `features`.
+    pub features: std::collections::BTreeMap<String, bool>,
+    pub version: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Session {
     pub principal: Uuid,
@@ -61,6 +75,7 @@ pub struct Session {
     pub expires_at: Instant,
     /// The same moment as unix seconds, for `/api/me`.
     pub expires_at_unix: u64,
+    pub meta: SessionMeta,
 }
 
 impl Session {
@@ -142,18 +157,42 @@ impl Sessions {
         username: &str,
         token: SecretString,
     ) -> (SessionId, Vec<SecretString>) {
+        self.create_with(principal, username, token, SessionMeta::default(), None)
+    }
+
+    /// Like `create`, with the coordinator's session object: the session ends when the coordinator's does
+    /// (`expires_at_ms`, unix milliseconds; already past is an already ended session). Without it, the configured
+    /// lifetime applies.
+    pub fn create_with(
+        &self,
+        principal: Uuid,
+        username: &str,
+        token: SecretString,
+        meta: SessionMeta,
+        expires_at_ms: Option<i64>,
+    ) -> (SessionId, Vec<SecretString>) {
         let now = Instant::now();
         let id = SessionId::generate();
-        let unix = SystemTime::now()
+        let wall_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-            + self.shared.ttl.as_secs();
+            .map_or(0, |d| d.as_millis() as u64);
+        let (life, unix) = match expires_at_ms {
+            Some(e) => {
+                let e = u64::try_from(e).unwrap_or(0);
+                (Duration::from_millis(e.saturating_sub(wall_ms)), e / 1000)
+            }
+            None => (
+                self.shared.ttl,
+                (wall_ms + self.shared.ttl.as_millis() as u64) / 1000,
+            ),
+        };
         let session = Session {
             principal,
             username: username.to_string(),
             token,
-            expires_at: now + self.shared.ttl,
+            expires_at: now + life,
             expires_at_unix: unix,
+            meta,
         };
         let mut g = self.shared.lock();
         g.sweep(now);

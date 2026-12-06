@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use chrono::Utc;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -50,9 +51,10 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<String> {
 pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/authenticate", post(authenticate))
-        .route("/admin/whoami", get(whoami))
-        .route("/admin/logout", post(logout))
+        .route(
+            "/v1/session",
+            post(authenticate).get(describe).delete(logout),
+        )
         .route("/v1/approvals", get(list))
         .route("/v1/approvals/events", get(events))
         .route("/v1/approvals/:id", get(get_one))
@@ -132,7 +134,7 @@ async fn fail_next(State(s): S, req: Request, next: Next) -> Response {
     resp
 }
 
-/// The body of `POST /authenticate`, as upstream's `Credentials`.
+/// The body of `POST /v1/session`, as upstream's `Credentials`.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Credentials {
@@ -215,21 +217,74 @@ async fn authenticate(
     g.login_failures.remove(&key);
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let expires = Instant::now() + g.token_ttl;
-    g.tokens.insert(token.clone(), TokenInfo { user, expires });
-    Json(json!({"token": token})).into_response()
+    let issued_at = Utc::now();
+    let expires_at = issued_at + chrono::Duration::from_std(g.token_ttl).unwrap_or_default();
+    g.tokens.insert(
+        token.clone(),
+        TokenInfo {
+            user,
+            expires,
+            issued_at,
+            expires_at,
+        },
+    );
+    let body = if g.login_without_session {
+        json!({"token": token})
+    } else {
+        json!({"token": token, "session": session_view(&g, &token)})
+    };
+    (StatusCode::CREATED, Json(body)).into_response()
 }
 
-async fn whoami(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
-    let g = s.lock();
-    match bearer(&headers).and_then(|t| g.user_for_token(&t)) {
-        Some(u) => {
-            if let Err(r) = strict_query(raw.as_deref(), &[]) {
-                return r;
-            }
-            Json(json!({"user_id": u.id, "username": u.username})).into_response()
-        }
-        None => unauthorized(),
+fn rfc3339(t: chrono::DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// The session object of `GET /v1/session` (and of the login response) for a live token: the user, the credential,
+/// `expires_at`, the effective grants, `is_operator`, `features` and `version`. The members named by
+/// `/control/session_shape` are left out.
+fn session_view(g: &crate::state::Inner, token: &str) -> Value {
+    let (Some(u), Some(t)) = (g.user_for_token(token), g.tokens.get(token)) else {
+        return Value::Null;
+    };
+    let perms = u.permissions();
+    let mut features = json!({
+        "agent_run_api": false,
+        "tool_call_api": true,
+        "activity": g.activity.enabled,
+        "delegated_access": !g.delegated.disabled,
+        "local_login": true,
+        "oidc_login": !g.oidc_disabled,
+    });
+    for (k, v) in &g.feature_overrides {
+        features[k] = json!(v);
     }
+    let mut v = json!({
+        "user": {"id": u.id, "username": u.username, "integration": false},
+        "credential": {"kind": "session", "created_at": rfc3339(t.issued_at)},
+        "expires_at": rfc3339(t.expires_at),
+        "permissions": perms.iter().map(|(r, v)| json!({"resource": r, "verb": v})).collect::<Vec<_>>(),
+        "is_operator": perms.iter().any(|(r, _)| r.starts_with("admin:")),
+        "features": features,
+        "version": "0.1.0",
+    });
+    if let Some(m) = v.as_object_mut() {
+        for k in &g.session_omit {
+            m.remove(k);
+        }
+    }
+    v
+}
+
+async fn describe(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
+    let g = s.lock();
+    let Some(tok) = bearer(&headers).filter(|t| g.user_for_token(t).is_some()) else {
+        return unauthorized();
+    };
+    if let Err(r) = strict_query(raw.as_deref(), &[]) {
+        return r;
+    }
+    Json(session_view(&g, &tok)).into_response()
 }
 
 async fn logout(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {

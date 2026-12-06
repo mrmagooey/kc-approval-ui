@@ -505,6 +505,20 @@ test('the session warning appears 5 minutes before the end, then the session end
   await expect(T(page, 'login-banner')).toContainText('Your session has ended');
 });
 
+test("the session lasts until the coordinator's expires_at, not a fixed hour", async ({ page, stack }) => {
+  // Core's session lasts 2 minutes here: the cookie, /api/me and the header follow it, so the 5-minute warning is up at once.
+  await stack.control('/control/set_token_ttl', { ms: 120_000 });
+  await signIn(page, stack);
+  const me = await page.evaluate(async () => (await fetch('/api/me')).json());
+  const now = Date.now() / 1000;
+  expect(me.session_expires_at).toBeGreaterThan(now + 110);
+  expect(me.session_expires_at).toBeLessThan(now + 125);
+  await expect(T(page, 'session-warning')).toBeVisible();
+  await expect(T(page, 'session-warning')).toContainText('(in 2 min)');
+  const cookie = (await page.context().cookies()).find((c) => /kca_session$/.test(c.name));
+  expect(cookie.expires - now).toBeLessThan(125);
+});
+
 test('an upstream session expiry sends the user to the login page with a banner', async ({ page, stack }) => {
   await addUser(stack);
   await stack.control('/control/set_token_ttl', { ms: 1500 });

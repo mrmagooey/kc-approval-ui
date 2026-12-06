@@ -89,13 +89,13 @@ async fn setup() -> (FakeHandle, String) {
 
 async fn login(f: &FakeHandle, user: &str, pw: &str) -> String {
     let r = client()
-        .post(format!("{}/authenticate", f.admin_url))
+        .post(format!("{}/v1/session", f.admin_url))
         .json(&json!({"type": "local", "username": user, "password": pw}))
         .send()
         .await
         .unwrap();
     let (st, body) = read(r).await;
-    assert_eq!(st, 200);
+    assert_eq!(st, 201);
     body["token"].as_str().unwrap().to_string()
 }
 
@@ -138,7 +138,7 @@ async fn create(f: &FakeHandle, owner: &str, args: Value, ttl: u64) -> (String, 
 
 async fn post_authenticate(f: &FakeHandle, content_type: Option<&str>, body: &str) -> (u16, Value) {
     let mut r = client()
-        .post(format!("{}/authenticate", f.admin_url))
+        .post(format!("{}/v1/session", f.admin_url))
         .body(body.to_string());
     if let Some(ct) = content_type {
         r = r.header("content-type", ct);
@@ -146,7 +146,7 @@ async fn post_authenticate(f: &FakeHandle, content_type: Option<&str>, body: &st
     read(r.send().await.unwrap()).await
 }
 
-// ---- /authenticate, whoami, logout -------------------------------------------------------------------------
+// ---- /v1/session, whoami, logout -------------------------------------------------------------------------
 
 #[tokio::test]
 async fn authenticate_local_returns_token_and_failures_are_bare_401() {
@@ -157,7 +157,7 @@ async fn authenticate_local_returns_token_and_failures_are_bare_401() {
         r#"{"type":"local","username":"ghost","password":"pw"}"#,
     ] {
         let r = client()
-            .post(format!("{}/authenticate", f.admin_url))
+            .post(format!("{}/v1/session", f.admin_url))
             .header("content-type", "application/json")
             .body(body)
             .send()
@@ -205,13 +205,20 @@ async fn authenticate_malformed_bodies_are_400_with_upstream_codes() {
 }
 
 #[tokio::test]
-async fn whoami_and_missing_credential() {
+async fn session_describe_and_missing_credential() {
     let (f, tok) = setup().await;
-    let (st, body) = get(&f, &tok, "/admin/whoami").await;
+    let (st, body) = get(&f, &tok, "/v1/session").await;
     assert_eq!(st, 200);
-    assert_eq!(body["username"], "alice");
-    assert!(body["user_id"].as_str().unwrap().len() == 36);
-    for path in ["/admin/whoami", "/v1/approvals", "/v1/approvals/events"] {
+    assert_eq!(body["user"]["username"], "alice");
+    assert_eq!(body["user"]["id"].as_str().unwrap().len(), 36);
+    assert_eq!(body["user"]["integration"], false);
+    assert_eq!(body["credential"]["kind"], "session");
+    assert!(body["credential"]["created_at"].is_string());
+    assert!(body["expires_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(body["permissions"], json!([]));
+    assert_eq!(body["is_operator"], false);
+    assert_eq!(body["version"], "0.1.0");
+    for path in ["/v1/session", "/v1/approvals", "/v1/approvals/events"] {
         let (st, b) = read(
             client()
                 .get(format!("{}{path}", f.admin_url))
@@ -226,7 +233,171 @@ async fn whoami_and_missing_credential() {
             "{path}"
         );
     }
-    assert_eq!(get(&f, "bogus", "/admin/whoami").await.0, 401);
+    assert_eq!(get(&f, "bogus", "/v1/session").await.0, 401);
+}
+
+#[tokio::test]
+async fn login_answers_201_with_the_token_and_the_session_object() {
+    let (f, _) = setup().await;
+    let r = client()
+        .post(format!("{}/v1/session", f.admin_url))
+        .json(&json!({"type": "local", "username": "alice", "password": "pw"}))
+        .send()
+        .await
+        .unwrap();
+    let (st, b) = read(r).await;
+    assert_eq!(st, 201);
+    let tok = b["token"].as_str().unwrap();
+    // The object of the login is the object GET /v1/session serves for that token (the same instants).
+    assert_eq!(get(&f, tok, "/v1/session").await.1, b["session"]);
+    // The old paths are gone, with no alias.
+    for (m, path) in [
+        ("POST", "/authenticate"),
+        ("GET", "/admin/whoami"),
+        ("POST", "/admin/logout"),
+    ] {
+        let r = client()
+            .request(m.parse().unwrap(), format!("{}{path}", f.admin_url))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404, "{m} {path}");
+    }
+}
+
+#[tokio::test]
+async fn session_permissions_operator_and_features_follow_the_controls() {
+    let (f, tok) = setup().await;
+    let session = |tok: String| {
+        let f = &f;
+        async move { get(f, &tok, "/v1/session").await.1 }
+    };
+    // tools_grant and volumes_admin stand for grants; admin implies nothing extra in the list.
+    ctl(
+        &f,
+        "set_tools_grant",
+        json!({"username": "alice", "grant": "read"}),
+    )
+    .await;
+    let b = session(tok.clone()).await;
+    assert_eq!(
+        b["permissions"],
+        json!([{"resource": "admin:tools", "verb": "read"}])
+    );
+    assert_eq!(b["is_operator"], true);
+    ctl(
+        &f,
+        "set_permissions",
+        json!({"username": "alice", "permissions": [
+            {"resource": "tool:echo", "verb": "invoke"}, {"resource": "admin:*", "verb": "admin"}]}),
+    )
+    .await;
+    let b = session(tok.clone()).await;
+    assert_eq!(
+        b["permissions"],
+        json!([
+            {"resource": "admin:*", "verb": "admin"},
+            {"resource": "admin:tools", "verb": "read"},
+            {"resource": "tool:echo", "verb": "invoke"}
+        ])
+    );
+    // A wildcard grant opens the tools routes too, by core's rule.
+    ctl(
+        &f,
+        "set_tools_grant",
+        json!({"username": "alice", "grant": "none"}),
+    )
+    .await;
+    assert_eq!(get(&f, &tok, "/admin/registry/tools").await.0, 200);
+    ctl(
+        &f,
+        "set_permissions",
+        json!({"username": "alice", "permissions": [{"resource": "tool:*", "verb": "admin"}]}),
+    )
+    .await;
+    assert_eq!(get(&f, &tok, "/admin/registry/tools").await.0, 403);
+    let b = session(tok.clone()).await;
+    assert_eq!(b["is_operator"], false);
+    let (st, _) = read(
+        client()
+            .post(format!("{}/control/set_permissions", f.control))
+            .json(&json!({"username": "alice", "permissions": [{"resource": "x", "verb": "read"}]}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // Features follow the real switches and can be forced.
+    let feats = session(tok.clone()).await["features"].clone();
+    assert_eq!(
+        feats,
+        json!({"agent_run_api": false, "tool_call_api": true, "activity": true,
+               "delegated_access": true, "local_login": true, "oidc_login": true})
+    );
+    ctl(&f, "activity_set_disabled", json!({"disabled": true})).await;
+    ctl(&f, "delegated_set_disabled", json!({"disabled": true})).await;
+    ctl(&f, "set_oidc_disabled", json!({"disabled": true})).await;
+    let feats = session(tok.clone()).await["features"].clone();
+    assert_eq!(feats["activity"], false);
+    assert_eq!(feats["delegated_access"], false);
+    assert_eq!(feats["oidc_login"], false);
+    ctl(
+        &f,
+        "set_features",
+        json!({"features": {"activity": true, "extra": true}}),
+    )
+    .await;
+    let feats = session(tok.clone()).await["features"].clone();
+    assert_eq!(
+        (&feats["activity"], &feats["extra"]),
+        (&json!(true), &json!(true))
+    );
+    ctl(&f, "set_features", json!({"features": {"activity": null}})).await;
+    assert_eq!(session(tok.clone()).await["features"]["activity"], false);
+
+    // A thinner object.
+    ctl(
+        &f,
+        "session_shape",
+        json!({"omit": ["permissions", "features"]}),
+    )
+    .await;
+    let b = session(tok.clone()).await;
+    assert!(b.get("permissions").is_none() && b.get("features").is_none());
+    assert!(b.get("user").is_some());
+    ctl(&f, "session_shape", json!({"login_without_session": true})).await;
+    let r = client()
+        .post(format!("{}/v1/session", f.admin_url))
+        .json(&json!({"type": "local", "username": "alice", "password": "pw"}))
+        .send()
+        .await
+        .unwrap();
+    let (st, b) = read(r).await;
+    assert_eq!(st, 201);
+    assert!(b.get("session").is_none() && b["token"].is_string());
+}
+
+#[tokio::test]
+async fn expires_at_is_the_token_ttl_from_login() {
+    let f = Fake::start().await;
+    ctl(
+        &f,
+        "add_user",
+        json!({"username": "alice", "password": "pw"}),
+    )
+    .await;
+    ctl(&f, "set_token_ttl", json!({"ttl_ms": 120_000})).await;
+    let tok = login(&f, "alice", "pw").await;
+    let b = get(&f, &tok, "/v1/session").await.1;
+    let at =
+        |v: &serde_json::Value| chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap()).unwrap();
+    assert_eq!(
+        (at(&b["expires_at"]) - at(&b["credential"]["created_at"])).num_seconds(),
+        120
+    );
 }
 
 #[tokio::test]
@@ -234,15 +405,15 @@ async fn logout_revokes_token_and_is_counted() {
     let (f, tok) = setup().await;
     assert_eq!(ctl_get(&f, "logout_count").await, 0);
     let r = client()
-        .post(format!("{}/admin/logout", f.admin_url))
+        .delete(format!("{}/v1/session", f.admin_url))
         .bearer_auth(&tok)
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 204);
-    assert_eq!(get(&f, &tok, "/admin/whoami").await.0, 401);
+    assert_eq!(get(&f, &tok, "/v1/session").await.0, 401);
     let r = client()
-        .post(format!("{}/admin/logout", f.admin_url))
+        .delete(format!("{}/v1/session", f.admin_url))
         .bearer_auth(&tok)
         .send()
         .await
@@ -263,15 +434,15 @@ async fn token_ttl_and_expire_token() {
     ctl(&f, "set_token_ttl", json!({"ttl_ms": 0})).await;
     let dead = login(&f, "alice", "pw").await;
     assert_eq!(
-        get(&f, &dead, "/admin/whoami").await.0,
+        get(&f, &dead, "/v1/session").await.0,
         401,
         "a zero TTL token is already expired"
     );
     ctl(&f, "set_token_ttl", json!({"ttl_ms": 600_000})).await;
     let t = login(&f, "alice", "pw").await;
-    assert_eq!(get(&f, &t, "/admin/whoami").await.0, 200);
+    assert_eq!(get(&f, &t, "/v1/session").await.0, 200);
     ctl(&f, "expire_token", json!({"token": t})).await;
-    assert_eq!(get(&f, &t, "/admin/whoami").await.0, 401);
+    assert_eq!(get(&f, &t, "/v1/session").await.0, 401);
 }
 
 #[tokio::test]
@@ -321,7 +492,7 @@ async fn login_throttle_counts_consecutive_failures_and_a_success_clears() {
     }
     // Throttled even for the right password, with upstream's code and a Retry-After in whole seconds.
     let r = client()
-        .post(format!("{}/authenticate", f.admin_url))
+        .post(format!("{}/v1/session", f.admin_url))
         .header("content-type", "application/json")
         .body(good)
         .send()
@@ -437,7 +608,7 @@ fn claims(jwt: &str) -> Value {
 
 async fn authenticate_oidc(f: &FakeHandle, id_token: &str) -> reqwest::Response {
     client()
-        .post(format!("{}/authenticate", f.admin_url))
+        .post(format!("{}/v1/session", f.admin_url))
         .json(&json!({"type": "oidc", "id_token": id_token}))
         .send()
         .await
@@ -455,11 +626,9 @@ async fn oidc_flow_maps_sub_to_user() {
     assert_eq!(c["nonce"], "nonce-1");
     assert!(c["exp"].as_i64().unwrap() > chrono_now());
     let (st, b) = read(authenticate_oidc(&f, &id_token).await).await;
-    assert_eq!(st, 200);
+    assert_eq!(st, 201);
     assert_eq!(
-        get(&f, b["token"].as_str().unwrap(), "/admin/whoami")
-            .await
-            .1["username"],
+        get(&f, b["token"].as_str().unwrap(), "/v1/session").await.1["user"]["username"],
         "alice"
     );
 }
@@ -486,9 +655,7 @@ async fn oidc_user_without_explicit_username_is_named_after_issuer_and_sub() {
     assert_eq!(v["username"], want.as_str());
     let (_, b) = read(authenticate_oidc(&f, &id_token_for(&f, Some("abc")).await).await).await;
     assert_eq!(
-        get(&f, b["token"].as_str().unwrap(), "/admin/whoami")
-            .await
-            .1["username"],
+        get(&f, b["token"].as_str().unwrap(), "/v1/session").await.1["user"]["username"],
         want.as_str()
     );
 }
@@ -1040,11 +1207,11 @@ async fn fail_next_supports_bare_body_and_retry_after() {
     ctl(
         &f,
         "fail_next",
-        json!({"path": "/admin/whoami", "status": 502, "bare": true}),
+        json!({"path": "/v1/session", "status": 502, "bare": true}),
     )
     .await;
     let r = client()
-        .get(format!("{}/admin/whoami", f.admin_url))
+        .get(format!("{}/v1/session", f.admin_url))
         .bearer_auth(&tok)
         .send()
         .await
@@ -1268,7 +1435,7 @@ async fn sse_logout_closes_the_stream() {
     let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
     assert_eq!(sse.next().await.unwrap().0, "snapshot");
     let r = client()
-        .post(format!("{}/admin/logout", f.admin_url))
+        .delete(format!("{}/v1/session", f.admin_url))
         .bearer_auth(&tok)
         .send()
         .await
@@ -1559,7 +1726,7 @@ async fn every_route_refuses_unknown_and_repeated_query_parameters() {
     .await;
     let uuid = "00000000-0000-0000-0000-000000000001";
     for path in [
-        "/admin/whoami".to_string(),
+        "/v1/session".to_string(),
         "/v1/approvals".to_string(),
         "/v1/approvals/events".to_string(),
         format!("/v1/approvals/{id}"),
@@ -1602,7 +1769,7 @@ async fn every_route_refuses_unknown_and_repeated_query_parameters() {
     let (st, b) = read(r).await;
     assert_eq!((st, b["code"].as_str()), (400, Some("unknown_parameter")));
     let r = client()
-        .post(format!("{}/authenticate?x=1", f.admin_url))
+        .post(format!("{}/v1/session?x=1", f.admin_url))
         .json(&json!({"type": "local", "username": "alice", "password": "pw"}))
         .send()
         .await

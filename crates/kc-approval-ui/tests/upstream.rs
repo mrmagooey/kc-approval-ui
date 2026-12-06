@@ -39,7 +39,7 @@ fn pw(s: &str) -> SecretString {
 }
 
 #[tokio::test]
-async fn authenticate_whoami_and_logout() {
+async fn login_session_and_logout() {
     let (f, up) = setup().await;
     let v = ctl(
         &f,
@@ -47,10 +47,17 @@ async fn authenticate_whoami_and_logout() {
         json!({"username": "alice", "password": "pw"}),
     )
     .await;
-    let t = up.authenticate_local("alice", &pw("pw")).await.unwrap();
-    let who = up.whoami(&t).await.unwrap();
-    assert_eq!(who.user_id.to_string(), v["user_id"].as_str().unwrap());
-    assert_eq!(who.username, "alice");
+    let login = up.authenticate_local("alice", &pw("pw")).await.unwrap();
+    let t = login.token;
+    // The session object came with the login, and GET /v1/session says the same.
+    let from_login = login.info.unwrap();
+    assert_eq!(
+        from_login.user_id.to_string(),
+        v["user_id"].as_str().unwrap()
+    );
+    assert_eq!(from_login.username, "alice");
+    assert!(from_login.expires_at_ms.is_some());
+    assert_eq!(up.session(&t).await.unwrap(), from_login);
     assert_eq!(
         up.authenticate_local("alice", &pw("bad"))
             .await
@@ -59,7 +66,7 @@ async fn authenticate_whoami_and_logout() {
     );
     up.logout(&t).await;
     assert_eq!(
-        up.whoami(&t).await.unwrap_err(),
+        up.session(&t).await.unwrap_err(),
         UpstreamError::Unauthorized
     );
     // Logging out a dead token is harmless.
@@ -98,7 +105,7 @@ async fn throttle_oidc_disabled_and_unavailable_are_typed() {
     ctl(
         &f,
         "fail_next",
-        json!({"path": "/authenticate", "status": 500, "code": "boom"}),
+        json!({"path": "/v1/session", "status": 500, "code": "boom"}),
     )
     .await;
     assert!(matches!(
@@ -133,7 +140,11 @@ async fn get_and_post_pass_every_status_through() {
         json!({"username": "alice", "password": "pw"}),
     )
     .await;
-    let t = up.authenticate_local("alice", &pw("pw")).await.unwrap();
+    let t = up
+        .authenticate_local("alice", &pw("pw"))
+        .await
+        .unwrap()
+        .token;
     let made = ctl(
         &f,
         "create_approval",
@@ -192,8 +203,12 @@ async fn put_json_and_delete_pass_every_status_through() {
         json!({"username": "bob", "password": "pw", "tools_grant": "none"}),
     )
     .await;
-    let t = up.authenticate_local("alice", &pw("pw")).await.unwrap();
-    let bob = up.authenticate_local("bob", &pw("pw")).await.unwrap();
+    let t = up
+        .authenticate_local("alice", &pw("pw"))
+        .await
+        .unwrap()
+        .token;
+    let bob = up.authenticate_local("bob", &pw("pw")).await.unwrap().token;
     let manifest = json!({
         "name": "x",
         "image": format!("registry.example/tool@sha256:{}", "a".repeat(64)),
@@ -262,7 +277,11 @@ async fn events_stream_snapshot_then_live_events_and_typed_refusals() {
         json!({"username": "alice", "password": "pw"}),
     )
     .await;
-    let t = up.authenticate_local("alice", &pw("pw")).await.unwrap();
+    let t = up
+        .authenticate_local("alice", &pw("pw"))
+        .await
+        .unwrap()
+        .token;
     let mut s = up.events(&t).await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), s.next())
         .await
@@ -315,7 +334,11 @@ async fn paths_that_could_change_the_host_are_refused() {
         json!({"username": "alice", "password": "pw"}),
     )
     .await;
-    let t = up.authenticate_local("alice", &pw("pw")).await.unwrap();
+    let t = up
+        .authenticate_local("alice", &pw("pw"))
+        .await
+        .unwrap()
+        .token;
     for bad in [
         "@evil.example",
         ".evil.example/x",
@@ -418,7 +441,7 @@ async fn idle_pooled_connections_are_retired_before_the_server_closes_them() {
     let up = Upstream::with_pool_idle_timeout(&cfg, Duration::from_millis(100)).unwrap();
     let t = pw("t");
     for _ in 0..8 {
-        assert!(up.get_json(&t, "/admin/whoami").await.is_ok());
+        assert!(up.get_json(&t, "/v1/session").await.is_ok());
         // Past the pool's retirement, around the server's close.
         tokio::time::sleep(Duration::from_millis(290)).await;
     }

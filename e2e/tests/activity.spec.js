@@ -223,6 +223,11 @@ test('empty_state_copy', async ({ page, stack }) => {
 
 test('disabled_state', async ({ page, stack }) => {
   await stack.control('/control/activity_set_disabled', { disabled: true });
+  const asked = [];
+  page.on('request', (r) => {
+    const p = new URL(r.url()).pathname;
+    if (p.startsWith('/api/activity')) asked.push(p);
+  });
   await signIn(page, stack);
   await T(page, 'tab-activity').click();
   await expect(T(page, 'activity-disabled')).toHaveText('Activity is off on this deployment');
@@ -237,6 +242,23 @@ test('disabled_state', async ({ page, stack }) => {
   });
   await expect(T(page, 'activity-disabled')).toBeVisible();
   await expect(T(page, 'activity-notice')).toBeHidden();
+  // features.activity said so: the page never asked the activity routes at all.
+  expect(asked).toEqual([]);
+});
+
+test('features.activity false alone (the routes still answer) shows the disabled state without a request', async ({ page, stack }) => {
+  await stack.control('/control/set_features', { features: { activity: false } });
+  const asked = [];
+  page.on('request', (r) => {
+    const p = new URL(r.url()).pathname;
+    if (p.startsWith('/api/activity')) asked.push(p);
+  });
+  await signIn(page, stack);
+  await T(page, 'tab-activity').click();
+  await expect(T(page, 'activity-disabled')).toBeVisible();
+  await expect(T(page, 'activity-list')).toBeHidden();
+  await sleep(300);
+  expect(asked).toEqual([]);
 });
 
 // ---- deep links -------------------------------------------------------------------------------

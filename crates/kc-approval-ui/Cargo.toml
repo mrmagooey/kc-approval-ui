@@ -29,6 +29,7 @@ futures.workspace = true
 getrandom = "0.4"
 tokio-util.workspace = true
 async-stream.workspace = true
+chrono.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

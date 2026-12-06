@@ -395,6 +395,41 @@ test('with only ended grants, nobody can see you now', async ({ page, stack }) =
   await expect(T(page, 'mine-ended').getByTestId('mine-item')).toHaveCount(1);
 });
 
+const delegatedRequests = (page) => {
+  const seen = [];
+  page.on('request', (r) => {
+    const p = new URL(r.url()).pathname;
+    if (p.startsWith('/api/delegated') || p === '/api/access-grants') seen.push(p);
+  });
+  return seen;
+};
+
+test('the tab shows without any probe request: nothing is asked until the page opens', async ({ page, stack }) => {
+  await aliceAndBob(stack);
+  const seen = delegatedRequests(page);
+  await signIn(page, stack, 'bob');
+  await expect(T(page, 'tab-delegated')).toHaveAttribute('data-probed', '1');
+  await expect(T(page, 'tab-delegated')).toBeVisible();
+  await page.waitForTimeout(500);
+  expect(seen).toEqual([]);
+  await openPage(page);
+  expect(seen.length).toBeGreaterThan(0);
+});
+
+test('features.delegated_access false hides the tab, with no request to the delegated routes', async ({ page, stack }) => {
+  await aliceAndBob(stack);
+  // Only the session object says so: the routes themselves still answer.
+  await stack.control('/control/set_features', { features: { delegated_access: false } });
+  const seen = delegatedRequests(page);
+  await signIn(page, stack, 'bob');
+  await expect(T(page, 'tab-delegated')).toHaveAttribute('data-probed', '1');
+  await expect(T(page, 'tab-delegated')).toBeHidden();
+  await page.goto('/#delegated');
+  await expect(T(page, 'tab-pending')).toHaveAttribute('aria-selected', 'true');
+  await expect(T(page, 'deeplink-notice')).toHaveText('Acting for others is not available on this server.');
+  expect(seen).toEqual([]);
+});
+
 test('a backend without the routes: the tab is hidden, a link to the page lands on Pending, and the rest of the UI works', async ({ page, stack }) => {
   await aliceAndBob(stack);
   await stack.control('/control/delegated_set_disabled', { disabled: true });

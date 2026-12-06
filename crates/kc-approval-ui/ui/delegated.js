@@ -108,12 +108,6 @@
     return { status: 200, body: {}, items, complete: false };
   }
 
-  // 'yes' when the tab is worth showing, 'no' when the backend has neither route (an older kubeclaw-core).
-  async function probe() {
-    const [u, m] = await Promise.all([api('/api/delegated/users', undefined, true), api('/api/access-grants', undefined, true)]);
-    return u.status === 404 && m.status === 404 ? 'no' : 'yes';
-  }
-
   function renderPeople() {
     const list = $('people-list');
     list.replaceChildren();
@@ -135,7 +129,6 @@
     if (gen !== st.gen) return;
     const items = r.items;
     if (items) st.people = items;
-    else if (r.status === 404) st.people = []; // an older backend: nobody to act for
     else setNotice('Could not load the people you act for (' + S(r.body.message || r.status) + ').');
     renderPeople();
     // A card's explanation depends on the grant's scopes.
@@ -800,5 +793,5 @@
     $('delegated-count').hidden = true;
   }
 
-  root.KCADelegated = { init, probe, show, hide };
+  root.KCADelegated = { init, show, hide };
 })(typeof self !== 'undefined' ? self : this);
