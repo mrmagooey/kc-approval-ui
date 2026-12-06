@@ -171,7 +171,7 @@ async function startCluster() {
     const failed = [];
     for (const name of undo.tools) {
       const r = admin(['registry', 'delete', 'tool', '--name', name]);
-      if (r.status !== 0 && !/404|not found/i.test(r.stderr)) failed.push(`delete tool ${name}: ${r.stderr.trim()}`);
+      if (r.status !== 0 && !/404|not found|no such/i.test(r.stderr)) failed.push(`delete tool ${name}: ${r.stderr.trim()}`);
     }
     if (undo.apiInstance) {
       const file = path.join(dir, 'api-instance-restore.json');
