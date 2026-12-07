@@ -104,7 +104,7 @@
 
   // Plain: finished fine, with nothing to open, follow or flag.
   const isPlain = (e) =>
-    e.status === 'ok' && e.mark === undefined && e.kind !== 'task' && !e.approvalId && e.detailDropped !== true && detailOf(e) === null;
+    e.status === 'ok' && e.mark === undefined && e.kind !== 'task' && !e.approvalId && e.detailDropped !== true && !e.via && detailOf(e) === null;
 
   /**
    * The newest rows first. Finished plain entries that follow one another at one station fold into a single row.
@@ -172,7 +172,9 @@
     const st = stationName(entry.station);
     const prefix = st + ': ';
     const suffix = entry.noResult === true ? NO_RESULT : '';
-    const tool = () => safe(entry.tool || baseLabel(entry), TOOL_MAX);
+    // A nested call a capability made through the gateway names its caller (`via`, e.g. capability:x).
+    const via = entry.kind === 'tool' && entry.via ? ' (called by ' + safe(entry.via, NAME_MAX) + ')' : '';
+    const tool = () => safe(entry.tool || baseLabel(entry), TOOL_MAX) + via;
     switch (entry.kind) {
       case 'turn':
         if (entry.id === 'turn:end') {

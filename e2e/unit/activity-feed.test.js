@@ -229,3 +229,10 @@ test('model_row_closed_by_turn_end_shows_no_result_note', () => {
     'Model: m1  in n/a out n/a (no result recorded)',
   );
 });
+
+test('a_nested_tool_row_names_its_caller_and_does_not_fold', () => {
+  assert.equal(text(E({ tool: 'echo__echo', via: 'capability:x' })), 'Network: echo__echo (called by capability:x)');
+  assert.equal(text(E({ tool: 'echo__echo', via: 'capability:x', status: 'run', endedAt: undefined })), 'Network: echo__echo (called by capability:x) ...');
+  assert.equal(text(E({ tool: 'echo__echo' })), 'Network: echo__echo');
+  assert.equal(F.foldRows([E(), E({ via: 'capability:x' }), E()]).length, 3);
+});

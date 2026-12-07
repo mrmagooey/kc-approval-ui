@@ -242,6 +242,8 @@
       const callId = str(ev.call_id);
       const e = baseEntry(ctx, 'tool', callId || 'x:' + ctx.seq, callId ? 'run' : 'ok', tool || 'tool');
       if (tool) e.tool = tool;
+      const via = str(ev.via);
+      if (via) e.via = via;
       if (callId && find(b, 'tool', callId)) return;
       if (!callId) closed(e, ctx.at);
       setDetail(e, TOOL_START_DETAIL(ev));
@@ -269,6 +271,7 @@
       e.endedAt = ctx.at;
       e.code = str(ev.code);
       e.refusedBy = refused;
+      if (str(ev.via)) e.via = str(ev.via);
       if (guard && e.station !== 'hooks') {
         bump(b.counts, e.station, -1);
         e.station = 'hooks';

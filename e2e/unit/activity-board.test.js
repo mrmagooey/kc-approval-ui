@@ -753,3 +753,15 @@ test('the summary dropped count (a number) marks the board dropped', () => {
   assert.equal(B.createBoard(summary({ dropped: true })).dropped, true);
   assert.equal(B.createBoard(summary({ dropped: false })).dropped, false);
 });
+
+test('via_from_started_and_finished_lands_on_the_tool_entry', () => {
+  const b = run([
+    ev('tool.started', { call_id: 'g1', call_index: null, tool: 'echo__echo', via: 'capability:x' }, 1),
+    ev('tool.started', { call_id: 'g2', call_index: 1, tool: 'echo__echo' }, 2),
+  ]);
+  assert.equal(byId(b, 'g1').via, 'capability:x');
+  assert.equal(byId(b, 'g2').via, undefined);
+  B.apply(b, ev('tool.finished', { call_id: 'g1', tool: 'echo__echo', ok: true, via: 'capability:x' }, 3));
+  assert.equal(byId(b, 'g1').via, 'capability:x');
+  assert.equal(byId(b, 'g2').via, undefined);
+});
