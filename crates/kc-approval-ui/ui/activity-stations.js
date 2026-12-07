@@ -57,7 +57,7 @@
         from = 'inbound';
         break;
       case 'turn.ended':
-      case 'approval.pending':
+      case 'approval.created':
       case 'approval.resolved':
         station = 'you';
         from = 'inbound';

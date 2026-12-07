@@ -34,6 +34,7 @@ const APP_JS: &str = include_str!("../ui/app.js");
 const LOGIN_JS: &str = include_str!("../ui/login.js");
 const RENDER_JS: &str = include_str!("../ui/render.js");
 const RELIST_JS: &str = include_str!("../ui/relist.js");
+const STREAM_JS: &str = include_str!("../ui/stream.js");
 const ACTIVITY_STATIONS_JS: &str = include_str!("../ui/activity-stations.js");
 const ACTIVITY_BOARD_JS: &str = include_str!("../ui/activity-board.js");
 const ACTIVITY_FEED_JS: &str = include_str!("../ui/activity-feed.js");
@@ -225,6 +226,7 @@ pub(crate) fn build(
         .route("/login.js", get(|| async { asset(JS, LOGIN_JS) }))
         .route("/render.js", get(|| async { asset(JS, RENDER_JS) }))
         .route("/relist.js", get(|| async { asset(JS, RELIST_JS) }))
+        .route("/stream.js", get(|| async { asset(JS, STREAM_JS) }))
         .route(
             "/activity-stations.js",
             get(|| async { asset(JS, ACTIVITY_STATIONS_JS) }),
@@ -319,6 +321,7 @@ mod tests {
             ("/login.js", JS),
             ("/render.js", JS),
             ("/relist.js", JS),
+            ("/stream.js", JS),
             ("/activity-stations.js", JS),
             ("/activity-board.js", JS),
             ("/activity-feed.js", JS),
@@ -362,12 +365,13 @@ mod tests {
         }
     }
 
-    fn served_js() -> [&'static str; 12] {
+    fn served_js() -> [&'static str; 13] {
         [
             APP_JS,
             LOGIN_JS,
             RENDER_JS,
             RELIST_JS,
+            STREAM_JS,
             ACTIVITY_STATIONS_JS,
             ACTIVITY_BOARD_JS,
             ACTIVITY_FEED_JS,
@@ -402,6 +406,7 @@ mod tests {
     fn index_loads_the_activity_scripts_in_order() {
         let order = [
             "/relist.js",
+            "/stream.js",
             "/activity-stations.js",
             "/activity-board.js",
             "/activity-feed.js",
@@ -471,8 +476,8 @@ mod tests {
             .route("/api/events", get(slow))
             .route("/api/activity/events", get(slow))
             .route("/api/activity/events/x", get(slow))
-            .route("/api/delegated/approvals/events", get(slow))
-            .route("/api/delegated/approvals/events/x", get(slow))
+            .route("/api/delegated/approval-events", get(slow))
+            .route("/api/delegated/approval-events/x", get(slow))
             .route("/slow", get(slow))
             .route("/auth/slow", get(slow))
             .route("/api/shared/:n", get(|| async { "got" }))
@@ -642,9 +647,9 @@ mod tests {
         assert_eq!(timed("/api/events/x").await.status(), 404);
         assert_eq!(timed("/api/activity/events").await.status(), 200);
         assert_eq!(timed("/api/activity/events/x").await.status(), 408);
-        assert_eq!(timed("/api/delegated/approvals/events").await.status(), 200);
+        assert_eq!(timed("/api/delegated/approval-events").await.status(), 200);
         assert_eq!(
-            timed("/api/delegated/approvals/events/x").await.status(),
+            timed("/api/delegated/approval-events/x").await.status(),
             408
         );
         assert_eq!(timed("/api/slow").await.status(), 408);

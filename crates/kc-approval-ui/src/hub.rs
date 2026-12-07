@@ -3,10 +3,12 @@
 //!
 //! Payloads (approval views, snapshots) are never logged.
 
+use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -23,11 +25,10 @@ use uuid::Uuid;
 use crate::errors::ApiError;
 use crate::secret::SecretString;
 use crate::session::{SessionId, Sessions};
-use crate::upstream::{SseEvent, StreamItem, Upstream, UpstreamError};
+use crate::upstream::{SseEvent, StreamItem, Upstream, UpstreamError, APPROVAL_EVENTS_PATH};
 
-/// Per-tab queue. A tab that falls this far behind is closed (its EventSource reconnects and gets
-/// a fresh snapshot), so one slow browser never stalls the hub.
-const TAB_QUEUE: usize = 256;
+/// The reset reasons core uses; any other value from upstream is forwarded as `unknown_id`.
+const RESET_REASONS: [&str; 4] = ["lagged", "unknown_id", "expired", "restart"];
 /// Safety bound on one polling pass.
 const MAX_POLL_PAGES: usize = 200;
 /// Safety bound on the approvals fetched one by one after a poll.
@@ -51,6 +52,11 @@ pub struct HubConfig {
     /// `: keepalive` comment cadence on each tab (which also re-checks the tab's session).
     pub keepalive: Duration,
     pub max_tabs: usize,
+    /// Per-tab queue. A tab that falls this far behind misses events: it is sent `reset {"reason":
+    /// "lagged"}` and a fresh snapshot once it has drained its queue, and its stream stays open.
+    pub tab_queue: usize,
+    /// How many broadcast events the hub keeps so a reconnecting tab can resume with `Last-Event-ID`.
+    pub ring_cap: usize,
 }
 
 impl Default for HubConfig {
@@ -65,6 +71,8 @@ impl Default for HubConfig {
             grace: Duration::from_secs(30),
             keepalive: Duration::from_secs(15),
             max_tabs: 16,
+            tab_queue: 256,
+            ring_cap: 1024,
         }
     }
 }
@@ -89,19 +97,35 @@ pub fn backoff(cfg: &HubConfig, failures: u32) -> Duration {
     jitter(base)
 }
 
+#[derive(Clone)]
 enum TabMsg {
-    Event { name: &'static str, data: String },
+    /// A frame; `id` is set on data frames (`snapshot`, `approval.*`) and never on `reset`.
+    Event {
+        id: Option<String>,
+        name: &'static str,
+        data: String,
+    },
     SessionExpired,
 }
 
 enum Cmd {
-    Join(oneshot::Sender<Result<Joined, ApiError>>),
+    Join(Option<String>, oneshot::Sender<Result<Joined, ApiError>>),
     Leave(u64),
+    /// A lagged tab has drained its queue and wants `reset` and a fresh snapshot.
+    Resync(u64),
 }
 
 struct Joined {
     id: u64,
     rx: mpsc::Receiver<TabMsg>,
+    lagged: Arc<AtomicBool>,
+}
+
+/// The hub's side of one tab.
+struct Slot {
+    tx: mpsc::Sender<TabMsg>,
+    /// Set by the hub when the queue was full (the tab missed events); the hub sends it nothing more until it resyncs.
+    lagged: Arc<AtomicBool>,
 }
 
 struct HubHandle {
@@ -145,23 +169,28 @@ impl Hubs {
     }
 
     /// Opens a tab bound to `session_id`. Fails with `too_many_tabs` at the per-principal cap.
+    ///
+    /// `last_event_id` is the request's `Last-Event-ID`, if it had one: the tab resumes when the hub still holds the events after
+    /// it, and otherwise gets `reset {reason}` and a `snapshot`.
     pub async fn subscribe(
         &self,
         principal: Uuid,
         session_id: SessionId,
+        last_event_id: Option<String>,
     ) -> Result<TabStream, ApiError> {
         let inner = &self.inner;
         // A hub that is closing drops the request unanswered; the next try starts a new one.
         for _ in 0..5 {
             let tx = self.handle_for(principal);
             let (reply, answer) = oneshot::channel();
-            if tx.send(Cmd::Join(reply)).is_err() {
+            if tx.send(Cmd::Join(last_event_id.clone(), reply)).is_err() {
                 continue;
             }
             match answer.await {
                 Ok(Ok(j)) => {
                     return Ok(TabStream {
                         rx: j.rx,
+                        lagged: j.lagged,
                         leave: LeaveGuard { tx, id: j.id },
                         end: inner.sessions.subscribe_end(&session_id),
                         sessions: inner.sessions.clone(),
@@ -213,7 +242,10 @@ impl Hubs {
             next_tab: 0,
             list: None,
             grace_at: Some(Instant::now() + inner.cfg.grace),
-            had_conn: false,
+            epoch: new_epoch(),
+            seq: 0,
+            ring: VecDeque::new(),
+            last_up_id: None,
             mode: Mode::Live,
             guard: Some(MapGuard {
                 owner: inner.clone(),
@@ -249,6 +281,7 @@ impl Drop for LeaveGuard {
 /// One browser tab's view of the hub.
 pub struct TabStream {
     rx: mpsc::Receiver<TabMsg>,
+    lagged: Arc<AtomicBool>,
     leave: LeaveGuard,
     end: watch::Receiver<bool>,
     sessions: Sessions,
@@ -266,12 +299,25 @@ pub(crate) fn sse(name: &str, data: &str) -> Event {
     Event::default().event(name).data(data)
 }
 
+fn new_epoch() -> String {
+    let mut b = [0u8; 8];
+    if getrandom::fill(&mut b).is_err() {
+        // A time-derived epoch still differs between processes.
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        b = t.to_le_bytes();
+    }
+    format!("{:016x}", u64::from_le_bytes(b))
+}
+
 impl TabStream {
     /// The SSE body. It ends with `session_expired` when the bound session ends (checked on the
     /// session's end signal and again at every keepalive), and silently on shutdown.
     pub fn into_events(self) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
         let TabStream {
             mut rx,
+            lagged,
             leave,
             mut end,
             sessions,
@@ -280,7 +326,7 @@ impl TabStream {
             shutdown,
         } = self;
         async_stream::stream! {
-            let _leave = leave;
+            let leave = leave;
             // Sends the response head at once, so the browser sees the stream open.
             yield Ok(Event::default().comment("connected"));
             let mut tick = tokio::time::interval_at(Instant::now() + keepalive, keepalive);
@@ -294,7 +340,14 @@ impl TabStream {
                         break;
                     }
                     msg = rx.recv() => match msg {
-                        Some(TabMsg::Event { name, data }) => yield Ok(sse(name, &data)),
+                        Some(TabMsg::Event { id, name, data }) => {
+                            let e = sse(name, &data);
+                            yield Ok(match id { Some(id) => e.id(id), None => e });
+                            // A lagged tab asks for `reset` and a snapshot once it has read what it was sent.
+                            if lagged.load(Ordering::Acquire) && rx.is_empty() {
+                                let _ = leave.tx.send(Cmd::Resync(leave.id));
+                            }
+                        }
                         Some(TabMsg::SessionExpired) => {
                             yield Ok(sse("session_expired", "{}"));
                             break;
@@ -320,14 +373,20 @@ struct Hub {
     principal: Uuid,
     owner: Arc<HubsInner>,
     rx: mpsc::UnboundedReceiver<Cmd>,
-    tabs: HashMap<u64, mpsc::Sender<TabMsg>>,
+    tabs: HashMap<u64, Slot>,
     next_tab: u64,
     /// The pending approvals, once known.
     list: Option<Vec<Value>>,
     /// When set, the hub closes at this instant (no tabs).
     grace_at: Option<Instant>,
-    /// True once a connection (stream or polling) has been up: later ones announce `reset`.
-    had_conn: bool,
+    /// The hub's own stream numbering toward the tabs: `id: <epoch>-<seq>`, `epoch` fresh per hub.
+    epoch: String,
+    seq: u64,
+    /// The last `ring_cap` data events sent to the tabs, for `Last-Event-ID` resume.
+    ring: VecDeque<(u64, &'static str, String)>,
+    /// The id of the last upstream data frame: sent as `Last-Event-ID` when the upstream stream is reopened. Cleared when upstream
+    /// said `reset` (the snapshot after it sets a new one) and while polling.
+    last_up_id: Option<String>,
     mode: Mode,
     /// Removes the map entry when the hub ends, by whatever route.
     guard: Option<MapGuard>,
@@ -437,6 +496,35 @@ impl Drop for MapGuard {
     }
 }
 
+enum Start {
+    Fresh,
+    Replay(Vec<(u64, &'static str, String)>),
+    Reset(&'static str),
+}
+
+enum UpEv {
+    Continue,
+    /// Upstream sent `session_expired`: the credential of this connection ended.
+    Expired,
+}
+
+fn event_id(epoch: &str, seq: u64) -> String {
+    format!("{epoch}-{seq}")
+}
+
+/// An upstream `id:` worth sending back as `Last-Event-ID` (the same shape the relays accept).
+fn valid_up_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn reset_msg(reason: &str) -> TabMsg {
+    TabMsg::Event {
+        id: None,
+        name: "reset",
+        data: json!({ "reason": reason }).to_string(),
+    }
+}
+
 fn id_of(v: &Value) -> Option<Uuid> {
     v.get("id")?.as_str()?.parse().ok()
 }
@@ -496,9 +584,14 @@ impl Hub {
             if matches!(conn, Conn::Connect) {
                 let up = upstream.clone();
                 let token = cur.as_ref().expect("set above").token.clone();
+                let last = self.last_up_id.clone();
                 let deadline = Instant::now() + cfg.header_timeout;
                 conn = Conn::Connecting(Box::pin(async move {
-                    tokio::time::timeout_at(deadline, up.events_raw(&token)).await
+                    tokio::time::timeout_at(
+                        deadline,
+                        up.events_raw_at(&token, APPROVAL_EVENTS_PATH, last.as_deref()),
+                    )
+                    .await
                 }));
             }
             let Cur { sid, token, end } = cur.as_mut().expect("set above");
@@ -575,7 +668,6 @@ impl Hub {
                         Step::Connected(Ok(Ok(s))) => {
                             conn = Conn::Stream { s, last: Instant::now() };
                             polling = false;
-                            self.after_connect();
                             self.mode = Mode::Live;
                         }
                         Step::Connected(Ok(Err(UpstreamError::Unauthorized))) => {
@@ -597,12 +689,11 @@ impl Hub {
                             };
                             failures = 0;
                             if !polling {
-                                self.after_connect();
                                 self.mode = Mode::Polling;
-                                // Tabs re-list, then get the list again with the new mode.
-                                if self.list.is_some() {
-                                    self.broadcast_snapshot();
-                                }
+                                // Polling replaces the list, so an old stream position is of no use later.
+                                self.last_up_id = None;
+                                // Tabs get the list again with the new mode.
+                                self.broadcast_snapshot();
                             }
                             polling = true;
                         }
@@ -631,7 +722,13 @@ impl Hub {
                                 *last = Instant::now();
                             }
                             failures = 0;
-                            self.on_upstream_event(ev);
+                            if matches!(self.on_upstream_event(ev), UpEv::Expired) {
+                                // Core ended the credential this stream used: that session is over.
+                                sessions.remove(&sid);
+                                conn = Conn::Connect;
+                                cur = None;
+                                polling = false;
+                            }
                         }
                         Step::Item(None) | Step::Idle => {
                             // Drop the stream, then pick the newest session again after a delay.
@@ -668,34 +765,48 @@ impl Hub {
         self.finish();
     }
 
-    /// A connection is up. Every one after the first tells the tabs to re-list, and it is sent only
-    /// now so that the re-list sees the new connection.
-    fn after_connect(&mut self) {
-        if self.had_conn {
-            self.broadcast("reset", "{}".into());
-        }
-        self.had_conn = true;
-    }
-
     fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Join(reply) => {
-                self.tabs.retain(|_, tx| !tx.is_closed());
+            Cmd::Join(last, reply) => {
+                self.tabs.retain(|_, slot| !slot.tx.is_closed());
                 if self.tabs.len() >= self.owner.cfg.max_tabs {
                     let _ = reply.send(Err(ApiError::too_many_tabs()));
                     return;
                 }
-                let (tx, rx) = mpsc::channel(TAB_QUEUE);
+                let cap = self.owner.cfg.tab_queue.max(2);
+                let (tx, rx) = mpsc::channel(cap);
                 let id = self.next_tab;
                 self.next_tab += 1;
-                if let Some(list) = &self.list {
-                    let _ = tx.try_send(TabMsg::Event {
-                        name: "snapshot",
-                        data: self.snapshot_data(list),
-                    });
+                let start = match last.as_deref() {
+                    None => Start::Fresh,
+                    Some(raw) => self.decide(raw, cap),
+                };
+                match start {
+                    Start::Fresh => self.send_snapshot(&tx),
+                    Start::Replay(items) => {
+                        for (seq, name, data) in items {
+                            let _ = tx.try_send(TabMsg::Event {
+                                id: Some(event_id(&self.epoch, seq)),
+                                name,
+                                data,
+                            });
+                        }
+                    }
+                    Start::Reset(reason) => {
+                        let _ = tx.try_send(reset_msg(reason));
+                        self.send_snapshot(&tx);
+                    }
                 }
-                if reply.send(Ok(Joined { id, rx })).is_ok() {
-                    self.tabs.insert(id, tx);
+                let lagged = Arc::new(AtomicBool::new(false));
+                if reply
+                    .send(Ok(Joined {
+                        id,
+                        rx,
+                        lagged: lagged.clone(),
+                    }))
+                    .is_ok()
+                {
+                    self.tabs.insert(id, Slot { tx, lagged });
                     self.grace_at = None;
                 }
             }
@@ -703,36 +814,97 @@ impl Hub {
                 self.tabs.remove(&id);
                 self.note_tabs();
             }
+            Cmd::Resync(id) => {
+                let Some(slot) = self.tabs.get(&id) else {
+                    return;
+                };
+                let tx = slot.tx.clone();
+                let _ = tx.try_send(reset_msg("lagged"));
+                self.send_snapshot(&tx);
+                if tx.capacity() == 0 {
+                    // Still no room (cannot happen after a drain): stay lagged and ask again.
+                    return;
+                }
+                slot.lagged.store(false, Ordering::Release);
+            }
         }
     }
 
-    fn snapshot_data(&self, items: &[Value]) -> String {
-        json!({ "mode": self.mode.as_str(), "items": items }).to_string()
+    /// How a tab with this `Last-Event-ID` starts: the events after it when the ring holds them, else a reset.
+    fn decide(&self, raw: &str, cap: usize) -> Start {
+        let parsed = raw.rsplit_once('-').and_then(|(epoch, seq)| {
+            let seq: u64 = seq.parse().ok()?;
+            (!epoch.is_empty()).then_some((epoch, seq))
+        });
+        let Some((epoch, after)) = parsed else {
+            return Start::Reset("unknown_id");
+        };
+        if epoch != self.epoch {
+            return Start::Reset("restart");
+        }
+        if after > self.seq {
+            return Start::Reset("unknown_id");
+        }
+        let first_held = self.seq + 1 - self.ring.len() as u64;
+        if after + 1 < first_held {
+            return Start::Reset("expired");
+        }
+        let items: Vec<_> = self
+            .ring
+            .iter()
+            .filter(|(seq, _, _)| *seq > after)
+            .cloned()
+            .collect();
+        if items.len() >= cap {
+            // More than the tab's queue can take: it re-lists instead.
+            return Start::Reset("expired");
+        }
+        Start::Replay(items)
+    }
+
+    /// The `snapshot` frame: the list, the mode, and the id of the stream position it reflects.
+    fn snapshot_msg(&self, items: &[Value]) -> TabMsg {
+        TabMsg::Event {
+            id: Some(event_id(&self.epoch, self.seq)),
+            name: "snapshot",
+            data: json!({ "mode": self.mode.as_str(), "items": items }).to_string(),
+        }
+    }
+
+    fn send_snapshot(&self, tx: &mpsc::Sender<TabMsg>) {
+        if let Some(list) = &self.list {
+            let _ = tx.try_send(self.snapshot_msg(list));
+        }
     }
 
     fn broadcast_snapshot(&mut self) {
         if let Some(list) = &self.list {
-            let data = self.snapshot_data(list);
-            self.broadcast("snapshot", data);
+            let msg = self.snapshot_msg(list);
+            self.send_all(msg);
         }
     }
 
     fn note_tabs(&mut self) {
-        self.tabs.retain(|_, tx| !tx.is_closed());
+        self.tabs.retain(|_, slot| !slot.tx.is_closed());
         if self.tabs.is_empty() && self.grace_at.is_none() {
             self.grace_at = Some(Instant::now() + self.owner.cfg.grace);
         }
     }
 
-    fn broadcast(&mut self, name: &'static str, data: String) {
+    /// Sends `msg` to every tab. A tab whose queue is full missed it: it is marked lagged and gets nothing more until it
+    /// resyncs (so it never sees a gap without a `reset`); a tab that is gone is dropped.
+    fn send_all(&mut self, msg: TabMsg) {
         let mut dead = Vec::new();
-        for (id, tx) in &self.tabs {
-            let msg = TabMsg::Event {
-                name,
-                data: data.clone(),
-            };
-            if tx.try_send(msg).is_err() {
-                dead.push(*id);
+        for (id, slot) in &self.tabs {
+            if slot.lagged.load(Ordering::Acquire) {
+                continue;
+            }
+            match slot.tx.try_send(msg.clone()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    slot.lagged.store(true, Ordering::Release);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => dead.push(*id),
             }
         }
         for id in dead {
@@ -741,25 +913,42 @@ impl Hub {
         self.note_tabs();
     }
 
-    fn on_upstream_event(&mut self, ev: SseEvent) {
+    /// A data event for the tabs: numbered, kept in the ring for resume, and sent.
+    fn broadcast(&mut self, name: &'static str, data: String) {
+        self.seq += 1;
+        if self.ring.len() >= self.owner.cfg.ring_cap.max(1) {
+            self.ring.pop_front();
+        }
+        self.ring.push_back((self.seq, name, data.clone()));
+        let id = Some(event_id(&self.epoch, self.seq));
+        self.send_all(TabMsg::Event { id, name, data });
+    }
+
+    fn on_upstream_event(&mut self, ev: SseEvent) -> UpEv {
+        // The parser's id is sticky: only data frames move the position to resume from.
+        let data_id = || ev.id.clone().filter(|i| valid_up_id(i));
         match ev.event.as_str() {
             "snapshot" => {
                 let Some(items) = serde_json::from_str::<Value>(&ev.data)
                     .ok()
                     .and_then(|v| v.get("items").and_then(|i| i.as_array().cloned()))
                 else {
-                    return;
+                    return UpEv::Continue;
                 };
+                self.last_up_id = data_id();
                 self.list = Some(items);
                 self.broadcast_snapshot();
             }
             "approval.created" => {
                 let Ok(v) = serde_json::from_str::<Value>(&ev.data) else {
-                    return;
+                    return UpEv::Continue;
                 };
+                if let Some(i) = data_id() {
+                    self.last_up_id = Some(i);
+                }
                 if let (Some(list), Some(id)) = (&mut self.list, id_of(&v)) {
                     if list.iter().any(|x| id_of(x) == Some(id)) {
-                        return;
+                        return UpEv::Continue;
                     }
                     list.push(v.clone());
                 }
@@ -767,16 +956,31 @@ impl Hub {
             }
             "approval.resolved" => {
                 let Ok(v) = serde_json::from_str::<Value>(&ev.data) else {
-                    return;
+                    return UpEv::Continue;
                 };
+                if let Some(i) = data_id() {
+                    self.last_up_id = Some(i);
+                }
                 if let (Some(list), Some(id)) = (&mut self.list, id_of(&v)) {
                     list.retain(|x| id_of(x) != Some(id));
                 }
                 self.broadcast("approval.resolved", v.to_string());
             }
-            "reset" => self.broadcast("reset", "{}".into()),
+            "reset" => {
+                // Core could not resume (or the hub lagged): a `snapshot` follows on the same stream, which replaces the list.
+                // The stream stays up, and so do the tabs'.
+                self.last_up_id = None;
+                let reason = serde_json::from_str::<Value>(&ev.data)
+                    .ok()
+                    .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned))
+                    .filter(|r| RESET_REASONS.contains(&r.as_str()))
+                    .unwrap_or_else(|| "unknown_id".into());
+                self.send_all(reset_msg(&reason));
+            }
+            "session_expired" => return UpEv::Expired,
             _ => {}
         }
+        UpEv::Continue
     }
 
     fn apply_poll(&mut self, out: PollOutcome) {
@@ -803,8 +1007,8 @@ impl Hub {
 
     /// Ends every tab, telling them their session is gone.
     fn close_expired(&mut self) {
-        for tx in self.tabs.values() {
-            let _ = tx.try_send(TabMsg::SessionExpired);
+        for slot in self.tabs.values() {
+            let _ = slot.tx.try_send(TabMsg::SessionExpired);
         }
         self.tabs.clear();
     }

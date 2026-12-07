@@ -14,7 +14,8 @@ async fn pages_and_assets_are_served_without_a_session_with_types_and_csp() {
     for (path, ct, needle) in [
         ("/", "text/html; charset=utf-8", "/app.js"),
         ("/login", "text/html; charset=utf-8", "/login.js"),
-        ("/app.js", "text/javascript; charset=utf-8", "EventSource"),
+        ("/app.js", "text/javascript; charset=utf-8", "KCAStream"),
+        ("/stream.js", "text/javascript; charset=utf-8", "KCAStream"),
         ("/login.js", "text/javascript; charset=utf-8", "/auth/login"),
         ("/render.js", "text/javascript; charset=utf-8", "KCARender"),
         (

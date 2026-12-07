@@ -178,7 +178,22 @@ async fn events(State(st): State<AppState>, s: AuthedSession, headers: HeaderMap
     if !stream_request_ok(&headers) {
         return forbidden().into_response();
     }
-    let tab = match st.hubs.subscribe(s.session.principal, s.id).await {
+    // A `Last-Event-ID` that is present but not a single short token is as good as an unknown one: the hub answers it with `reset`.
+    let last = {
+        let mut all = headers.get_all("last-event-id").iter();
+        match (all.next(), all.next()) {
+            (None, _) => None,
+            (Some(v), None) => Some(
+                v.to_str()
+                    .ok()
+                    .filter(|v| v.len() <= 128)
+                    .unwrap_or("?")
+                    .to_string(),
+            ),
+            _ => Some("?".to_string()),
+        }
+    };
+    let tab = match st.hubs.subscribe(s.session.principal, s.id, last).await {
         Ok(t) => t,
         Err(e) => return e.into_response(),
     };

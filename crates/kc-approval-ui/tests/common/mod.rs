@@ -34,6 +34,8 @@ pub fn fast_hub() -> HubConfig {
         grace: Duration::from_millis(1000),
         keepalive: Duration::from_millis(100),
         max_tabs: 16,
+        tab_queue: 256,
+        ring_cap: 1024,
     }
 }
 
@@ -248,6 +250,21 @@ impl Env {
             .header("accept", "text/event-stream")
     }
 
+    /// Opens a tab that resumes from `last_event_id`.
+    pub async fn tab_resuming(&self, cookie: &str, last_event_id: &str) -> Sse {
+        let r = tokio::time::timeout(
+            WAIT,
+            self.events_request(cookie)
+                .header("last-event-id", last_event_id)
+                .send(),
+        )
+        .await
+        .expect("events response")
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        Sse::new(r)
+    }
+
     /// Opens a tab and checks the response head.
     pub async fn tab(&self, cookie: &str) -> Sse {
         let r = tokio::time::timeout(WAIT, self.events_request(cookie).send())
@@ -310,6 +327,16 @@ impl Sse {
             .unwrap_or_else(|| panic!("stream ended while waiting for {name}"));
         assert_eq!(e.event, name, "data: {}", e.data);
         serde_json::from_str(&e.data).unwrap()
+    }
+
+    /// The next event, which must be `name`; returns the whole event (its `id` too).
+    pub async fn expect_event(&mut self, name: &str) -> SseEvent {
+        let e = self
+            .next()
+            .await
+            .unwrap_or_else(|| panic!("stream ended while waiting for {name}"));
+        assert_eq!(e.event, name, "data: {}", e.data);
+        e
     }
 
     /// Skips events until `name` arrives.

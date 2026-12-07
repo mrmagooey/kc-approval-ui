@@ -382,7 +382,7 @@ async fn get_returns_ordered_events_with_epoch_ids() {
     publish(
         &f,
         &t,
-        json!({"kind": "approval.pending", "tool": "files__write", "expires_at": "2030-01-01T00:00:00Z", "parked": false, "approval_id": "a-1"}),
+        json!({"kind": "approval.created", "tool": "files__write", "expires_at": "2030-01-01T00:00:00Z", "parked": false, "approval_id": "a-1"}),
     )
     .await;
 
@@ -449,7 +449,7 @@ async fn non_owner_sees_no_approval_id_or_detail() {
     publish(
         &f,
         &t,
-        json!({"kind": "approval.pending", "tool": "t", "expires_at": "2030-01-01T00:00:00Z", "parked": false, "approval_id": "ap-1"}),
+        json!({"kind": "approval.created", "tool": "t", "expires_at": "2030-01-01T00:00:00Z", "parked": false, "approval_id": "ap-1"}),
     )
     .await;
     let path = format!("/v1/activity/turns/{t}");
@@ -556,7 +556,8 @@ async fn stream_snapshot_replay_reset_cases() {
     let mut s = Sse::open(&f, &a, None, None).await.unwrap();
     let fr = s.next().await.unwrap();
     assert_eq!(fr.event, "snapshot");
-    no_id_line(&fr);
+    // A snapshot carries the id of the position it reflects: the newest stored event.
+    assert_eq!(fr.id.as_deref(), Some(format!("{epoch}-4").as_str()));
     let d = json_of(&fr.data);
     assert_eq!(d["epoch"], epoch);
     assert_eq!(d["items"][0]["id"], t);
@@ -587,11 +588,11 @@ async fn stream_snapshot_replay_reset_cases() {
     assert_eq!(fr.id.as_deref(), Some(format!("{epoch}-6").as_str()));
     drop(s);
 
-    // Other epoch, junk, above newest: reset + snapshot, no ids on either.
+    // Other epoch, junk, above newest: `reset {reason}` (no id) and a snapshot (with its id).
     for (hdr, reason) in [
-        ("0123456789abcdef-1".to_string(), "epoch"),
-        ("junk".to_string(), "malformed"),
-        (format!("{epoch}-999"), "malformed"),
+        ("0123456789abcdef-1".to_string(), "restart"),
+        ("junk".to_string(), "unknown_id"),
+        (format!("{epoch}-999"), "unknown_id"),
     ] {
         let mut s = Sse::open(&f, &a, None, Some(&hdr)).await.unwrap();
         let r = s.next_event().await.unwrap();
@@ -600,7 +601,11 @@ async fn stream_snapshot_replay_reset_cases() {
         assert_eq!(json_of(&r.data)["reason"], reason, "{hdr}");
         let sn = s.next_event().await.unwrap();
         assert_eq!(sn.event, "snapshot");
-        no_id_line(&sn);
+        assert_eq!(
+            sn.id.as_deref(),
+            Some(format!("{epoch}-6").as_str()),
+            "{hdr}"
+        );
     }
 
     // After shrinking the buffer, an old id is expired; a recent one still replays.
@@ -709,8 +714,9 @@ async fn drop_and_evict_events() {
 
     ctl(&f, "activity_drop", json!({"turn_id": t})).await;
     let fr = s.next_event().await.unwrap();
-    assert_eq!(fr.event, "dropped");
-    no_id_line(&fr);
+    assert_eq!(fr.event, "turn.dropped");
+    // A notice carries the seq of the newest stored event when it was published.
+    assert!(fr.id.as_deref().and_then(is_event_id).is_some(), "{fr:?}");
     let d = json_of(&fr.data);
     assert_eq!(d["turn_id"], t);
     assert_eq!(d["count"], 1);
@@ -726,7 +732,7 @@ async fn drop_and_evict_events() {
     ctl(&f, "activity_evict", json!({"turn_id": t})).await;
     let fr = s.next_event().await.unwrap();
     assert_eq!(fr.event, "turn.evicted");
-    no_id_line(&fr);
+    assert!(fr.id.as_deref().and_then(is_event_id).is_some(), "{fr:?}");
     assert_eq!(json_of(&fr.data)["turn_id"], t);
     let (st, v) = get(&f, &a, &format!("/v1/activity/turns/{t}")).await;
     assert_eq!(st, 404);
@@ -779,7 +785,7 @@ async fn set_epoch_closes_streams_and_rewrites_ids() {
         .unwrap();
     let r = s.next_event().await.unwrap();
     assert_eq!(r.event, "reset");
-    assert_eq!(json_of(&r.data)["reason"], "epoch");
+    assert_eq!(json_of(&r.data)["reason"], "restart");
 }
 
 #[tokio::test]
@@ -889,7 +895,7 @@ async fn ended_turn_accepts_only_late_task_approval_and_open_tool_events() {
     publish(
         &f,
         &t,
-        json!({"kind": "approval.pending", "approval_id": "a1"}),
+        json!({"kind": "approval.created", "approval_id": "a1"}),
     )
     .await;
     ctl(
@@ -947,7 +953,7 @@ async fn ended_turn_accepts_only_late_task_approval_and_open_tool_events() {
         [
             "turn.started",
             "tool.started",
-            "approval.pending",
+            "approval.created",
             "turn.ended",
             "tool.finished",
             "approval.resolved",
@@ -955,4 +961,27 @@ async fn ended_turn_accepts_only_late_task_approval_and_open_tool_events() {
         ]
     );
     assert_eq!(v["turn"]["status"], "ended");
+}
+
+#[tokio::test]
+async fn forced_reset_sends_reset_and_a_fresh_snapshot_and_stays_open() {
+    let (f, a, _b, _c) = setup().await;
+    let t = turn(&f, json!({"owner": "alice"})).await;
+    let mut s = Sse::open(&f, &a, None, None).await.unwrap();
+    assert_eq!(s.next_event().await.unwrap().event, "snapshot");
+    ctl(&f, "activity_emit_reset", json!({"reason": "expired"})).await;
+    let r = s.next_event().await.unwrap();
+    assert_eq!(r.event, "reset");
+    no_id_line(&r);
+    assert_eq!(json_of(&r.data)["reason"], "expired");
+    let sn = s.next_event().await.unwrap();
+    assert_eq!(sn.event, "snapshot");
+    assert!(sn.id.as_deref().and_then(is_event_id).is_some());
+    publish(
+        &f,
+        &t,
+        json!({"kind": "model.started", "model_call": 1, "model": "m"}),
+    )
+    .await;
+    assert_eq!(s.next_event().await.unwrap().event, "model.started");
 }

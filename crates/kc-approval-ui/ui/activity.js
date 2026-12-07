@@ -5,19 +5,21 @@
 (function (root) {
   'use strict';
   const R = root.KCARender;
+  const KS = root.KCAStream;
   const B = root.KCAActivityBoard;
   const F = root.KCAActivityFeed;
   const M = root.KCAActivityMap;
   const doc = root.document;
   const $ = (id) => doc.getElementById(id);
 
+  // The resource events of the activity stream (stream.js adds `snapshot`, `reset` and `session_expired`).
   const STREAM_EVENTS = [
     'turn.started', 'turn.ended', 'model.started', 'model.finished', 'tool.started', 'tool.finished',
-    'approval.pending', 'approval.resolved', 'run.started', 'run.ended', 'task.started', 'task.settled',
-    'snapshot', 'reset', 'dropped', 'turn.evicted', 'session_expired',
+    'approval.created', 'approval.resolved', 'run.started', 'run.ended', 'task.started', 'task.settled',
+    'turn.dropped', 'turn.evicted',
   ];
   const LIST_KINDS = new Set([
-    'turn.started', 'turn.ended', 'model.finished', 'tool.started', 'tool.finished', 'approval.pending', 'approval.resolved', 'turn.evicted',
+    'turn.started', 'turn.ended', 'model.finished', 'tool.started', 'tool.finished', 'approval.created', 'approval.resolved', 'turn.evicted',
   ]);
   const DEFAULT_TIMING = { pollMs: 3000, retryMs: 60000, unavailableMs: 5000, rebuildMs: 250, runningRebuildMs: 1000 };
   const BACKOFF_MAX_MS = 30000;
@@ -218,50 +220,43 @@
 
   // What a refused stream request said: EventSource hides the status, so ask once with fetch and abort at once.
   async function probe(url) {
-    const ac = new AbortController();
-    try {
-      const r = await root.fetch(url, { credentials: 'same-origin', headers: { Accept: 'text/event-stream' }, signal: ac.signal });
-      if (r.status === 200) {
-        ac.abort();
-        return { status: 0, body: null };
-      }
-      const text = await r.text();
-      if (r.status === 401) st.hooks.expired();
-      return { status: r.status, body: parseJson(text) };
-    } catch (_) {
-      return { status: 0, body: null };
-    }
+    const r = await KS.probe(url);
+    if (r.ok) return { status: 0, body: null };
+    if (r.status === 401) st.hooks.expired();
+    return { status: r.status, body: r.body };
   }
 
+  // Opens the stream with the shared client (stream.js). The browser reconnects by itself and sends the last id, so a dropped
+  // connection resumes; a `reset` is followed by a fresh `snapshot` on the same stream.
   function openStream(v, url, h) {
-    const es = new root.EventSource(url);
-    const ctl = { closed: false, snaps: 0, es };
-    es.onopen = () => {
-      if (!ctl.closed && alive(v)) h.open();
-    };
-    es.onerror = () => {
-      if (ctl.closed || !alive(v)) return;
-      if (es.readyState === 2) {
-        ctl.closed = true;
-        es.close();
+    const ctl = KS.open({
+      url,
+      events: STREAM_EVENTS,
+      onOpen: () => {
+        if (alive(v)) h.open();
+      },
+      onReconnecting: () => {
+        if (alive(v)) h.reconnecting();
+      },
+      onRefused: () => {
+        if (!alive(v)) return;
         probe(url).then((info) => {
           if (alive(v) && v.es === ctl) h.failed(info);
         });
-      } else h.reconnecting();
-    };
-    for (const name of STREAM_EVENTS) {
-      es.addEventListener(name, (e) => {
-        if (ctl.closed || !alive(v)) return;
-        const d = parseJson(e.data);
-        if (!d || typeof d !== 'object') return;
-        if (name === 'snapshot') ctl.snaps += 1;
-        h.message(name, d, ctl);
-      });
-    }
-    ctl.close = () => {
-      ctl.closed = true;
-      es.close();
-    };
+      },
+      onSnapshot: (d, info) => {
+        if (alive(v)) h.snapshot(d, info);
+      },
+      onReset: (reason) => {
+        if (alive(v)) h.reset(reason);
+      },
+      onExpired: () => {
+        if (alive(v)) st.hooks.expired();
+      },
+      onEvent: (name, d) => {
+        if (alive(v)) h.event(name, d, ctl);
+      },
+    });
     v.es = ctl;
     return ctl;
   }
@@ -363,17 +358,17 @@
         },
         reconnecting: () => setConn('reconnecting'),
         failed: (info) => streamFailed(v, info),
-        message: (name, d) => {
-          if (name === 'session_expired') return st.hooks.expired();
-          if (name === 'snapshot') {
-            if (Array.isArray(d.items)) {
-              v.items = d.items.slice(0, LIST_LIMIT);
-              v.loaded = true;
-              renderList(v);
-            }
-          } else if (name === 'reset') {
-            v.sync(false);
-          } else if (LIST_KINDS.has(name)) {
+        // A snapshot replaces the list, including the one that follows a `reset`: nothing to fetch.
+        snapshot: (d) => {
+          if (Array.isArray(d.items)) {
+            v.items = d.items.slice(0, LIST_LIMIT);
+            v.loaded = true;
+            renderList(v);
+          }
+        },
+        reset: () => {},
+        event: (name, d) => {
+          if (LIST_KINDS.has(name)) {
             if (typeof d.kind !== 'string') d.kind = name;
             v.items = B.applyListEvent(v.items, d).slice(0, LIST_LIMIT);
             scheduleList(v);
@@ -540,7 +535,16 @@
       },
       reconnecting: () => setConn('reconnecting'),
       failed: (info) => streamFailed(v, info),
-      message: (name, d, ctl) => onTurnMessage(v, name, d, ctl),
+      // A snapshot that is not the first one on this stream (the connection could not resume, or a `reset` came) says events
+      // may have been missed: the board is read again, with the related turns. The first one is covered by `begin`.
+      snapshot: (d, info) => {
+        if (!info.first || info.afterReset) {
+          loadBoard(v, false);
+          fetchRelated(v);
+        }
+      },
+      reset: () => {},
+      event: (name, d) => onTurnEvent(v, name, d),
     });
   }
 
@@ -580,17 +584,7 @@
     }
   }
 
-  function onTurnMessage(v, name, d, ctl) {
-    if (name === 'session_expired') return st.hooks.expired();
-    if (name === 'snapshot') {
-      if (ctl.snaps > 1) loadBoard(v, false);
-      return;
-    }
-    if (name === 'reset') {
-      loadBoard(v, false);
-      fetchRelated(v);
-      return;
-    }
+  function onTurnEvent(v, name, d) {
     if (typeof d.turn_id === 'string' && d.turn_id.toLowerCase() !== v.id) return;
     if (typeof d.kind !== 'string') d.kind = name;
     if (!v.ready) {
@@ -659,7 +653,7 @@
       v.ready = true;
       return 'ok';
     }
-    // Buffered stream events newer than the GET; ones without an id (dropped, evicted) apply as they came.
+    // Buffered stream events newer than the GET; ones without an id (turn.dropped, turn.evicted) apply as they came.
     const buffered = v.buf;
     v.buf = [];
     let epoch = res.status === 'epoch';

@@ -52,7 +52,7 @@ const ev = (kind, f) => ({ kind, ...f });
 
 test('placement_table', () => {
   const p = (e) => S.eventPlacement(e);
-  for (const k of ['turn.started', 'turn.ended', 'approval.pending', 'approval.resolved']) {
+  for (const k of ['turn.started', 'turn.ended', 'approval.created', 'approval.resolved']) {
     assert.equal(p(ev(k, {})).station, 'you', k);
   }
   assert.equal(p(ev('turn.started', {})).from, 'inbound');

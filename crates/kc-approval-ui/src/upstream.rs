@@ -142,6 +142,9 @@ pub enum StreamItem {
     Event(SseEvent),
 }
 
+/// Core's owner approvals event stream.
+pub const APPROVAL_EVENTS_PATH: &str = "/v1/approval-events";
+
 #[derive(Clone)]
 pub struct Upstream {
     base: String,
@@ -379,7 +382,7 @@ impl Upstream {
         Ok((status, read_capped(resp, "delete").await?))
     }
 
-    /// Opens `GET /v1/approvals/events`. Non-200 answers (401, 429 `too_many_streams`, ...) are
+    /// Opens `GET /v1/approval-events`. Non-200 answers (401, 429 `too_many_streams`, ...) are
     /// errors; the stream ends at EOF, on a transport error or on an oversized event. There is no
     /// total timeout.
     pub async fn events(
@@ -402,8 +405,7 @@ impl Upstream {
         &self,
         token: &SecretString,
     ) -> Result<BoxStream<'static, StreamItem>, UpstreamError> {
-        self.events_raw_at(token, "/v1/approvals/events", None)
-            .await
+        self.events_raw_at(token, APPROVAL_EVENTS_PATH, None).await
     }
 
     /// `events_raw` for any event-stream path (with its query), optionally resuming from a

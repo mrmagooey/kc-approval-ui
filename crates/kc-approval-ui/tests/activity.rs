@@ -400,59 +400,101 @@ async fn stream_connects_and_relays_events_with_ids() {
 }
 
 #[tokio::test]
-async fn control_events_are_relayed_without_ids() {
+async fn notices_are_relayed_with_the_id_of_the_newest_stored_event() {
     let e = env(Opts::default()).await;
     let (c, _) = user(&e, "alice").await;
     let t = turn(&e, json!({"owner": "alice"})).await;
     let mut tab = tab_activity(&e, &c, "", None).await;
     tab.expect("snapshot").await;
     publish(&e, &t, tool_started(1)).await;
-    tab.expect("tool.started").await;
+    let started = tab.next().await.unwrap();
+    assert_eq!(started.event, "tool.started");
     e.ctl("activity_drop", json!({"turn_id": t})).await;
-    tab.expect("dropped").await;
+    let dropped = tab.next().await.unwrap();
+    assert_eq!(dropped.event, "turn.dropped");
+    assert_eq!(
+        dropped.id, started.id,
+        "a notice has the id of the newest stored event"
+    );
     e.ctl("activity_evict", json!({"turn_id": t})).await;
-    tab.expect("turn.evicted").await;
-    for n in ["dropped", "turn.evicted"] {
-        assert!(!block(&tab.raw, n).contains("id:"), "{n}");
+    let evicted = tab.next().await.unwrap();
+    assert_eq!(evicted.event, "turn.evicted");
+    assert_eq!(evicted.id, started.id);
+    for n in ["turn.dropped", "turn.evicted"] {
+        assert!(block(&tab.raw, n).contains("id:"), "{n}");
     }
 }
 
 #[tokio::test]
-async fn snapshot_and_reset_carry_no_id() {
+async fn snapshot_has_an_id_and_reset_has_none() {
     let e = env(Opts::default()).await;
     let (c, _) = user(&e, "alice").await;
     let t = turn(&e, json!({"owner": "alice"})).await;
     publish(&e, &t, tool_started(1)).await;
-    // A plain snapshot.
+    // A plain snapshot carries the id of the position it reflects.
     let mut tab = tab_activity(&e, &c, "", None).await;
-    tab.expect("snapshot").await;
-    assert!(
-        !block(&tab.raw, "snapshot").contains("id:"),
-        "{:?}",
-        tab.raw
-    );
+    let snap = tab.expect_event("snapshot").await;
+    assert!(is_epoch_id(snap.id.as_deref().unwrap()), "{:?}", tab.raw);
+    let epoch = snap.id.unwrap().rsplit_once('-').unwrap().0.to_string();
+    assert!(block(&tab.raw, "snapshot").contains("id:"), "{:?}", tab.raw);
     drop(tab);
-    // An id of the wrong epoch: core answers `reset` then `snapshot`, after the stream had an id.
+    // An id of another process: core answers `reset restart` (no id) then a `snapshot` (with one), and the stream stays open.
     let mut tab = tab_activity(&e, &c, "", Some("0000000000000000-1")).await;
-    tab.expect("reset").await;
-    tab.expect("snapshot").await;
+    assert_eq!(tab.expect("reset").await, json!({"reason": "restart"}));
+    let snap = tab.expect_event("snapshot").await;
+    assert!(snap.id.is_some());
     assert!(!block(&tab.raw, "reset").contains("id:"), "{:?}", tab.raw);
-    assert!(
-        !block(&tab.raw, "snapshot").contains("id:"),
-        "{:?}",
-        tab.raw
-    );
-    // Later control events after a stored one stay id-less too (the parser's id is sticky).
     publish(&e, &t, tool_started(2)).await;
     tab.expect("tool.started").await;
-    e.ctl("activity_drop", json!({"turn_id": t})).await;
-    let d = tab.next().await.unwrap();
-    assert_eq!(d.event, "dropped");
-    assert!(!block(&tab.raw, "dropped").contains("id:"), "{:?}", tab.raw);
-    // A junk id is not forwarded, so core answers a plain snapshot.
+    // Unknown and never-issued ids.
+    for (id, reason) in [
+        (format!("{epoch}-99999"), "unknown_id"),
+        ("x-y".to_string(), "unknown_id"),
+    ] {
+        let mut tab = tab_activity(&e, &c, "", Some(&id)).await;
+        assert_eq!(tab.expect("reset").await, json!({"reason": reason}), "{id}");
+        tab.expect("snapshot").await;
+    }
+    // A junk id (not a token the BFF forwards) is not forwarded, so core answers a plain snapshot.
     let mut tab = tab_activity(&e, &c, "", Some("junk id")).await;
     tab.expect("snapshot").await;
     assert!(!tab.raw.contains("event: reset"));
+}
+
+#[tokio::test]
+async fn a_forced_reset_is_relayed_and_the_stream_stays_open() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice").await;
+    let t = turn(&e, json!({"owner": "alice"})).await;
+    let mut tab = tab_activity(&e, &c, "", None).await;
+    tab.expect("snapshot").await;
+    e.ctl("activity_emit_reset", json!({"reason": "lagged"}))
+        .await;
+    assert_eq!(tab.expect("reset").await, json!({"reason": "lagged"}));
+    tab.expect("snapshot").await;
+    publish(&e, &t, tool_started(1)).await;
+    tab.expect("tool.started").await;
+    assert_eq!(e.count("activity_stream_requests").await, 1, "no reconnect");
+}
+
+#[tokio::test]
+async fn a_dropped_stream_resumes_from_the_last_id_the_browser_saw() {
+    let e = env(Opts::default()).await;
+    let (c, _) = user(&e, "alice").await;
+    let t = turn(&e, json!({"owner": "alice"})).await;
+    let mut tab = tab_activity(&e, &c, "", None).await;
+    tab.expect("snapshot").await;
+    publish(&e, &t, tool_started(1)).await;
+    let first = tab.next().await.unwrap();
+    e.ctl("activity_drop_streams", json!({})).await;
+    assert!(tab.ends().await.is_empty());
+    publish(&e, &t, tool_started(2)).await;
+    // What the browser does on its own: reconnect with the last id it saw. Only the newer event replays, no snapshot.
+    let mut again = tab_activity(&e, &c, "", first.id.as_deref()).await;
+    let ev = again.next().await.unwrap();
+    assert_eq!(ev.event, "tool.started");
+    assert_ne!(ev.id, first.id);
+    assert!(!again.raw.contains("event: snapshot"), "{:?}", again.raw);
 }
 
 #[tokio::test]

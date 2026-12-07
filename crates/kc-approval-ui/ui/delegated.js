@@ -7,6 +7,7 @@
   'use strict';
   const R = root.KCARender;
   const L = root.KCARelist;
+  const KS = root.KCAStream;
   const doc = root.document;
   const $ = (id) => doc.getElementById(id);
 
@@ -577,15 +578,6 @@
 
   // ---- live data -----------------------------------------------------------------------------
 
-  function listPending() {
-    return L.listAll(async (cursor) => {
-      const q = new URLSearchParams({ status: 'pending', limit: '100' });
-      if (cursor) q.set('cursor', cursor);
-      const r = await api('/api/delegated/approvals?' + q);
-      return r.status === 200 && Array.isArray(r.body.items) ? r.body : null;
-    });
-  }
-
   // `authoritative`: cards missing from `items` are gone (a request that is no longer visible to the user included).
   function applyPending(items, authoritative) {
     st.ready = true;
@@ -595,63 +587,41 @@
     updateTab();
   }
 
-  const relister = L.makeRelister({
-    list: () => (st.shown ? listPending() : Promise.resolve(null)),
-    apply: applyPending,
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  });
-
   function onResolved(view) {
     const card = view && st.cards.get(view.id);
     if (card) removeCard(view.id, kit().cap(S(view.status)) + ': ' + S(card.view.tool) + ' for ' + nameOf(card.view));
     if (st.shown) loadHistory();
   }
 
-  function parse(e) {
-    try {
-      return JSON.parse(e.data);
-    } catch (_) {
-      return null;
-    }
-  }
-
+  // The stream (see stream.js): a snapshot first, then events with ids; a `reset {reason}` is followed by a fresh snapshot on the
+  // same stream. The browser reconnects by itself with `Last-Event-ID`; this page never opens a second EventSource.
   function connect() {
     if (!st.shown || st.es) return;
-    const es = new root.EventSource('/api/delegated/approvals/events');
-    st.es = es;
-    es.addEventListener('snapshot', (e) => {
-      const d = parse(e);
-      if (!d || !Array.isArray(d.items)) return;
-      setNotice('');
-      relister.cancel(); // a snapshot supersedes any re-list in progress
-      setConn('live');
-      applyPending(d.items, true);
-    });
-    es.addEventListener('approval.created', (e) => {
-      const v = parse(e);
-      if (v) upsert(v);
-    });
-    es.addEventListener('approval.resolved', (e) => {
-      const v = parse(e);
-      if (v) onResolved(v);
-    });
-    es.addEventListener('reset', () => {
-      setConn('reconnecting');
-      relister.start();
-    });
-    es.addEventListener('session_expired', () => {
-      es.close();
-      st.hooks.expired();
-    });
-    es.addEventListener('error', () => {
-      if (st.es !== es || !st.shown) return;
-      setConn('reconnecting');
-      // The browser retries by itself while CONNECTING. CLOSED means the server refused the stream (401, 404, 429...), and
-      // EventSource does not say which, so ask with fetch.
-      if (es.readyState === root.EventSource.CLOSED) {
+    st.es = KS.open({
+      url: '/api/delegated/approval-events',
+      events: ['approval.created', 'approval.resolved'],
+      onSnapshot: (d) => {
+        if (!Array.isArray(d.items)) return;
+        setNotice('');
+        setConn('live');
+        applyPending(d.items, true);
+      },
+      onEvent: (name, v) => {
+        if (name === 'approval.created') upsert(v);
+        else onResolved(v);
+      },
+      onReset: () => setConn('reconnecting'),
+      onExpired: () => st.hooks.expired(),
+      onReconnecting: () => {
+        if (st.shown) setConn('reconnecting');
+      },
+      // CLOSED means the server refused the stream (401, 404, 429...), and EventSource does not say which, so ask with fetch.
+      onRefused: () => {
+        if (!st.shown) return;
+        setConn('reconnecting');
         st.es = null;
         probeStream();
-      }
+      },
     });
   }
 
@@ -660,14 +630,9 @@
     st.probing = true;
     let delay = 5000;
     let again = true;
-    const ac = new root.AbortController();
     try {
-      const r = await root.fetch('/api/delegated/approvals/events', {
-        credentials: 'same-origin',
-        headers: { Accept: 'text/event-stream' },
-        signal: ac.signal,
-      });
-      if (r.status === 200) {
+      const r = await KS.probe('/api/delegated/approval-events');
+      if (r.ok) {
         delay = 1000;
         setNotice('');
       } else if (r.status === 401) {
@@ -681,11 +646,10 @@
       } else if (r.status === 429) {
         setNotice('Too many tabs are open for your account, so live updates are paused. Close another tab; retrying.');
         delay = 10000;
+      } else if (r.status === 0) {
+        setNotice('Live updates are unavailable right now. Retrying.');
       } else setNotice('Live updates are unavailable right now (' + r.status + '). Retrying.');
-    } catch (_) {
-      setNotice('Live updates are unavailable right now. Retrying.');
     } finally {
-      ac.abort();
       st.probing = false;
     }
     if (again && st.shown) st.retryTimer = setTimeout(connect, delay);
@@ -775,7 +739,6 @@
     st.historyGen += 1;
     clearTimeout(st.retryTimer);
     clearInterval(st.clock);
-    relister.cancel();
     if (st.es) st.es.close();
     st.es = null;
     for (const card of st.cards.values()) {

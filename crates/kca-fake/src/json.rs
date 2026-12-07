@@ -16,6 +16,19 @@ pub fn err(status: StatusCode, code: &str, message: &str, extra: Value) -> Respo
     (status, Json(b)).into_response()
 }
 
+/// `429 too_many_streams` with `Retry-After: 5`, as core answers a caller at its stream cap.
+pub fn too_many_streams(what: &str) -> Response {
+    let mut r = err(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too_many_streams",
+        &format!("too many {what} event streams are open"),
+        json!({}),
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    r
+}
+
 pub fn bad(code: &str, message: &str, field: &str) -> Response {
     err(
         StatusCode::BAD_REQUEST,

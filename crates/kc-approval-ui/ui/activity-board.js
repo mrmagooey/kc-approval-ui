@@ -278,7 +278,7 @@
       if (e.status !== 'ok') fault(b, e.station);
     },
 
-    'approval.pending'(b, ctx) {
+    'approval.created'(b, ctx) {
       const ev = ctx.ev;
       const tool = str(ev.tool) || 'tool';
       const apId = typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id) ? ev.approval_id : null;
@@ -432,9 +432,10 @@
     },
   };
 
-  // Control events carry no id and are idempotent flags.
+  // Notices are idempotent flags. They are never stored, so their body has no event id (the `id:` line of the frame is the
+  // newest stored event's, which the browser keeps for `Last-Event-ID`).
   const flags = {
-    dropped(b) {
+    'turn.dropped'(b) {
       b.dropped = true;
       for (const e of b.entries) {
         delete e.detail;
@@ -537,7 +538,7 @@
           return Object.assign({}, s, { open_tools: n('open_tools') + 1 });
         case 'tool.finished':
           return Object.assign({}, s, { open_tools: Math.max(0, n('open_tools') - 1) });
-        case 'approval.pending':
+        case 'approval.created':
           return Object.assign({}, s, { pending_approvals: n('pending_approvals') + 1 });
         case 'approval.resolved':
           return Object.assign({}, s, { pending_approvals: Math.max(0, n('pending_approvals') - 1) });

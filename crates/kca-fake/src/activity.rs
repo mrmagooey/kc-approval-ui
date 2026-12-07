@@ -20,7 +20,7 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use crate::admin::{approver, bearer};
-use crate::json::{bad, err, limit_param, param, strict_query};
+use crate::json::{bad, err, limit_param, param, strict_query, too_many_streams};
 use crate::state::{ActEv, ActTurn, Inner, Shared, StoredEvent};
 
 type S = State<Arc<Shared>>;
@@ -318,7 +318,7 @@ pub fn publish_locked(
         }
         "tool.started" => bump(&mut t.summary, "open_tools", 1),
         "tool.finished" => bump(&mut t.summary, "open_tools", -1),
-        "approval.pending" => bump(&mut t.summary, "pending_approvals", 1),
+        "approval.created" => bump(&mut t.summary, "pending_approvals", 1),
         "approval.resolved" => bump(&mut t.summary, "pending_approvals", -1),
         _ => {}
     }
@@ -376,15 +376,17 @@ impl Out {
     }
 }
 
+/// The `snapshot` frame; its id is the newest seq it reflects.
 fn snapshot(g: &Inner, me: Uuid, only: Option<Uuid>) -> Out {
     let items: Vec<Value> = visible(g, me, only)
         .into_iter()
         .map(|(t, l)| project_summary(t, l))
         .collect();
-    Out::control(
-        "snapshot",
-        json!({"epoch": g.activity.epoch, "items": items}),
-    )
+    Out {
+        id: Some(format!("{}-{}", g.activity.epoch, g.activity.next_seq - 1)),
+        name: "snapshot".into(),
+        data: json!({"epoch": g.activity.epoch, "items": items}).to_string(),
+    }
 }
 
 fn stored_out(t: &ActTurn, me: Uuid, level: &str, e: &StoredEvent) -> Out {
@@ -396,15 +398,11 @@ fn stored_out(t: &ActTurn, me: Uuid, level: &str, e: &StoredEvent) -> Out {
     }
 }
 
-/// `<16 hex>-<decimal seq>`.
+/// `<epoch>-<decimal seq>`, split at the last `-`, as core does.
 fn parse_last_id(h: &str) -> Option<(&str, u64)> {
-    let (epoch, seq) = h.split_once('-')?;
-    (epoch.len() == 16
-        && epoch.bytes().all(|b| b.is_ascii_hexdigit())
-        && !seq.is_empty()
-        && seq.bytes().all(|b| b.is_ascii_digit()))
-    .then(|| seq.parse().ok().map(|n| (epoch, n)))
-    .flatten()
+    let (epoch, seq) = h.rsplit_once('-')?;
+    let seq: u64 = seq.parse().ok()?;
+    (!epoch.is_empty()).then_some((epoch, seq))
 }
 
 pub async fn events(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> Response {
@@ -442,12 +440,7 @@ pub async fn events(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> R
         };
         let mine = g.activity.streams_by_user.get(&me).copied().unwrap_or(0);
         if mine >= g.activity.stream_cap {
-            return err(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_streams",
-                "too many activity event streams are open",
-                json!({}),
-            );
+            return too_many_streams("activity");
         }
         g.activity.streams_by_user.insert(me, mine + 1);
         g.activity.stream_total += 1;
@@ -463,11 +456,11 @@ pub async fn events(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> R
         let mut replay_after = None;
         match last_id.as_deref().map(|h| (h, parse_last_id(h))) {
             None => {}
-            Some((_, None)) => initial.push(reset("malformed")),
+            Some((_, None)) => initial.push(reset("unknown_id")),
             Some((_, Some((epoch, _)))) if epoch != g.activity.epoch => {
-                initial.push(reset("epoch"))
+                initial.push(reset("restart"))
             }
-            Some((_, Some((_, seq)))) if seq > newest => initial.push(reset("malformed")),
+            Some((_, Some((_, seq)))) if seq > newest => initial.push(reset("unknown_id")),
             Some((_, Some((_, seq)))) if seq + 1 < g.activity.replay_floor => {
                 initial.push(reset("expired"))
             }
@@ -514,10 +507,16 @@ pub async fn events(State(s): S, headers: HeaderMap, RawQuery(q): RawQuery) -> R
                         }
                         high = high.max(seq);
                     }
-                    Ok(ActEv::Control { turn_id, name, data, viewers }) => {
+                    Ok(ActEv::Control { turn_id, name, id, data, viewers }) => {
                         if viewers.contains(&me) && only.is_none_or(|o| o == turn_id) {
-                            out.push(Out::control(name, data));
+                            out.push(Out { id: Some(id), name: name.into(), data: data.to_string() });
                         }
+                    }
+                    Ok(ActEv::Reset(reason)) => {
+                        out.push(Out::control("reset", json!({"reason": reason})));
+                        let g = shared.lock();
+                        high = g.activity.next_seq - 1;
+                        out.push(snapshot(&g, me, only));
                     }
                     Ok(ActEv::Close) | Err(RecvError::Closed) => stop = true,
                     Err(RecvError::Lagged(_)) => {

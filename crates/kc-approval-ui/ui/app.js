@@ -4,6 +4,7 @@
   'use strict';
   const R = window.KCARender;
   const L = window.KCARelist;
+  const KS = window.KCAStream;
   const A = window.KCAActivity;
   const T = window.KCATools;
   const D = window.KCADelegated;
@@ -610,16 +611,7 @@
 
   // ---- live data ----------------------------------------------------------------------------
 
-  function listPending() {
-    return L.listAll(async (cursor) => {
-      const q = new URLSearchParams({ status: 'pending', limit: '100' });
-      if (cursor) q.set('cursor', cursor);
-      const r = await api('/api/approvals?' + q);
-      return r.status === 200 && r.body && Array.isArray(r.body.items) ? r.body : null;
-    });
-  }
-
-  // `authoritative`: cards missing from `items` are gone. An incomplete list never says that.
+  // `authoritative`: cards missing from `items` are gone (a snapshot replaces the list).
   function applyPending(items, authoritative) {
     app.ready = true;
     const plan = L.planApply([...app.cards.keys()], items, authoritative);
@@ -687,13 +679,6 @@
     });
   }
 
-  // After a reset: re-list with backoff until it works; a snapshot (authoritative) cancels it.
-  const relister = L.makeRelister({
-    list: () => (app.leaving ? new Promise(() => {}) : listPending()),
-    apply: applyPending,
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  });
-
   function onResolved(view) {
     if (view && app.cards.has(view.id)) {
       const tool = app.cards.get(view.id).view.tool;
@@ -706,48 +691,37 @@
     }
   }
 
-  function parse(e) {
-    try {
-      return JSON.parse(e.data);
-    } catch (_) {
-      return null;
-    }
-  }
-
+  // The stream: stream.js speaks the protocol (snapshot first, ids, `reset {reason}` then a fresh snapshot on the same stream,
+  // `session_expired` before a close). The browser reconnects by itself and sends the last id, so a dropped connection resumes;
+  // this page never opens a second EventSource while the first one is alive.
   function connect() {
     if (app.leaving) return;
-    const es = new EventSource('/api/events');
-    app.es = es;
-    es.addEventListener('snapshot', (e) => {
-      const d = parse(e);
-      if (!d || !Array.isArray(d.items)) return;
-      setNotice('');
-      relister.cancel(); // a snapshot supersedes any re-list in progress
-      setConn(d.mode === 'polling' ? 'polling' : 'live');
-      applyPending(d.items, true);
-    });
-    es.addEventListener('approval.created', (e) => {
-      const v = parse(e);
-      if (v) upsert(v);
-    });
-    es.addEventListener('approval.resolved', (e) => {
-      const v = parse(e);
-      if (v) onResolved(v);
-    });
-    es.addEventListener('reset', () => {
-      setConn('reconnecting');
-      relister.start();
-    });
-    es.addEventListener('session_expired', () => {
-      es.close();
-      goLogin(true);
-    });
-    es.addEventListener('error', () => {
-      if (app.leaving || app.es !== es) return;
-      setConn('reconnecting');
-      // The browser retries by itself while CONNECTING. CLOSED means the server refused the
-      // stream (401, 403, 429...), and EventSource does not say which, so ask with fetch.
-      if (es.readyState === EventSource.CLOSED) probe();
+    app.es = KS.open({
+      url: '/api/events',
+      events: ['approval.created', 'approval.resolved'],
+      onSnapshot: (d) => {
+        if (!Array.isArray(d.items)) return;
+        setNotice('');
+        setConn(d.mode === 'polling' ? 'polling' : 'live');
+        applyPending(d.items, true);
+      },
+      onEvent: (name, v) => {
+        if (name === 'approval.created') upsert(v);
+        else onResolved(v);
+      },
+      // The server could not resume: the snapshot that follows replaces the list. Nothing to fetch or reconnect.
+      onReset: () => setConn('reconnecting'),
+      onExpired: () => goLogin(true),
+      onReconnecting: () => {
+        if (!app.leaving) setConn('reconnecting');
+      },
+      // CLOSED means the server refused the stream (401, 403, 429...), and EventSource does not say which, so ask with fetch.
+      onRefused: () => {
+        if (!app.leaving) {
+          setConn('reconnecting');
+          probe();
+        }
+      },
     });
   }
 
@@ -755,36 +729,22 @@
     if (app.probing || app.leaving) return;
     app.probing = true;
     let delay = 5000;
-    const ac = new AbortController();
     try {
-      const r = await fetch('/api/events', {
-        credentials: 'same-origin',
-        headers: { Accept: 'text/event-stream' },
-        signal: ac.signal,
-      });
-      const status = r.status;
-      if (status === 200) {
+      const r = await KS.probe('/api/events');
+      if (r.ok) {
         delay = 1000;
         setNotice('');
+      } else if (r.status === 401) {
+        return goLogin(true);
+      } else if (r.status === 429 && r.body && r.body.code === 'too_many_tabs') {
+        setNotice('Too many tabs are open for your account, so live updates are paused. Close another tab; retrying.');
+        delay = 10000;
+      } else if (r.status === 0) {
+        setNotice('Live updates are unavailable right now. Retrying.');
       } else {
-        let body = null;
-        try {
-          body = await r.json();
-        } catch (_) {
-          /* not JSON */
-        }
-        if (status === 401) return goLogin(true);
-        if (status === 429 && body && body.code === 'too_many_tabs') {
-          setNotice('Too many tabs are open for your account, so live updates are paused. Close another tab; retrying.');
-          delay = 10000;
-        } else {
-          setNotice('Live updates are unavailable right now (' + status + '). Retrying.');
-        }
+        setNotice('Live updates are unavailable right now (' + r.status + '). Retrying.');
       }
-    } catch (_) {
-      setNotice('Live updates are unavailable right now. Retrying.');
     } finally {
-      ac.abort();
       app.probing = false;
     }
     setTimeout(connect, delay);

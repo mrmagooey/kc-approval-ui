@@ -6,6 +6,7 @@
 
 mod activity;
 mod admin;
+mod approval_stream;
 mod control;
 mod delegated;
 mod idp;
