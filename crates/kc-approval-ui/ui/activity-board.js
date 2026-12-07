@@ -278,10 +278,11 @@
       if (e.status !== 'ok') fault(b, e.station);
     },
 
-    'approval.pending'(b, ctx) {
-      const ev = ctx.ev;
+    'approval.created'(b, ctx) {
+      // The approval is nested under `approval` as a restricted view; its `id` is there for the owner only.
+      const ev = isObj(ctx.ev.approval) ? ctx.ev.approval : {};
+      const apId = typeof ev.id === 'string' && DEEP_LINK.test(ev.id) ? ev.id : null;
       const tool = str(ev.tool) || 'tool';
-      const apId = typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id) ? ev.approval_id : null;
       const e = baseEntry(ctx, 'approval', 'a:' + (apId || ctx.seq), 'wait', 'Waiting for approval: ' + tool);
       e.tool = tool;
       if (apId) e.approvalId = apId;
@@ -293,16 +294,16 @@
     },
 
     'approval.resolved'(b, ctx) {
-      const ev = ctx.ev;
+      const ev = isObj(ctx.ev.approval) ? ctx.ev.approval : {};
       const tool = str(ev.tool);
       let e = null;
-      if (typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id)) {
-        e = b.entries.find((x) => x.kind === 'approval' && x.status === 'wait' && x.approvalId === ev.approval_id) || null;
+      if (typeof ev.id === 'string' && DEEP_LINK.test(ev.id)) {
+        e = b.entries.find((x) => x.kind === 'approval' && x.status === 'wait' && x.approvalId === ev.id) || null;
       }
       if (!e && tool) e = b.entries.find((x) => x.kind === 'approval' && x.status === 'wait' && x.tool === tool) || null;
       // A decision that arrives after turn.ended lands on the wait that turn.ended closed (E8).
-      if (!e && b.turn && b.turn.status === 'ended' && typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id)) {
-        e = b.entries.find((x) => x.kind === 'approval' && x.awaitingDecision === true && x.approvalId === ev.approval_id) || null;
+      if (!e && b.turn && b.turn.status === 'ended' && typeof ev.id === 'string' && DEEP_LINK.test(ev.id)) {
+        e = b.entries.find((x) => x.kind === 'approval' && x.awaitingDecision === true && x.approvalId === ev.id) || null;
       }
       if (!e) {
         e = baseEntry(ctx, 'approval', 'a:' + ctx.seq, 'wait', 'Approval: ' + (tool || 'tool'));
@@ -432,9 +433,10 @@
     },
   };
 
-  // Control events carry no id and are idempotent flags.
+  // Notices are idempotent flags. They are never stored, so their body has no event id (the `id:` line of the frame is the
+  // newest stored event's, which the browser keeps for `Last-Event-ID`).
   const flags = {
-    dropped(b) {
+    'turn.dropped'(b) {
       b.dropped = true;
       for (const e of b.entries) {
         delete e.detail;
@@ -537,7 +539,7 @@
           return Object.assign({}, s, { open_tools: n('open_tools') + 1 });
         case 'tool.finished':
           return Object.assign({}, s, { open_tools: Math.max(0, n('open_tools') - 1) });
-        case 'approval.pending':
+        case 'approval.created':
           return Object.assign({}, s, { pending_approvals: n('pending_approvals') + 1 });
         case 'approval.resolved':
           return Object.assign({}, s, { pending_approvals: Math.max(0, n('pending_approvals') - 1) });

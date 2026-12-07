@@ -1,5 +1,6 @@
 const http = require('node:http');
-const { test, expect } = require('./stack');
+const { test, expect, startStack, helpers } = require('./stack');
+const { recordStreams, streamsOf, framesOf, watchRequests, startCuttableStack } = require('./streams');
 
 const PASSWORD = 'correct horse';
 const T = (page, id) => page.getByTestId(id);
@@ -546,7 +547,12 @@ test('logout ends the session upstream and returns to the login page', async ({ 
   await expect(page).toHaveURL(/\/login$/);
 });
 
-test('a reset re-lists and the stream carries on', async ({ page, stack }) => {
+test('a reset is answered by the snapshot on the same stream, with no re-list and no reconnect', async ({ page, stack }) => {
+  await recordStreams(page);
+  const lists = [];
+  page.on('request', (r) => {
+    if (r.method() === 'GET' && new URL(r.url()).pathname === '/api/approvals') lists.push(r.url());
+  });
   await signIn(page, stack);
   const a = await approval(stack);
   await expect(card(page, a.id)).toBeVisible();
@@ -556,6 +562,8 @@ test('a reset re-lists and the stream carries on', async ({ page, stack }) => {
   const b = await approval(stack, { tool: 'after_reset' });
   await expect(card(page, b.id)).toBeVisible();
   await expect(page).toHaveTitle('(2) Approvals');
+  expect(lists).toEqual([]);
+  expect(await streamsOf(page, '/api/events')).toBe(1);
 });
 
 test('polling mode is shown when upstream refuses the stream', async ({ page, stack }) => {
@@ -630,7 +638,7 @@ test('hostile_arguments_render_inert_and_gate_approve', async ({ page, stack }) 
   expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
   await expect(page.locator('img, svg')).toHaveCount(0);
   // The page's own script files (index.html), and nothing injected.
-  await expect(page.locator('script')).toHaveCount(11);
+  await expect(page.locator('script')).toHaveCount(12);
   expect(dialogs).toEqual([]);
 
   // The hostile text is on the page as text, and the bidi and control characters are visible escapes.
@@ -731,14 +739,77 @@ test('too many tabs: the refused stream shows a message and recovers when a slot
   }
 });
 
-test('a failed re-list after a reset does not break the stream', async ({ page, stack }) => {
+test('a forced upstream reset updates the page from the snapshot without a reconnect', async ({ page, stack }) => {
+  await recordStreams(page);
   await signIn(page, stack);
   const a = await approval(stack);
-  await expect(card(page, a.id)).toBeVisible();
-  await stack.control('/control/fail_next', { path: '/v1/approvals', status: 500 });
-  await stack.control('/control/emit_reset');
+  const c = card(page, a.id);
+  await expect(c.getByTestId('args')).toContainText('/data/old.csv');
+  // The change is not announced by any event: only the snapshot after the reset carries it.
+  await stack.control('/control/set_arguments', { id: a.id, arguments: { path: '/data/SWAPPED' } });
+  await stack.control('/control/emit_reset', { reason: 'expired' });
+  await expect(c.getByTestId('args')).toContainText('/data/SWAPPED');
   await expect(T(page, 'conn')).toHaveText('live');
-  await expect(card(page, a.id)).toBeVisible();
+  // The frames were reset (no id) and then a snapshot, on the one EventSource.
+  const frames = (await framesOf(page, '/api/events')).map((f) => f.type);
+  expect(frames.slice(-2)).toEqual(['reset', 'snapshot']);
+  expect(await streamsOf(page, '/api/events')).toBe(1);
+  expect((await stack.controlGet('/control/stream_requests')).count).toBe(1);
+  // And it keeps following.
+  const b = await approval(stack, { tool: 'later' });
+  await expect(card(page, b.id)).toBeVisible();
+});
+
+test('a dropped connection resumes with Last-Event-ID and shows no duplicates', async ({ browser }) => {
+  const net = await startCuttableStack(startStack, helpers);
+  const context = await browser.newContext({ baseURL: net.origin });
+  try {
+    const page = await context.newPage();
+    await recordStreams(page);
+    const reqs = watchRequests(page, '/api/events');
+    await addUser(net.stack);
+    await page.goto('/login');
+    await T(page, 'username').fill('alice');
+    await T(page, 'password').fill(PASSWORD);
+    await T(page, 'login-submit').click();
+    await expect(T(page, 'conn')).toHaveText('live');
+    const a = await approval(net.stack);
+    await expect(card(page, a.id)).toBeVisible();
+    const seen = (await framesOf(page, '/api/events', 'approval.created')).pop().id;
+    expect(seen).toMatch(/^[0-9a-f]+-\d+$/);
+
+    // The network drops the connection; an approval is made, and another resolved, while the page is cut off.
+    net.cut();
+    const b = await approval(net.stack, { tool: 'while_away' });
+    await net.stack.control('/control/resolve', { id: a.id, state: 'denied', resolution: 'channel' });
+    await expect(card(page, b.id)).toBeVisible({ timeout: 20_000 });
+    await expect(card(page, a.id)).toHaveCount(0);
+    // The browser reconnected by itself, with the last id it had, on the same EventSource object.
+    expect(reqs.length).toBeGreaterThanOrEqual(2);
+    expect(reqs[0].lastEventId).toBeNull();
+    await expect.poll(() => reqs[1].lastEventId).toBe(seen);
+    expect(await streamsOf(page, '/api/events')).toBe(1);
+    // What it missed arrived once each, in order, with no second snapshot.
+    const frames = await framesOf(page, '/api/events');
+    const types = frames.map((f) => f.type);
+    expect(types.filter((t) => t === 'snapshot')).toHaveLength(1);
+    const ids = frames.filter((f) => f.type !== 'snapshot').map((f) => f.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(types.slice(-2)).toEqual(['approval.created', 'approval.resolved']);
+    await expect(cards(page)).toHaveCount(1);
+  } finally {
+    await context.close();
+    net.close();
+  }
+});
+
+test('session_expired from the stream sends the user to sign in', async ({ page, stack }) => {
+  await stack.control('/control/set_keepalive', { ms: 200 });
+  await signIn(page, stack);
+  // Core ends the credential: the stream says `session_expired` at its next keepalive and closes.
+  await stack.control('/control/expire_tokens', { username: 'alice' });
+  await expect(page).toHaveURL(/\/login\?reason=expired$/, { timeout: 15_000 });
+  await expect(T(page, 'login-banner')).toContainText('Your session has ended');
 });
 
 test('the empty message waits for the first snapshot', async ({ page, stack }) => {
@@ -1087,9 +1158,10 @@ test('a deep link to an unknown request says so, and the message survives an SSE
   await expect(T(page, 'conn')).toHaveText('live');
   await page.evaluate(() => { location.hash = '#approval=00000000-0000-4000-8000-000000000000'; });
   await expect(T(page, 'deeplink-notice')).toHaveText('That request was not found.');
-  const relist = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/approvals' && r.request().method() === 'GET');
   await stack.control('/control/emit_reset');
-  await relist; // the reset was processed
+  // The request made after the reset shows up, so the reset and the snapshot after it were processed first.
+  const after = await approval(stack, { tool: 'after_reset' });
+  await expect(card(page, after.id)).toBeVisible();
   await expect(T(page, 'conn')).toHaveText('live');
   await expect(T(page, 'deeplink-notice')).toHaveText('That request was not found.');
 });

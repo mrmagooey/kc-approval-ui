@@ -4,8 +4,8 @@
 //! |---|---|---|
 //! | `POST /control/add_user` | `{username?, password?, sub?, tools_grant?, volumes_admin?, permissions?}`: `permissions` is a list of `{resource, verb}` (verb `invoke`, `read` or `admin`) besides what `tools_grant` and `volumes_admin` stand for, any resource (`admin:*` too); every grant counts for the `admin:tools` routes by core's rule (kind equal, name `*` or equal, `admin` implies `read`); `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>`; `tools_grant` is the user's grant on `admin:tools`, `"none"` (default), `"read"` or `"admin"` (else 400); `volumes_admin` (default false) is whether the user holds `admin:volumes` | `{id, username}` |
 //! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, rationale?, announced?, turn_id?, channel_instance?, conversation_ref?, agent_run?, parked?}`; `agent_run` is `{id, profile, mode}` and, with `parked`, is served as `agent_run` and `parked` (left out when absent, like a turn's own call); `rationale` is a string or an explicit `null`, and is left out of every JSON when not given (an older core); `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
-//! | `POST /control/set_announced` | `{id, announced}`: sets the `announced` member (every approval JSON has it, default false; `create_approval` also takes an optional `announced`); 404 unknown. Sends a reset event so clients re-list | `{}` |
-//! | `POST /control/set_rationale` | `{id, rationale?}`: replaces a pending approval's rationale as `create_approval` takes it (a string, an explicit `null`, or absent to omit the member from every later JSON, like an older core); 404 unknown, 409 not pending. Events are not sent; follow with `emit_reset` to make clients re-list | `{}` |
+//! | `POST /control/set_announced` | `{id, announced}`: sets the `announced` member (every approval JSON has it, default false; `create_approval` also takes an optional `announced`); 404 unknown. Sends `reset lagged` and a fresh snapshot to every open approvals stream, so clients re-list | `{}` |
+//! | `POST /control/set_rationale` | `{id, rationale?}`: replaces a pending approval's rationale as `create_approval` takes it (a string, an explicit `null`, or absent to omit the member from every later JSON, like an older core); 404 unknown, 409 not pending. Events are not sent; follow with `emit_reset` to make streams send a fresh snapshot | `{}` |
 //! | `POST /control/set_arguments` | `{id, arguments?, arguments_raw?}`: replaces a pending approval's arguments (as `create_approval` takes them) and recomputes its digest; 404 unknown, 409 not pending, 400 invalid | `{arguments_sha256}` |
 //! | `POST /control/resolve` | `{id, state, resolution}`: state one of approved, denied, expired, cancelled; resolution one of channel, api, admin, timeout, turn_cancelled, record_failed, coordinator_restart (else 400) | `{}` (409 if not pending) |
 //! | `POST /control/delegated_grant` | `{delegate: username, target: username, scopes: [..], reason?, expires_at?: RFC 3339, created_at?: RFC 3339, revoked?: bool, delegate_integration?: bool, target_integration?: bool}`: an access grant (scopes among approvals_read, approvals_decide, activity, runs_read, usage_read, audit_read, else 400; 404 unknown user; default reason "e2e"). It is active until revoked or expired (and never when `delegate_integration`) and serves `/v1/delegated/*` for the delegate and `/v1/access-grants` for the target | `{grant_id}` |
@@ -15,6 +15,7 @@
 //! | `GET /control/delegated_decisions` | | `{items: [{approval_id, decision, arguments_sha256, delegate}]}` every decision the delegated decision route recorded, oldest first |
 //! | `POST /control/resolve` with `resolution: "delegate"` and `decided_by: username` | | records the delegate's name on the approval (the owner's `decided_by`) |
 //! | `POST /control/expire_token` | `{token}` | `{}` |
+//! | `POST /control/expire_tokens` | `{username}`: expires every live token of that user (404 unknown user); open streams of those tokens send `session_expired {}` at their next keepalive and close | `{}` |
 //! | `POST /control/set_token_ttl` | `{ttl_ms}` for tokens issued from now on (default 1 h) | `{}` |
 //! | `POST /control/set_stream_cap` | `{cap}` per principal (default 4) | `{}` |
 //! | `POST /control/set_decision_delay` | `{ms}`; above 0, decisions answer 202 and resolve after the delay | `{}` |
@@ -39,19 +40,26 @@
 //! | `POST /control/tools_set_warnings` | `{warnings?: [..]}`: every successful tools `PUT` answers exactly this `warnings` member (any JSON values, no clipping, so hostile or oversized text can be tested); absent or `null` restores the default | `{}` |
 //! | `POST /control/set_oidc_disabled` | `{disabled: bool}`: `type: oidc` then answers 501 `admin_oidc_disabled` | `{}` |
 //! | `POST /control/set_login_throttle` | `{after_failures, retry_after_secs}`: after that many consecutive failed logins for a username, `POST /v1/session` answers 429 `login_throttled` + `Retry-After` until the window passes; a success clears the count; `after_failures: 0` turns it off | `{}` |
-//! | `POST /control/emit_reset` | `{}`: every open stream sends `reset` and closes | `{}` |
+//! | `POST /control/emit_reset` | `{reason?}` (`lagged` (default), `unknown_id`, `expired` or `restart`): every open approvals stream (owner and delegated) sends `reset {reason}` and a fresh `snapshot` and STAYS OPEN, as core does for a consumer that lagged. Nothing is journaled | `{}` |
+//! | `POST /control/approvals_set_epoch` | `{}`: the approvals journal restarts (a new epoch, no held events) and every open approvals stream ends, as when the coordinator restarts; a reconnect with an old `Last-Event-ID` gets `reset restart` and a `snapshot` | `{}` |
+//! | `POST /control/approvals_drop_streams` | `{}`: every open approvals stream ends at once (the connection drops) and the journal is untouched, so a reconnect with its last id resumes | `{}` |
+//! | `POST /control/activity_drop_streams` | `{}`: like `approvals_drop_streams` for the activity streams | `{}` |
+//! | `POST /control/approvals_set_buffer` | `{max}`: the approvals journal keeps only the newest `max` events (default 1024), so an older `Last-Event-ID` gets `reset expired` and a `snapshot` | `{}` |
+//! | `POST /control/approvals_journal` | `{}`: `{epoch, seq, held}` of the approvals journal | `{epoch, seq, held}` |
+//! | `POST /control/activity_emit_reset` | `{reason?}` as `emit_reset`: every open activity stream sends `reset {reason}` and a fresh `snapshot` and stays open | `{}` |
+//! | `POST /control/expire_token` | see above: an open stream of that token sends `session_expired {}` at its next keepalive and closes (`set_keepalive` shortens it) | `{}` |
 //! | `GET /control/stream_count` | | `{count}` open streams |
 //! | `GET /control/logout_count` | | `{count}` successful `DELETE /v1/session` calls |
 //! | `POST /control/idp` | `{next_error?: "authorize"\|"token"\|"", wrong_nonce?: bool, default_sub?, exp_in_secs?: i64}`; `next_error` and `wrong_nonce` are one-shot; `exp_in_secs` (default 300, may be negative) is sticky | `{}` |
 //! | `POST /control/activity_create_turn` | `{owner: username\|null, kind?, conversation_kind?: "direct"\|"group"\|"unknown" (default unknown), channel_instance?, conversation_ref?, conversation_id?: uuid, parent_turn_id?, run?: {id, profile, mode}, level?: "status"\|"detail", window?, model?}`: opens an activity turn (running) and publishes `turn.started`, which carries the summary as it was at creation (the GET and snapshot summaries stay current); `owner: null` makes an unowned turn only a granted user (`activity_set_level`) can see; `level` is the owner's level (default detail), `window` is `context_window_tokens` (default 200000), `conversation_id` defaults to a fresh UUID | `{turn_id}` |
-//! | `POST /control/activity_publish` | `{turn_id, event: {kind, run_id?, ...fields}, raw_data?}`: stores (a `run.started` is tagged with its own `run.id` as `run_id`, like core; give `run.ended` its run's id as `run_id`) and broadcasts an event; the fake adds `id` (`<epoch>-<seq>`), `turn_id`, `at` and updates the summary (`model.finished` adds `model_calls`/tokens/`last_input_tokens`, `tool.started`/`tool.finished` move `open_tools`, `approval.pending`/`approval.resolved` move `pending_approvals`). On an ended turn only `task.settled`, `approval.resolved` and `tool.finished` for a still-open call are accepted (core erratum E8); every other kind is dropped with 409. `raw_data` (test-only) is sent as the SSE `data:` instead of the JSON, to exercise non-JSON relay; 404 unknown turn, 400 bad event | `{id}` |
+//! | `POST /control/activity_publish` | `{turn_id, event: {kind, run_id?, ...fields}, raw_data?}`: stores (a `run.started` is tagged with its own `run.id` as `run_id`, like core; give `run.ended` its run's id as `run_id`) and broadcasts an event; the fake adds `id` (`<epoch>-<seq>`), `turn_id`, `at` and updates the summary (`model.finished` adds `model_calls`/tokens/`last_input_tokens`, `tool.started`/`tool.finished` move `open_tools`, `approval.created`/`approval.resolved` move `pending_approvals`). On an ended turn only `task.settled`, `approval.resolved` and `tool.finished` for a still-open call are accepted (core erratum E8); every other kind is dropped with 409. `raw_data` (test-only) is sent as the SSE `data:` instead of the JSON, to exercise non-JSON relay; 404 unknown turn, 400 bad event | `{id}` |
 //! | `POST /control/activity_end_turn` | `{turn_id, outcome}`: outcome one of completed, failed, refused, cancelled, timed_out; publishes `turn.ended`; 409 when already ended | `{}` |
-//! | `POST /control/activity_evict` | `{turn_id}`: removes the turn and broadcasts `turn.evicted` to everyone who could see it | `{}` |
-//! | `POST /control/activity_drop` | `{turn_id}`: strips every stored detail field (events gain `detail_dropped`), counts one dropped and broadcasts `dropped {turn_id, count}` | `{}` |
+//! | `POST /control/activity_evict` | `{turn_id}`: removes the turn and broadcasts `turn.evicted` (with the newest stored event's `id`) to everyone who could see it | `{}` |
+//! | `POST /control/activity_drop` | `{turn_id}`: strips every stored detail field (events gain `detail_dropped`), counts one dropped and broadcasts `turn.dropped {turn_id, count}` (its `id` is the newest stored event's) | `{}` |
 //! | `POST /control/activity_set_disabled` | `{disabled: bool}`: activity routes answer 404 `activity_disabled` before authentication | `{}` |
 //! | `POST /control/activity_set_stream_cap` | `{cap}` activity streams per principal (default 4; the approvals cap is separate) | `{}` |
-//! | `POST /control/activity_set_epoch` | `{}`: a new epoch; stored ids are rewritten to it (same seqs) and open activity streams close | `{}` |
-//! | `POST /control/activity_set_buffer` | `{max}`: only moves the replay floor so the newest `max` events stay replayable (older `Last-Event-ID` gets `reset` expired); GET turns stay complete | `{}` |
+//! | `POST /control/activity_set_epoch` | `{}`: a new epoch; stored ids are rewritten to it (same seqs) and open activity streams close (a reconnect with an old id gets `reset restart`) | `{}` |
+//! | `POST /control/activity_set_buffer` | `{max}`: only moves the replay floor so the newest `max` events stay replayable (older `Last-Event-ID` gets `reset expired` and a `snapshot`); GET turns stay complete | `{}` |
 //! | `POST /control/activity_set_level` | `{turn_id, user: username, level: "status"\|"detail"}`: the user's level on the turn (the owner's too); a user with none cannot see the turn | `{}` |
 //! | `GET /control/activity_stream_count` | | `{count}` open activity streams |
 //! | `GET /control/activity_stream_requests` | | `{count}` activity stream requests received, answered or not |
@@ -71,7 +79,8 @@ use uuid::Uuid;
 
 use crate::activity::{publish_locked, viewers, DETAIL_FIELDS};
 use crate::state::{
-    canonical_digest, new_epoch, ActEv, ActTurn, Approval, Ev, Injected, Shared, User,
+    canonical_digest, new_epoch, ActEv, ActTurn, Approval, ApprovalJournal, Ev, Injected, Shared,
+    User,
 };
 use crate::tools::ToolsGrant;
 
@@ -100,6 +109,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
             get(crate::delegated::decisions),
         )
         .route("/control/expire_token", post(expire_token))
+        .route("/control/expire_tokens", post(expire_tokens))
         .route("/control/set_token_ttl", post(set_token_ttl))
         .route("/control/set_stream_cap", post(set_stream_cap))
         .route("/control/set_decision_delay", post(set_decision_delay))
@@ -137,6 +147,15 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/control/set_oidc_disabled", post(set_oidc_disabled))
         .route("/control/set_login_throttle", post(set_login_throttle))
         .route("/control/emit_reset", post(emit_reset))
+        .route("/control/approvals_set_epoch", post(approvals_set_epoch))
+        .route(
+            "/control/approvals_drop_streams",
+            post(approvals_drop_streams),
+        )
+        .route("/control/activity_drop_streams", post(act_drop_streams))
+        .route("/control/approvals_set_buffer", post(approvals_set_buffer))
+        .route("/control/approvals_journal", post(approvals_journal))
+        .route("/control/activity_emit_reset", post(act_emit_reset))
         .route("/control/stream_count", get(stream_count))
         .route("/control/logout_count", get(logout_count))
         .route("/control/idp", post(idp))
@@ -353,7 +372,7 @@ async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response
     };
     let (id, view) = (a.id, a.view(false));
     g.approvals.push(a);
-    let _ = s.events.send(Ev::Created { owner, view });
+    s.publish_approval(&mut g, owner, view, true);
     Json(json!({"id": id, "arguments_sha256": digest})).into_response()
 }
 
@@ -406,7 +425,7 @@ async fn set_announced(State(s): S, Json(b): Json<SetAnnounced>) -> Response {
     };
     a.announced = b.announced;
     drop(g);
-    let _ = s.events.send(Ev::Reset);
+    let _ = s.events.send(Ev::Reset("lagged"));
     ok()
 }
 
@@ -490,6 +509,25 @@ async fn resolve(State(s): S, Json(b): Json<Resolve>) -> Response {
 #[derive(Deserialize)]
 struct Token {
     token: String,
+}
+
+#[derive(Deserialize)]
+struct Username {
+    username: String,
+}
+
+async fn expire_tokens(State(s): S, Json(b): Json<Username>) -> Response {
+    let mut g = s.lock();
+    let Some(id) = g
+        .users
+        .iter()
+        .find(|u| u.username == b.username)
+        .map(|u| u.id)
+    else {
+        return fail(StatusCode::NOT_FOUND, "unknown user");
+    };
+    g.tokens.retain(|_, t| t.user != id);
+    ok()
 }
 
 async fn expire_token(State(s): S, Json(b): Json<Token>) -> Response {
@@ -603,9 +641,79 @@ async fn set_login_throttle(State(s): S, Json(b): Json<LoginThrottle>) -> Respon
     ok()
 }
 
-async fn emit_reset(State(s): S) -> Response {
-    let _ = s.events.send(Ev::Reset);
+#[derive(Deserialize, Default)]
+struct ResetBody {
+    reason: Option<String>,
+}
+
+/// The reset reasons of the stream protocol.
+fn reset_reason(b: Option<Json<ResetBody>>) -> Result<&'static str, Box<Response>> {
+    let reason = b.and_then(|b| b.0.reason);
+    match reason.as_deref() {
+        None | Some("lagged") => Ok("lagged"),
+        Some("unknown_id") => Ok("unknown_id"),
+        Some("expired") => Ok("expired"),
+        Some("restart") => Ok("restart"),
+        Some(_) => Err(Box::new(fail(
+            StatusCode::BAD_REQUEST,
+            "reason must be lagged, unknown_id, expired or restart",
+        ))),
+    }
+}
+
+async fn emit_reset(State(s): S, b: Option<Json<ResetBody>>) -> Response {
+    match reset_reason(b) {
+        Ok(r) => {
+            let _ = s.events.send(Ev::Reset(r));
+            ok()
+        }
+        Err(r) => *r,
+    }
+}
+
+async fn act_emit_reset(State(s): S, b: Option<Json<ResetBody>>) -> Response {
+    match reset_reason(b) {
+        Ok(r) => {
+            let _ = s.activity_events.send(ActEv::Reset(r));
+            ok()
+        }
+        Err(r) => *r,
+    }
+}
+
+async fn approvals_set_epoch(State(s): S) -> Response {
+    let mut g = s.lock();
+    let cap = g.approvals_journal.cap;
+    g.approvals_journal = ApprovalJournal::new();
+    g.approvals_journal.cap = cap;
+    let _ = s.events.send(Ev::Close);
     ok()
+}
+
+async fn approvals_drop_streams(State(s): S) -> Response {
+    let _ = s.events.send(Ev::Close);
+    ok()
+}
+
+async fn act_drop_streams(State(s): S) -> Response {
+    let _ = s.activity_events.send(ActEv::Close);
+    ok()
+}
+
+#[derive(Deserialize)]
+struct ApprovalsBuffer {
+    max: usize,
+}
+
+async fn approvals_set_buffer(State(s): S, Json(b): Json<ApprovalsBuffer>) -> Response {
+    s.lock().approvals_journal.set_cap(b.max);
+    ok()
+}
+
+async fn approvals_journal(State(s): S) -> Response {
+    let g = s.lock();
+    let j = &g.approvals_journal;
+    Json(json!({"epoch": j.epoch, "seq": j.seq, "held": j.held.len()})).into_response()
 }
 
 async fn stream_count(State(s): S) -> Response {
@@ -808,9 +916,11 @@ async fn act_evict(State(s): S, Json(b): Json<ActTurnId>) -> Response {
         return fail(StatusCode::NOT_FOUND, "unknown turn");
     };
     let t = g.activity.turns.remove(i);
+    let id = format!("{}-{}", g.activity.epoch, g.activity.next_seq - 1);
     let _ = s.activity_events.send(ActEv::Control {
         turn_id: t.id,
         name: "turn.evicted",
+        id,
         data: json!({"turn_id": t.id}),
         viewers: viewers(&t),
     });
@@ -819,6 +929,7 @@ async fn act_evict(State(s): S, Json(b): Json<ActTurnId>) -> Response {
 
 async fn act_drop(State(s): S, Json(b): Json<ActTurnId>) -> Response {
     let mut g = s.lock();
+    let id = format!("{}-{}", g.activity.epoch, g.activity.next_seq - 1);
     let Some(t) = g.activity.turns.iter_mut().find(|t| t.id == b.turn_id) else {
         return fail(StatusCode::NOT_FOUND, "unknown turn");
     };
@@ -836,7 +947,8 @@ async fn act_drop(State(s): S, Json(b): Json<ActTurnId>) -> Response {
     t.dropped += 1;
     let _ = s.activity_events.send(ActEv::Control {
         turn_id: t.id,
-        name: "dropped",
+        name: "turn.dropped",
+        id,
         data: json!({"turn_id": t.id, "count": t.dropped}),
         viewers: viewers(t),
     });

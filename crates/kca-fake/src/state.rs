@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 pub const CLIENT_ID: &str = "kca-fake-client";
 pub const IDP_SECRET: &str = "kca-fake-idp-secret-0123456789abcdef";
-/// The coordinator's broadcast buffer holds 256 events; a slower reader gets `reset`.
+/// The coordinator's broadcast buffer holds 256 events; a slower reader gets `reset lagged` and a fresh snapshot (its stream stays open).
 const EVENT_CAPACITY: usize = 256;
 
 /// Compact JSON with object keys sorted at every level; a port of upstream `canonical_args`
@@ -74,11 +74,116 @@ pub fn canonical_digest(v: &Value) -> String {
         .collect()
 }
 
+/// A broadcast on the approvals bus. `Created` and `Resolved` are journaled (`seq` is their number in the epoch); `Reset` and
+/// `Close` are control events of the test knobs.
 #[derive(Clone, Debug)]
 pub enum Ev {
-    Created { owner: Uuid, view: Value },
-    Resolved { owner: Uuid, view: Value },
-    Reset,
+    Created {
+        seq: u64,
+        owner: Uuid,
+        view: Value,
+    },
+    Resolved {
+        seq: u64,
+        owner: Uuid,
+        view: Value,
+    },
+    /// Every open approvals stream sends `reset {reason}` and a fresh `snapshot`, and stays open (what a lagged consumer gets).
+    Reset(&'static str),
+    /// Every open approvals stream ends (the process restarted).
+    Close,
+}
+
+/// Events the approvals journal holds for `Last-Event-ID` resume (core: 1024).
+pub const JOURNAL_CAP: usize = 1024;
+
+/// The ring of the last approval events, numbered from 1 within one epoch (core's `Journal`). One for every user: a stream
+/// replays the events it may see.
+pub struct ApprovalJournal {
+    pub epoch: String,
+    pub seq: u64,
+    pub held: std::collections::VecDeque<Ev>,
+    pub cap: usize,
+}
+
+/// How a stream starts from the request's `Last-Event-ID`.
+pub enum Start {
+    /// No `Last-Event-ID`: `snapshot` first.
+    Fresh,
+    /// The held events after the id.
+    Replay(Vec<Ev>),
+    /// `reset {reason}` and then `snapshot`.
+    Reset(&'static str),
+}
+
+impl ApprovalJournal {
+    pub fn new() -> Self {
+        ApprovalJournal {
+            epoch: new_epoch(),
+            seq: 0,
+            held: Default::default(),
+            cap: JOURNAL_CAP,
+        }
+    }
+
+    /// The id of a data frame: `<epoch>-<seq>`.
+    pub fn id(&self, seq: u64) -> String {
+        format!("{}-{seq}", self.epoch)
+    }
+
+    /// Keeps only the newest `max` events.
+    pub fn set_cap(&mut self, max: usize) {
+        self.cap = max.max(1);
+        while self.held.len() > self.cap {
+            self.held.pop_front();
+        }
+    }
+
+    /// Core's `decide`: `Last-Event-ID` absent starts fresh; unparsable or never issued is `unknown_id`, another epoch is
+    /// `restart`, older than what is held is `expired`.
+    pub fn decide(&self, last: Option<&str>) -> Start {
+        let Some(raw) = last else {
+            return Start::Fresh;
+        };
+        let parsed = raw.rsplit_once('-').and_then(|(epoch, seq)| {
+            let seq: u64 = seq.parse().ok()?;
+            (!epoch.is_empty()).then_some((epoch, seq))
+        });
+        let Some((epoch, after)) = parsed else {
+            return Start::Reset("unknown_id");
+        };
+        if epoch != self.epoch {
+            return Start::Reset("restart");
+        }
+        if after > self.seq {
+            return Start::Reset("unknown_id");
+        }
+        let first_held = self.seq + 1 - self.held.len() as u64;
+        if after + 1 < first_held {
+            return Start::Reset("expired");
+        }
+        Start::Replay(
+            self.held
+                .iter()
+                .filter(|e| ev_seq(e).is_some_and(|q| q > after))
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+impl Default for ApprovalJournal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The journal number of an event (`None` for a control event).
+pub fn ev_seq(e: &Ev) -> Option<u64> {
+    match e {
+        Ev::Created { seq, .. } | Ev::Resolved { seq, .. } => Some(*seq),
+        _ => None,
+    }
 }
 
 /// A broadcast on the activity bus. Stored events are looked up by `(turn_id, seq)` and projected per reader;
@@ -92,9 +197,13 @@ pub enum ActEv {
     Control {
         turn_id: Uuid,
         name: &'static str,
+        /// `<epoch>-<seq of the newest stored event>` when it was published (notices are never replayed).
+        id: String,
         data: Value,
         viewers: Vec<Uuid>,
     },
+    /// Every open activity stream sends `reset {reason}` and a fresh `snapshot`, and stays open.
+    Reset(&'static str),
     /// Every open activity stream ends (a new epoch).
     Close,
 }
@@ -363,6 +472,8 @@ pub struct Inner {
     /// `features` members forced to a value (`/control/set_features`); the others follow the fake's real switches.
     pub feature_overrides: BTreeMap<String, bool>,
     pub activity: ActivityState,
+    /// The approval events the owner and delegated approvals streams replay from.
+    pub approvals_journal: ApprovalJournal,
     /// Registry tools by name, stored as seeded or PUT (the two booleans are added when served).
     pub tools: BTreeMap<String, Value>,
     /// Tools a `DELETE` refuses with 409 `conflict`.
@@ -418,6 +529,7 @@ impl Shared {
                 session_omit: vec![],
                 login_without_session: false,
                 feature_overrides: BTreeMap::new(),
+                approvals_journal: ApprovalJournal::new(),
                 activity: ActivityState {
                     enabled: true,
                     stream_cap: 4,
@@ -458,17 +570,35 @@ impl Shared {
 
     fn sweep_locked(&self, g: &mut Inner) {
         let now = Utc::now();
+        let mut resolved = vec![];
         for a in g.approvals.iter_mut() {
             if a.state == "pending" && !a.deciding && a.expires_at <= now {
                 a.state = "expired".into();
                 a.resolution = Some("timeout".into());
                 a.decided_at = Some(now);
-                let _ = self.events.send(Ev::Resolved {
-                    owner: a.owner,
-                    view: a.view(false),
-                });
+                resolved.push((a.owner, a.view(false)));
             }
         }
+        for (owner, view) in resolved {
+            self.publish_approval(g, owner, view, false);
+        }
+    }
+
+    /// Numbers an approval event, keeps it in the journal and broadcasts it.
+    pub fn publish_approval(&self, g: &mut Inner, owner: Uuid, view: Value, created: bool) {
+        let j = &mut g.approvals_journal;
+        j.seq += 1;
+        let seq = j.seq;
+        let ev = if created {
+            Ev::Created { seq, owner, view }
+        } else {
+            Ev::Resolved { seq, owner, view }
+        };
+        j.held.push_back(ev.clone());
+        while j.held.len() > j.cap {
+            j.held.pop_front();
+        }
+        let _ = self.events.send(ev);
     }
 
     /// Marks approval `id` resolved and broadcasts it. Returns the view, or `None` if it was not pending.
@@ -488,10 +618,8 @@ impl Shared {
         a.decided_at = Some(Utc::now());
         a.deciding = false;
         let view = a.view(false);
-        let _ = self.events.send(Ev::Resolved {
-            owner: a.owner,
-            view: view.clone(),
-        });
+        let owner = a.owner;
+        self.publish_approval(g, owner, view.clone(), false);
         Some(view)
     }
 }

@@ -19,9 +19,9 @@ use crate::errors::ApiError;
 use crate::http::AppState;
 
 /// The event stream's path, which the request timeout must not cut.
-pub(crate) const EVENTS_PATH: &str = "/api/delegated/approvals/events";
+pub(crate) const EVENTS_PATH: &str = "/api/delegated/approval-events";
 
-/// Every event name the relay forwards; anything else is dropped. The stream has no ids, so nothing is numbered.
+/// Every event name the relay forwards; anything else is dropped. Data frames keep core's `id:`; `reset` and `session_expired` have none.
 pub(crate) const RELAYED: [&str; 5] = [
     "snapshot",
     "approval.created",
@@ -169,10 +169,9 @@ async fn events(State(st): State<AppState>, s: AuthedSession, headers: HeaderMap
     relay(
         &st,
         &s,
-        "/v1/delegated/approvals/events",
-        None,
+        "/v1/delegated/approval-events",
+        crate::activity::last_event_id(&headers).as_deref(),
         &RELAYED,
-        &[],
     )
     .await
 }
@@ -223,12 +222,12 @@ mod tests {
     }
 
     #[test]
-    fn the_stream_has_no_stored_kinds_so_an_upstream_id_is_never_relayed() {
-        // `relay(.., &[])`: no event name is numbered, whatever `id:` upstream sent.
+    fn data_frames_keep_their_id_and_control_frames_have_none() {
         for name in RELAYED {
+            let want = (name != "reset" && name != "session_expired").then(|| "ab12-7".to_string());
             assert_eq!(
-                crate::activity::relay_id_in(&[], name, Some("ab12-7")),
-                None,
+                crate::activity::relay_id(name, Some("ab12-7")),
+                want,
                 "{name}"
             );
         }

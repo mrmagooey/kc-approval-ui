@@ -136,7 +136,7 @@ async fn secrets_and_arguments_never_reach_the_logs() {
     tab.until("snapshot").await;
     // Polling really runs: the hub reports its mode in the snapshot.
     e.ctl("set_stream_cap", json!({"cap": 0})).await;
-    e.ctl("emit_reset", json!({})).await;
+    e.ctl("approvals_drop_streams", json!({})).await;
     let mut mode = String::new();
     while mode != "polling" {
         mode = tab.until("snapshot").await["mode"]

@@ -218,7 +218,7 @@ async fn session_describe_and_missing_credential() {
     assert_eq!(body["permissions"], json!([]));
     assert_eq!(body["is_operator"], false);
     assert_eq!(body["version"], "0.1.0");
-    for path in ["/v1/session", "/v1/approvals", "/v1/approvals/events"] {
+    for path in ["/v1/session", "/v1/approvals", "/v1/approval-events"] {
         let (st, b) = read(
             client()
                 .get(format!("{}{path}", f.admin_url))
@@ -1267,12 +1267,24 @@ struct Sse {
 impl Sse {
     #[allow(clippy::result_large_err)]
     async fn open(f: &FakeHandle, tok: &str) -> Result<Sse, reqwest::Response> {
-        let r = client()
-            .get(format!("{}/v1/approvals/events", f.admin_url))
-            .bearer_auth(tok)
-            .send()
-            .await
-            .unwrap();
+        Sse::open_at(f, tok, "/v1/approval-events", None).await
+    }
+
+    /// Opens any stream path, optionally resuming from a `Last-Event-ID`.
+    #[allow(clippy::result_large_err)]
+    async fn open_at(
+        f: &FakeHandle,
+        tok: &str,
+        path: &str,
+        last: Option<&str>,
+    ) -> Result<Sse, reqwest::Response> {
+        let mut req = client()
+            .get(format!("{}{path}", f.admin_url))
+            .bearer_auth(tok);
+        if let Some(l) = last {
+            req = req.header("last-event-id", l);
+        }
+        let r = req.send().await.unwrap();
         if r.status() != 200 {
             return Err(r);
         }
@@ -1284,12 +1296,19 @@ impl Sse {
 
     /// The next frame: `(event name or "" for a comment, data or comment text)`; `None` when the stream closed.
     async fn next(&mut self) -> Option<(String, String)> {
+        self.next_full().await.map(|(e, _, d)| (e, d))
+    }
+
+    /// The next frame with its `id:` line (`None` when it has none): `(event, id, data)`.
+    async fn next_full(&mut self) -> Option<(String, Option<String>, String)> {
         loop {
             if let Some(i) = self.buf.find("\n\n") {
                 let frame: String = self.buf.drain(..i + 2).collect();
-                let (mut ev, mut data) = (String::new(), String::new());
+                let (mut ev, mut data, mut id) = (String::new(), String::new(), None);
                 for line in frame.lines() {
-                    if let Some(c) = line.strip_prefix(':') {
+                    if let Some(i) = line.strip_prefix("id:") {
+                        id = Some(i.trim().to_string());
+                    } else if let Some(c) = line.strip_prefix(':') {
                         data = c.trim().into();
                     } else if let Some(e) = line.strip_prefix("event:") {
                         ev = e.trim().into();
@@ -1297,7 +1316,7 @@ impl Sse {
                         data = d.trim().into();
                     }
                 }
-                return Some((ev, data));
+                return Some((ev, id, data));
             }
             let chunk = tokio::time::timeout(Duration::from_secs(5), self.stream.next())
                 .await
@@ -1396,8 +1415,18 @@ async fn sse_delivers_resolved_when_the_sweeper_expires_an_approval() {
     );
 }
 
+/// The next frame that is not a keepalive comment.
+async fn next_frame(sse: &mut Sse) -> (String, Option<String>, String) {
+    loop {
+        let f = sse.next_full().await.expect("stream closed");
+        if !f.0.is_empty() {
+            return f;
+        }
+    }
+}
+
 #[tokio::test]
-async fn sse_keepalive_comment_and_reset_then_close() {
+async fn sse_keepalive_comment_and_reset_keeps_the_stream_open() {
     let (f, tok) = setup().await;
     ctl(&f, "set_keepalive", json!({"ms": 100})).await;
     let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
@@ -1406,15 +1435,169 @@ async fn sse_keepalive_comment_and_reset_then_close() {
         sse.next().await.unwrap(),
         (String::new(), "keepalive".to_string())
     );
-    ctl(&f, "emit_reset", json!({})).await;
-    let (ev, data) = loop {
-        let frame = sse.next().await.unwrap();
-        if !frame.0.is_empty() {
-            break frame;
-        }
-    };
-    assert_eq!((ev.as_str(), data.as_str()), ("reset", "{}"));
-    assert!(sse.next().await.is_none(), "the stream closes after reset");
+    let (id, _) = create(&f, "alice", json!({}), 600).await;
+    ctl(&f, "emit_reset", json!({"reason": "expired"})).await;
+    let (ev, rid, data) = next_frame(&mut sse).await;
+    assert_eq!(ev, "approval.created");
+    assert!(rid.is_some());
+    let (ev, rid, data2) = next_frame(&mut sse).await;
+    assert_eq!(
+        (ev.as_str(), rid, data2.as_str()),
+        ("reset", None, r#"{"reason":"expired"}"#)
+    );
+    let _ = data;
+    // The snapshot follows on the same stream, with the id of the position it reflects, and the stream stays open.
+    let (ev, sid, data) = next_frame(&mut sse).await;
+    assert_eq!(ev, "snapshot");
+    assert!(sid.is_some());
+    assert_eq!(json_of(&data)["items"][0]["id"], id.as_str());
+    let (id2, _) = create(&f, "alice", json!({}), 600).await;
+    let (ev, _, data) = next_frame(&mut sse).await;
+    assert_eq!(
+        (ev.as_str(), json_of(&data)["id"].as_str()),
+        ("approval.created", Some(id2.as_str()))
+    );
+    // An unknown reason is refused.
+    let (st, _) = ctl_raw(&f, "emit_reset", json!({"reason": "bogus"})).await;
+    assert_eq!(st, 400);
+}
+
+#[tokio::test]
+async fn sse_every_data_frame_has_an_id_and_last_event_id_resumes() {
+    let (f, tok) = setup().await;
+    let (a, _) = create(&f, "alice", json!({}), 600).await;
+    let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
+    let (ev, snap_id, _) = sse.next_full().await.unwrap();
+    assert_eq!(ev, "snapshot");
+    let snap_id = snap_id.expect("a snapshot carries an id");
+    let epoch = snap_id.rsplit_once('-').unwrap().0.to_string();
+    assert_eq!(snap_id, format!("{epoch}-1"));
+    let (b, _) = create(&f, "alice", json!({}), 600).await;
+    let (ev, id_b, _) = next_frame(&mut sse).await;
+    assert_eq!(
+        (ev.as_str(), id_b),
+        ("approval.created", Some(format!("{epoch}-2")))
+    );
+    ctl(
+        &f,
+        "resolve",
+        json!({"id": a, "state": "denied", "resolution": "channel"}),
+    )
+    .await;
+    let (ev, id_r, _) = next_frame(&mut sse).await;
+    assert_eq!(
+        (ev.as_str(), id_r),
+        ("approval.resolved", Some(format!("{epoch}-3")))
+    );
+    drop(sse);
+
+    // Resuming from the snapshot's id replays exactly what came after it, with no snapshot.
+    let mut again = Sse::open_at(&f, &tok, "/v1/approval-events", Some(&snap_id))
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let (ev, id, data) = again.next_full().await.unwrap();
+    assert_eq!(
+        (ev.as_str(), id, json_of(&data)["id"].as_str()),
+        (
+            "approval.created",
+            Some(format!("{epoch}-2")),
+            Some(b.as_str())
+        )
+    );
+    let (ev, id, _) = again.next_full().await.unwrap();
+    assert_eq!(
+        (ev.as_str(), id),
+        ("approval.resolved", Some(format!("{epoch}-3")))
+    );
+    // Another user's events are in the journal but are not replayed to alice.
+    ctl(&f, "add_user", json!({"username": "bob", "password": "pw"})).await;
+    create(&f, "bob", json!({}), 600).await;
+    let (c, _) = create(&f, "alice", json!({}), 600).await;
+    let (ev, id, data) = next_frame(&mut again).await;
+    assert_eq!(
+        (ev.as_str(), id, json_of(&data)["id"].as_str()),
+        (
+            "approval.created",
+            Some(format!("{epoch}-5")),
+            Some(c.as_str())
+        )
+    );
+}
+
+#[tokio::test]
+async fn sse_resume_that_cannot_be_served_resets_and_stays_open() {
+    let (f, tok) = setup().await;
+    for _ in 0..3 {
+        create(&f, "alice", json!({}), 600).await;
+    }
+    let j = ctl(&f, "approvals_journal", json!({})).await;
+    let epoch = j["epoch"].as_str().unwrap().to_string();
+    assert_eq!(j["seq"], 3);
+    // Unparsable, never issued, and another process's epoch.
+    for (hdr, reason) in [
+        ("junk".to_string(), "unknown_id"),
+        (format!("{epoch}-99"), "unknown_id"),
+        ("0123456789abcdef-1".to_string(), "restart"),
+    ] {
+        let mut s = Sse::open_at(&f, &tok, "/v1/approval-events", Some(&hdr))
+            .await
+            .unwrap_or_else(|_| panic!("open"));
+        let (ev, id, data) = s.next_full().await.unwrap();
+        assert_eq!((ev.as_str(), id), ("reset", None), "{hdr}");
+        assert_eq!(json_of(&data)["reason"], reason, "{hdr}");
+        let (ev, id, data) = s.next_full().await.unwrap();
+        assert_eq!(ev, "snapshot", "{hdr}");
+        assert_eq!(id, Some(format!("{epoch}-3")));
+        assert_eq!(json_of(&data)["items"].as_array().unwrap().len(), 3);
+    }
+    // The stream stays open after the reset and the snapshot: a live event arrives.
+    let mut s = Sse::open_at(&f, &tok, "/v1/approval-events", Some("junk"))
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    assert_eq!(s.next_full().await.unwrap().0, "reset");
+    assert_eq!(s.next_full().await.unwrap().0, "snapshot");
+    let (x, _) = create(&f, "alice", json!({}), 600).await;
+    let (ev, id, data) = next_frame(&mut s).await;
+    assert_eq!(
+        (ev.as_str(), id, json_of(&data)["id"].as_str()),
+        (
+            "approval.created",
+            Some(format!("{epoch}-4")),
+            Some(x.as_str())
+        )
+    );
+    // A journal that kept only the newest events cannot serve an older id.
+    ctl(&f, "approvals_set_buffer", json!({"max": 1})).await;
+    let mut s = Sse::open_at(&f, &tok, "/v1/approval-events", Some(&format!("{epoch}-1")))
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let (ev, _, data) = s.next_full().await.unwrap();
+    assert_eq!(ev, "reset");
+    assert_eq!(json_of(&data)["reason"], "expired");
+    assert_eq!(s.next_full().await.unwrap().0, "snapshot");
+}
+
+#[tokio::test]
+async fn sse_restarting_the_epoch_ends_streams_and_old_ids_get_reset_restart() {
+    let (f, tok) = setup().await;
+    create(&f, "alice", json!({}), 600).await;
+    let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
+    let (_, old, _) = sse.next_full().await.unwrap();
+    let old = old.unwrap();
+    ctl(&f, "approvals_set_epoch", json!({})).await;
+    expect_close(&mut sse).await;
+    let mut s = Sse::open_at(&f, &tok, "/v1/approval-events", Some(&old))
+        .await
+        .unwrap_or_else(|_| panic!("open"));
+    let (ev, _, data) = s.next_full().await.unwrap();
+    assert_eq!(ev, "reset");
+    assert_eq!(json_of(&data)["reason"], "restart");
+    let (ev, id, _) = s.next_full().await.unwrap();
+    assert_eq!(ev, "snapshot");
+    assert_ne!(
+        id.unwrap().rsplit_once('-').unwrap().0,
+        old.rsplit_once('-').unwrap().0
+    );
 }
 
 /// Drains keepalives until the stream closes, failing if it stays open too long.
@@ -1431,6 +1614,29 @@ async fn expect_close(sse: &mut Sse) {
     .expect("stream did not close");
 }
 
+/// Drains keepalives until `session_expired {}`, then expects the close.
+async fn expect_session_expired(sse: &mut Sse) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (ev, id, data) = sse
+                .next_full()
+                .await
+                .expect("closed without session_expired");
+            if ev.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                (ev.as_str(), id, data.as_str()),
+                ("session_expired", None, "{}")
+            );
+            break;
+        }
+        assert!(sse.next().await.is_none(), "closes after session_expired");
+    })
+    .await
+    .expect("no session_expired");
+}
+
 #[tokio::test]
 async fn sse_credential_is_rechecked_at_keepalive() {
     let (f, tok) = setup().await;
@@ -1438,7 +1644,7 @@ async fn sse_credential_is_rechecked_at_keepalive() {
     let mut sse = Sse::open(&f, &tok).await.unwrap_or_else(|_| panic!("open"));
     assert_eq!(sse.next().await.unwrap().0, "snapshot");
     ctl(&f, "expire_token", json!({"token": tok})).await;
-    expect_close(&mut sse).await;
+    expect_session_expired(&mut sse).await;
     wait_stream_count(&f, 0).await;
 }
 
@@ -1455,7 +1661,7 @@ async fn sse_logout_closes_the_stream() {
         .await
         .unwrap();
     assert_eq!(r.status(), 204);
-    expect_close(&mut sse).await;
+    expect_session_expired(&mut sse).await;
 }
 
 #[tokio::test]
@@ -1485,6 +1691,7 @@ async fn sse_per_principal_cap_answers_429_and_slots_free_on_close() {
         .err()
         .expect("fifth stream refused");
     assert_eq!(r.status(), 429);
+    assert_eq!(r.headers()["retry-after"], "5");
     assert_eq!(read(r).await.1["code"], "too_many_streams");
     // Another principal is unaffected.
     ctl(&f, "add_user", json!({"username": "bob", "password": "pw"})).await;
@@ -1742,7 +1949,7 @@ async fn every_route_refuses_unknown_and_repeated_query_parameters() {
     for path in [
         "/v1/session".to_string(),
         "/v1/approvals".to_string(),
-        "/v1/approvals/events".to_string(),
+        "/v1/approval-events".to_string(),
         format!("/v1/approvals/{id}"),
         "/v1/activity/turns".to_string(),
         format!("/v1/activity/turns/{uuid}"),

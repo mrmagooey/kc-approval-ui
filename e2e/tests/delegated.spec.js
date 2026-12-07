@@ -1,6 +1,7 @@
 // "Acting for others": the people a user acts for, their pending requests (with arguments and Approve/Deny only where core says the
 // user can decide), live updates, and "Who can see you". Against kca-fake, which follows core's delegated-access rules.
 const { test, expect } = require('./stack');
+const { recordStreams, streamsOf, framesOf, watchRequests } = require('./streams');
 
 const PASSWORD = 'correct horse';
 const T = (page, id) => page.getByTestId(id);
@@ -181,14 +182,21 @@ test('a request arriving over the stream appears without a reload, grouped by pe
   await expect(cards(page)).toHaveCount(1);
 });
 
-test('after the stream is reset the page re-lists and keeps following', async ({ page, stack }) => {
+test('after the stream is reset the page takes the snapshot and keeps following, without a reconnect', async ({ page, stack }) => {
   await aliceAndBob(stack);
+  await recordStreams(page);
+  const lists = [];
+  page.on('request', (r) => {
+    // The re-list that a reset used to cause asked for the pending approvals (History asks for the decided ones).
+    if (r.method() === 'GET' && new URL(r.url()).pathname === '/api/delegated/approvals' && r.url().includes('status=pending')) lists.push(r.url());
+  });
   await signIn(page, stack, 'bob');
   await openPage(page);
   const first = await approval(stack, 'alice');
   await expect(card(page, first.id)).toBeVisible();
+  const listsBefore = lists.length;
   await stack.control('/control/emit_reset', {});
-  // A request made while the stream was down is found by the re-list or the new snapshot, and the open card stays.
+  // A request made right after is found, and the open card stays.
   const second = await approval(stack, 'alice', { tool: 'mail__send' });
   await expect(card(page, second.id)).toBeVisible();
   await expect(card(page, first.id)).toBeVisible();
@@ -196,6 +204,62 @@ test('after the stream is reset the page re-lists and keeps following', async ({
   // Resolved while away: gone after the snapshot.
   await stack.control('/control/resolve', { id: first.id, state: 'expired', resolution: 'timeout' });
   await expect(card(page, first.id)).toHaveCount(0);
+  expect(lists.length).toBe(listsBefore);
+  expect(await streamsOf(page, '/api/delegated/approval-events')).toBe(1);
+  const types = (await framesOf(page, '/api/delegated/approval-events')).map((f) => f.type);
+  expect(types.slice(0, 1)).toEqual(['snapshot']);
+  expect(types).toContain('reset');
+  expect(types[types.indexOf('reset') + 1]).toBe('snapshot');
+});
+
+test('a forced reset updates a card from the snapshot alone', async ({ page, stack }) => {
+  await aliceAndBob(stack);
+  await recordStreams(page);
+  await signIn(page, stack, 'bob');
+  await openPage(page);
+  const a = await approval(stack, 'alice');
+  await expect(card(page, a.id).getByTestId('args')).toContainText('/data/old.csv');
+  await stack.control('/control/set_arguments', { id: a.id, arguments: { path: '/data/SWAPPED' } });
+  await stack.control('/control/emit_reset', { reason: 'restart' });
+  await expect(card(page, a.id).getByTestId('args')).toContainText('/data/SWAPPED');
+  expect(await streamsOf(page, '/api/delegated/approval-events')).toBe(1);
+});
+
+test('a dropped delegated stream resumes with Last-Event-ID and shows no duplicates', async ({ page, stack }) => {
+  await aliceAndBob(stack);
+  await recordStreams(page);
+  const reqs = watchRequests(page, '/api/delegated/approval-events');
+  await signIn(page, stack, 'bob');
+  await openPage(page);
+  const first = await approval(stack, 'alice');
+  await expect(card(page, first.id)).toBeVisible();
+  const seen = (await framesOf(page, '/api/delegated/approval-events', 'approval.created')).pop().id;
+  expect(seen).toMatch(/^[0-9a-f]+-\d+$/);
+  // Core drops the connection; a request is made and another one resolved before the browser comes back (about 3 s).
+  await stack.control('/control/approvals_drop_streams', {});
+  const second = await approval(stack, 'alice', { tool: 'mail__send' });
+  await stack.control('/control/resolve', { id: first.id, state: 'denied', resolution: 'channel' });
+  await expect(card(page, second.id)).toBeVisible({ timeout: 20_000 });
+  await expect(card(page, first.id)).toHaveCount(0);
+  await expect.poll(() => reqs.length).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => reqs[1].lastEventId).toBe(seen);
+  expect(await streamsOf(page, '/api/delegated/approval-events')).toBe(1);
+  const frames = await framesOf(page, '/api/delegated/approval-events');
+  expect(frames.filter((f) => f.type === 'snapshot')).toHaveLength(1);
+  const ids = frames.filter((f) => f.type !== 'snapshot').map((f) => f.id);
+  expect(new Set(ids).size).toBe(ids.length);
+  expect(frames.slice(-2).map((f) => f.type)).toEqual(['approval.created', 'approval.resolved']);
+  await expect(cards(page)).toHaveCount(1);
+});
+
+test('session_expired on the delegated stream sends the user to sign in', async ({ page, stack }) => {
+  await aliceAndBob(stack);
+  await stack.control('/control/set_keepalive', { ms: 200 });
+  await signIn(page, stack, 'bob');
+  await openPage(page);
+  await stack.control('/control/expire_tokens', { username: 'bob' });
+  await expect(page).toHaveURL(/\/login\?reason=expired$/, { timeout: 15_000 });
+  await expect(T(page, 'login-banner')).toContainText('Your session has ended');
 });
 
 test('a read-only grant shows the request without arguments or buttons, and says why', async ({ page, stack }) => {

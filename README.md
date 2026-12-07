@@ -8,6 +8,8 @@ listener (port 9002). People see their pending approvals live, with the full arg
 click, and can browse a history of resolved approvals. Design: `docs/superpowers/specs/2026-11-20-approval-ui-design.md`.
 Targets kubeclaw-core `main` 41f3d5ba or later (`docs/ADMIN-API.md`, "User approvals"). For the unified error envelope and strict input (`unknown_field`, `invalid_manifest`, `name_mismatch`, `unknown_parameter`, `invalid_<name>`; see CHANGELOG) use core branch `api/cycle-b` or later; `kca-fake` mirrors that behaviour.
 
+**Required backend since API cycle E (kubeclaw-core branch `api/cycle-e` or later): every event stream speaks one protocol and two paths and some event names were renamed, with no alias.** The BFF consumes core's `GET /v1/approval-events` (was `/v1/approvals/events`) and `GET /v1/delegated/approval-events` (was `/v1/delegated/approvals/events`), and the activity stream's `approval.created` (was `approval.pending`) and `turn.dropped` (was `dropped`); a core from before cycle E answers 404 on the new paths and live updates stay unavailable. The protocol (core's `docs/ADMIN-API.md` "Streams") and what the UI does with it: the first frame of a fresh stream is `snapshot`; every data frame carries `id: <epoch>-<seq>`, and a browser that reconnects sends it back as `Last-Event-ID`, so a dropped connection resumes with exactly the events it missed; when the server cannot resume (or a client fell behind) it sends `reset {"reason": "lagged"|"unknown_id"|"expired"|"restart"}` (no id) followed by a fresh `snapshot` on the same stream, which the page applies as a replacement of its list (no re-list request, no new connection); `session_expired {}` precedes the close of a stream whose credential ended and sends the user to sign in; a stream at its cap answers `429 too_many_streams` with `Retry-After`.
+
 **Required backend since API cycle C (kubeclaw-core branch `api/cycle-c` or later): the session routes moved and the old ones are gone, with no alias.** The UI logs in with `POST /v1/session` (`201 {token, session}`), reads `GET /v1/session` and logs out with `DELETE /v1/session`; a core that still serves `POST /authenticate`, `GET /admin/whoami` and `POST /admin/logout` does not work with this UI (the sign-in answers "Cannot reach the coordinator"). There is no compatibility mode. Everything else the UI asks of the session object (`permissions`, `features`, `expires_at`) is optional: a member that is missing is treated as unknown, never as a refusal.
 
 **Required backend since API cycle D (kubeclaw-core branch `api/cycle-d` or later): keys, filters and shapes were renamed with no alias, and the browser-facing `/api/*` uses the backend's names unchanged (nothing is translated in the BFF).** An approval's lifecycle key is `status` (was `state`; the list filter is `status=`, the code `invalid_status`, and the `409 not_pending` body carries `status`), `decided_by` is `{id, username, integration}` or `null`, a user reference is `{id, username, integration}`, and every instant is `YYYY-MM-DDTHH:MM:SS.mmmZ`. An activity turn summary has `id` (was `turn_id`), `status` (`running` or `ended`; was `state`) and a `user` reference (was the `owner` string), the list answers `{epoch, items, next_cursor}` with `limit` 1 to 500 (default 100) and `cursor`, and `approval.resolved` events carry `status`; the SSE frames keep `turn_id` for the turn they belong to. `DELETE` of a tool that is gone is `204`. A core of cycle C or older shows empty or wrong pages (`status=` is refused there with `400 unknown_parameter`); there is no compatibility mode.
@@ -310,7 +312,9 @@ opened with `#turn=<id>`; an approval row links to the Pending card (`#approval=
 - **Privacy.** Tool names and, where core allows it, arguments and results are visible to the signed-in viewer, escaped like
   all server text. Core decides what each viewer may see; the UI adds nothing.
 - **Streams.** One stream per open Activity tab, within core's 4-per-principal cap. On `429 too_many_streams` the tab polls
-  every 3 s, shows "live updates paused (too many open tabs)" and retries the stream about every 60 s.
+  every 3 s, shows "live updates paused (too many open tabs)" and retries the stream about every 60 s. After a `reset` the
+  snapshot that follows replaces the list; an open turn is read again (`GET /api/activity/turns/:turn_id`) because the snapshot
+  carries summaries, not events.
 - **Not tracked.** Background tasks are not tracked after they start: the feed shows "task started ... outcome not reported
   here" unless core reports the end.
 
@@ -412,8 +416,10 @@ Usernames, reasons, rationales and arguments are untrusted text and are escaped 
 ## Limits
 
 - **Streams.** KubeClaw allows 64 event streams per coordinator process (4 per principal). The UI opens one per signed-in
-  user; when KubeClaw answers `429 too_many_streams`, that user's tabs fall back to polling every 5 s and the stream is
-  retried every 60 s. The header shows "polling".
+  user (the hub of that user, shared by their tabs); when KubeClaw answers `429 too_many_streams`, that user's tabs fall back to
+  polling every 5 s and the stream is retried every 60 s. The header shows "polling". The hub remembers the id of the last
+  upstream event and sends it as `Last-Event-ID` when it has to reconnect, so a dropped upstream connection costs the tabs
+  nothing; an upstream `reset` is passed to the tabs and the snapshot after it replaces their lists.
 - **Activity streams.** One stream per open Activity tab (a turn view or the list), counted against core's 4 streams per
   principal; over the cap the tab polls every 3 s and retries the stream every 60 s.
 - **Request bodies.** 16 KiB everywhere, except `PUT /api/tools/:name`, which takes 1 MiB (the whole `{manifest, etag}` body).
@@ -431,9 +437,9 @@ Decisions made through this UI are decisions made through KubeClaw's user API, s
 ## Browser API
 
 All routes need a session. `GET /api/me`, `GET /api/approvals?status=&limit=&cursor=`, `GET /api/approvals/:id`,
-`POST /api/approvals/:id/decision` and `GET /api/events` (Server-Sent Events); the activity hub passes through at
+`POST /api/approvals/:id/decision` and `GET /api/events` (Server-Sent Events, the stream protocol above: `snapshot` first, then `approval.created` and `approval.resolved`, every frame with an `id`; the snapshot also carries the hub's `mode`, `live` or `polling`; the BFF keeps a ring of the last 1024 events per user so a tab that reconnects with `Last-Event-ID` gets what it missed, and otherwise `reset {reason}` and a `snapshot`; a tab that reads too slowly is sent `reset {"reason": "lagged"}` and a fresh snapshot, never closed); the activity hub passes through at
 `GET /api/activity/turns?conversation=&limit=&cursor=` (`{epoch, items, next_cursor}`; the UI follows `next_cursor`), `GET /api/activity/turns/:turn_id` and `GET /api/activity/events?turn=`
-(SSE; ids must be UUIDs, else 400 `invalid_conversation` or 404 `not_found`). The tool registry is reached through
+(SSE, relayed per tab with core's ids and `Last-Event-ID`: the data events are `turn.*`, `model.*`, `tool.*`, `approval.created`, `approval.resolved`, `run.*`, `task.*`, the notices `turn.dropped` and `turn.evicted`, and `snapshot`; ids must be UUIDs, else 400 `invalid_conversation` or 404 `not_found`). The tool registry is reached through
 `GET /api/tools?limit=&cursor=`, `GET /api/tools/:name` (the manifest plus its `etag`), `PUT /api/tools/:name` (body
 `{manifest, etag}`; `etag: null` creates, 201; 200 on update) and `DELETE /api/tools/:name?etag=` (204). Their own codes are
 `invalid_limit`, `invalid_cursor`, `not_found`, `name_mismatch`, `edit_conflict`, `gone`, `exists` and `bad_request`; a write whose
@@ -445,7 +451,7 @@ Upstream statuses (200, 201, 404, 409, 400, 403,
 
 The Acting for others tab adds `GET /api/delegated/users?limit=&cursor=`, `GET /api/delegated/approvals?user=&status=&limit=&cursor=`,
 `GET /api/delegated/approvals/:id`, `POST /api/delegated/approvals/:id/decision` (body `{decision, arguments_sha256}`, as
-the own route), `GET /api/delegated/approvals/events` (an event stream relayed per tab: `snapshot`, `approval.created`,
+the own route), `GET /api/delegated/approval-events` (was `/api/delegated/approvals/events`; an event stream relayed per tab with core's ids and `Last-Event-ID`: `snapshot`, `approval.created`,
 `approval.resolved`, `reset`, `session_expired`) and `GET /api/access-grants?limit=&cursor=`. Each is core's route of the same
 shape, called with the signed-in user's own session; core refuses any other query parameter (`400 unknown_parameter`), so the BFF
 forwards only the keys above (`state=` is the old name on every route and is dropped; the filter is `status=`) and none on the single

@@ -12,12 +12,10 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -25,10 +23,9 @@ use base64::Engine;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
-use crate::admin::{approver, bearer, decode_cursor, STATES};
+use crate::admin::{approver, decode_cursor, STATES};
 use crate::json::{bad, err, limit_param, param, strict_query};
 use crate::state::{Approval, Ev, Inner, Shared};
 
@@ -555,12 +552,8 @@ pub async fn decide(
     }
 }
 
-fn sse(name: &str, data: &Value) -> Event {
-    Event::default().event(name).data(data.to_string())
-}
-
 pub async fn events(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
-    let (me, keepalive, mut rx, snapshot) = {
+    let me = {
         let g = s.lock();
         if disabled(&g) {
             return bare_404();
@@ -572,70 +565,37 @@ pub async fn events(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) ->
         if let Err(r) = strict_query(raw.as_deref(), &[]) {
             return r;
         }
-        let grants: Vec<&Grant> = visible(&g, me, "approvals_read").collect();
-        let snapshot: Vec<Value> = g
-            .approvals
-            .iter()
-            .filter(|a| a.state == "pending")
-            .filter_map(|a| {
-                grants
-                    .iter()
-                    .find(|x| x.target == a.owner)
-                    .map(|x| project(&g, me, a, x))
-            })
-            .collect();
-        // Subscribed under the lock that reads the snapshot, so nothing is missed or doubled.
-        (me, g.keepalive, s.events.subscribe(), snapshot)
+        me
     };
-    let token = bearer(&headers).unwrap_or_default();
-    let shared = s.clone();
-    let shutdown = s.shutdown.clone();
-    let in_snapshot: HashSet<String> = snapshot
-        .iter()
-        .filter_map(|v| v["id"].as_str().map(str::to_string))
-        .collect();
-    let stream = async_stream::stream! {
-        yield Ok::<_, Infallible>(sse("snapshot", &json!({"items": snapshot})));
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                ev = rx.recv() => match ev {
-                    Ok(Ev::Created { view, .. }) => {
-                        // The grant and the approval are read now, per frame, as core does.
-                        let id = view["id"].as_str().unwrap_or_default().to_string();
-                        if in_snapshot.contains(&id) { continue; }
-                        let frame = frame(&shared, me, &id);
-                        if let Some(v) = frame { yield Ok(sse("approval.created", &v)); }
-                    }
-                    Ok(Ev::Resolved { view, .. }) => {
-                        let id = view["id"].as_str().unwrap_or_default().to_string();
-                        let frame = frame(&shared, me, &id);
-                        if let Some(v) = frame { yield Ok(sse("approval.resolved", &v)); }
-                    }
-                    Ok(Ev::Reset) | Err(RecvError::Lagged(_)) => {
-                        yield Ok(sse("reset", &json!({})));
-                        break;
-                    }
-                    Err(RecvError::Closed) => break,
-                },
-                _ = tick.tick() => {
-                    let ok = shared.lock().user_for_token(&token).is_some();
-                    if !ok { break; }
-                    yield Ok(Event::default().comment("keepalive"));
-                }
-            }
-        }
-    };
-    Sse::new(stream).into_response()
-}
-
-/// The frame object for approval `id` for `delegate`, when its owner is visible now.
-fn frame(s: &Shared, delegate: Uuid, id: &str) -> Option<Value> {
-    let g = s.lock();
-    let a = g.approvals.iter().find(|a| a.id.to_string() == id)?;
-    let x = grant_on(&g, delegate, a.owner, "approvals_read")?;
-    Some(project(&g, delegate, a, x))
+    crate::approval_stream::serve(
+        s,
+        &headers,
+        (),
+        Box::new(move |g| {
+            let grants: Vec<&Grant> = visible(g, me, "approvals_read").collect();
+            g.approvals
+                .iter()
+                .filter(|a| a.state == "pending")
+                .filter_map(|a| {
+                    grants
+                        .iter()
+                        .find(|x| x.target == a.owner)
+                        .map(|x| project(g, me, a, x))
+                })
+                .collect()
+        }),
+        // The grant and the approval are read now, per frame, as core does (for a replay too: a revoked grant replays nothing).
+        Box::new(move |g, ev| {
+            let (Ev::Created { view, .. } | Ev::Resolved { view, .. }) = ev else {
+                return None;
+            };
+            let id = view["id"].as_str()?;
+            let a = g.approvals.iter().find(|a| a.id.to_string() == id)?;
+            let x = grant_on(g, me, a.owner, "approvals_read")?;
+            Some(project(g, me, a, x))
+        }),
+        256,
+    )
 }
 
 // ---- control -----------------------------------------------------------------------------------------------------------

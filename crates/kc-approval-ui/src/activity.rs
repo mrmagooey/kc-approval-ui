@@ -30,24 +30,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/activity/events", get(events))
 }
 
-/// The event kinds core stores (and numbers): only these may carry an `id:`.
-pub(crate) const STORED: [&str; 12] = [
-    "turn.started",
-    "turn.ended",
-    "model.started",
-    "model.finished",
-    "tool.started",
-    "tool.finished",
-    "approval.pending",
-    "approval.resolved",
-    "run.started",
-    "run.ended",
-    "task.started",
-    "task.settled",
-];
+/// The control frames of the stream protocol: they never carry an `id:` (every other frame does), so they never move the
+/// client's `Last-Event-ID`.
+pub(crate) const CONTROL: [&str; 2] = ["reset", "session_expired"];
 
-/// Every event name the relay forwards: the stored kinds and the control events. Anything else is
-/// dropped.
+/// Every event name the relay forwards: the data frames and the control frames. Anything else is dropped.
 pub(crate) const RELAYED: [&str; 17] = [
     "turn.started",
     "turn.ended",
@@ -55,7 +42,7 @@ pub(crate) const RELAYED: [&str; 17] = [
     "model.finished",
     "tool.started",
     "tool.finished",
-    "approval.pending",
+    "approval.created",
     "approval.resolved",
     "run.started",
     "run.ended",
@@ -63,7 +50,7 @@ pub(crate) const RELAYED: [&str; 17] = [
     "task.settled",
     "snapshot",
     "reset",
-    "dropped",
+    "turn.dropped",
     "turn.evicted",
     "session_expired",
 ];
@@ -141,17 +128,11 @@ pub(crate) fn last_event_id(headers: &HeaderMap) -> Option<String> {
     valid_id(v).then(|| v.to_string())
 }
 
-/// The `id:` to relay: only stored kinds carry one (the parser's id is sticky, so a control
-/// event would otherwise inherit the previous event's), and only when it is well formed.
-#[cfg(test)]
+/// The `id:` to relay: only data frames carry one (the parser's id is sticky, so a control frame would otherwise inherit the
+/// previous event's), and only when it is well formed.
 pub(crate) fn relay_id(name: &str, id: Option<&str>) -> Option<String> {
-    relay_id_in(&STORED, name, id)
-}
-
-/// `relay_id` for a stream with its own set of stored (numbered) kinds; a stream with none carries no `id:` at all.
-pub(crate) fn relay_id_in(stored: &[&str], name: &str, id: Option<&str>) -> Option<String> {
     let id = id?;
-    (stored.contains(&name) && valid_id(id)).then(|| id.to_string())
+    (!CONTROL.contains(&name) && valid_id(id)).then(|| id.to_string())
 }
 
 async fn turns(State(st): State<AppState>, s: AuthedSession, RawQuery(q): RawQuery) -> Response {
@@ -210,27 +191,19 @@ async fn events(
         Some(q) => format!("/v1/activity/events?{q}"),
         None => "/v1/activity/events".to_string(),
     };
-    relay(
-        &st,
-        &s,
-        &path,
-        last_event_id(&headers).as_deref(),
-        &RELAYED,
-        &STORED,
-    )
-    .await
+    relay(&st, &s, &path, last_event_id(&headers).as_deref(), &RELAYED).await
 }
 
 /// Relays the upstream event stream at `path` to one browser tab: only the events named in `relayed` are forwarded (an unknown
-/// name is dropped), and only the `stored` kinds may carry an `id:`. The tab ends with the session, the idle watchdog or a
-/// shutdown, and a 401 from upstream ends the session. Shared by the activity and the delegated approvals streams.
+/// name is dropped), the data frames keep their upstream `id:` and the control frames (`reset`, `session_expired`) have none. A
+/// `reset` and the `snapshot` after it pass through and the stream stays open. The tab ends with the session, the idle watchdog or
+/// a shutdown, and a 401 from upstream ends the session. Shared by the activity and the delegated approvals streams.
 pub(crate) async fn relay(
     st: &AppState,
     s: &AuthedSession,
     path: &str,
     last: Option<&str>,
     relayed: &'static [&'static str],
-    stored: &'static [&'static str],
 ) -> Response {
     let cfg = st.stream_cfg.clone();
     let connect = tokio::time::timeout(
@@ -287,7 +260,7 @@ pub(crate) async fn relay(
                             yield Ok(sse("session_expired", "{}"));
                             break;
                         }
-                        let rid = relay_id_in(stored, &e.event, e.id.as_deref());
+                        let rid = relay_id(&e.event, e.id.as_deref());
                         yield Ok(event(&e.event, &e.data, &parsed, rid.as_deref()));
                     }
                 },
@@ -378,23 +351,19 @@ mod tests {
     }
 
     #[test]
-    fn relay_id_only_for_stored_kinds() {
-        for n in [
-            "snapshot",
-            "reset",
-            "dropped",
-            "turn.evicted",
-            "session_expired",
-        ] {
+    fn relay_id_for_data_frames_only() {
+        for n in CONTROL {
             assert_eq!(relay_id(n, Some("ab-1")), None, "{n}");
         }
-        for n in STORED {
+        for n in RELAYED.iter().filter(|n| !CONTROL.contains(n)) {
             assert_eq!(relay_id(n, Some("ab12-7")), Some("ab12-7".into()), "{n}");
         }
         assert_eq!(relay_id("tool.started", Some("a b")), None);
         assert_eq!(relay_id("tool.started", Some("")), None);
         assert_eq!(relay_id("tool.started", None), None);
         assert_eq!(RELAYED.len(), 17);
-        assert!(STORED.iter().all(|n| RELAYED.contains(n)));
+        assert!(CONTROL.iter().all(|n| RELAYED.contains(n)));
+        assert!(RELAYED.contains(&"approval.created") && RELAYED.contains(&"turn.dropped"));
+        assert!(!RELAYED.contains(&"approval.pending") && !RELAYED.contains(&"dropped"));
     }
 }

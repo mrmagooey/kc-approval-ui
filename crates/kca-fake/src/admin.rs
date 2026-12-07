@@ -1,11 +1,9 @@
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Instant;
 
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -15,10 +13,9 @@ use chrono::Utc;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
-use crate::json::{bad, err, limit_param, param, strict_query, AdminJson};
+use crate::json::{bad, err, limit_param, param, strict_query, too_many_streams, AdminJson};
 use crate::state::{Ev, Shared, TokenInfo, CLIENT_ID, IDP_SECRET};
 
 type S = State<Arc<Shared>>;
@@ -56,7 +53,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
             post(authenticate).get(describe).delete(logout),
         )
         .route("/v1/approvals", get(list))
-        .route("/v1/approvals/events", get(events))
+        .route("/v1/approval-events", get(events))
         .route("/v1/approvals/:id", get(get_one))
         .route("/v1/approvals/:id/decision", post(decide))
         .route("/v1/activity/turns", get(crate::activity::list))
@@ -72,7 +69,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/v1/delegated/users", get(crate::delegated::users))
         .route("/v1/delegated/approvals", get(crate::delegated::list))
         .route(
-            "/v1/delegated/approvals/events",
+            "/v1/delegated/approval-events",
             get(crate::delegated::events),
         )
         .route(
@@ -486,10 +483,6 @@ impl Drop for StreamPermit {
     }
 }
 
-fn sse(name: &str, data: &Value) -> Event {
-    Event::default().event(name).data(data.to_string())
-}
-
 async fn events(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Response {
     let delay = {
         let mut g = s.lock();
@@ -499,7 +492,7 @@ async fn events(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Res
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    let (me, keepalive, mut rx, snapshot, permit) = {
+    let (me, permit) = {
         let mut g = s.lock();
         let me = match approver(&g, &headers) {
             Ok(me) => me,
@@ -510,63 +503,35 @@ async fn events(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Res
         }
         let mine = g.streams_by_user.get(&me).copied().unwrap_or(0);
         if mine >= g.stream_cap {
-            return err(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_streams",
-                "too many approval event streams are open",
-                json!({}),
-            );
+            return too_many_streams("approval");
         }
         g.streams_by_user.insert(me, mine + 1);
         g.stream_total += 1;
-        // Subscribed under the lock that also reads the snapshot, so no event is missed or doubled.
-        let snapshot: Vec<Value> = g
-            .approvals
-            .iter()
-            .filter(|a| a.owner == me && a.state == "pending")
-            .map(|a| a.view(false))
-            .collect();
         (
             me,
-            g.keepalive,
-            s.events.subscribe(),
-            snapshot,
             StreamPermit {
                 shared: s.clone(),
                 user: me,
             },
         )
     };
-    let token = bearer(&headers).unwrap_or_default();
-    let shared = s.clone();
-    let shutdown = s.shutdown.clone();
-    let stream = async_stream::stream! {
-        let _permit = permit;
-        yield Ok::<_, Infallible>(sse("snapshot", &json!({"items": snapshot})));
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                ev = rx.recv() => match ev {
-                    Ok(Ev::Created { owner, view }) if owner == me => yield Ok(sse("approval.created", &view)),
-                    Ok(Ev::Resolved { owner, view }) if owner == me => yield Ok(sse("approval.resolved", &view)),
-                    Ok(Ev::Reset) | Err(RecvError::Lagged(_)) => {
-                        yield Ok(sse("reset", &json!({})));
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(RecvError::Closed) => break,
-                },
-                _ = tick.tick() => {
-                    // The credential is re-checked at every keepalive; the stream ends when it fails.
-                    let ok = shared.lock().user_for_token(&token).is_some();
-                    if !ok {
-                        break;
-                    }
-                    yield Ok(Event::default().comment("keepalive"));
-                }
+    crate::approval_stream::serve(
+        s,
+        &headers,
+        permit,
+        Box::new(move |g| {
+            g.approvals
+                .iter()
+                .filter(|a| a.owner == me && a.state == "pending")
+                .map(|a| a.view(false))
+                .collect()
+        }),
+        Box::new(move |_, ev| match ev {
+            Ev::Created { owner, view, .. } | Ev::Resolved { owner, view, .. } if *owner == me => {
+                Some(view.clone())
             }
-        }
-    };
-    Sse::new(stream).into_response()
+            _ => None,
+        }),
+        usize::MAX,
+    )
 }

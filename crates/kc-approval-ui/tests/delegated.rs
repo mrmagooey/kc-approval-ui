@@ -41,7 +41,7 @@ async fn decide(e: &Env, cookie: &str, id: &str, body: Value) -> (u16, Value) {
 }
 
 fn stream_request(e: &Env, cookie: &str) -> reqwest::RequestBuilder {
-    e.get("/api/delegated/approvals/events", cookie)
+    e.get("/api/delegated/approval-events", cookie)
         .timeout(Duration::from_secs(60))
         .header("accept", "text/event-stream")
 }
@@ -62,7 +62,7 @@ async fn every_route_needs_a_session() {
         "/api/delegated/users",
         "/api/delegated/approvals",
         &format!("/api/delegated/approvals/{ZERO}"),
-        "/api/delegated/approvals/events",
+        "/api/delegated/approval-events",
         "/api/access-grants",
     ] {
         let r = e.http.get(e.url(path)).send().await.unwrap();
@@ -410,7 +410,7 @@ async fn stream_checks_accept_and_fetch_site() {
     let e = env(Opts::default()).await;
     let (bob, _) = setup(&e, json!(["approvals_read"])).await;
     let r = e
-        .get("/api/delegated/approvals/events", &bob)
+        .get("/api/delegated/approval-events", &bob)
         .header("accept", "application/json")
         .send()
         .await
@@ -471,14 +471,28 @@ async fn stream_relays_snapshot_created_and_resolved_for_visible_owners_only() {
 }
 
 #[tokio::test]
-async fn stream_ends_with_the_session_and_relays_reset() {
+async fn stream_ends_with_the_session_and_relays_reset_without_closing() {
     let e = env(Opts::default()).await;
-    let (bob, _) = setup(&e, json!(["approvals_read"])).await;
+    let (bob, alice) = setup(&e, json!(["approvals_read"])).await;
+    let _ = alice;
     let mut tab = open_stream(&e, &bob).await;
+    let snap = tab.expect_event("snapshot").await;
+    assert!(snap.id.is_some(), "the snapshot has an id");
+    e.ctl("emit_reset", json!({"reason": "lagged"})).await;
+    assert_eq!(tab.expect("reset").await, json!({"reason": "lagged"}));
+    assert!(!tab
+        .raw
+        .split("\n\n")
+        .any(|f| f.contains("event: reset") && f.contains("id:")));
+    // The snapshot follows on the same stream, which stays open and live.
     tab.expect("snapshot").await;
-    e.ctl("emit_reset", json!({})).await;
-    tab.expect("reset").await;
-    tab.ends().await;
+    let (id, _) = e.approval("alice", "files__delete", json!({"p": 5})).await;
+    let created = tab.expect_event("approval.created").await;
+    assert!(created.id.is_some());
+    assert_eq!(
+        serde_json::from_str::<Value>(&created.data).unwrap()["id"],
+        id.as_str()
+    );
 
     // Signing out ends an open stream with `session_expired`.
     let mut tab = open_stream(&e, &bob).await;
@@ -490,4 +504,47 @@ async fn stream_ends_with_the_session_and_relays_reset() {
         seen.iter().any(|ev| ev.event == "session_expired"),
         "{seen:?}"
     );
+}
+
+#[tokio::test]
+async fn last_event_id_is_forwarded_so_a_dropped_stream_resumes() {
+    let e = env(Opts::default()).await;
+    let (bob, _) = setup(&e, json!(["approvals_read"])).await;
+    let mut tab = open_stream(&e, &bob).await;
+    let snap = tab.expect_event("snapshot").await;
+    let (first, _) = e.approval("alice", "files__delete", json!({"p": 1})).await;
+    let created = tab.expect_event("approval.created").await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&created.data).unwrap()["id"],
+        first.as_str()
+    );
+    e.ctl("approvals_drop_streams", json!({})).await;
+    tab.ends().await;
+    let (second, _) = e.approval("alice", "files__delete", json!({"p": 2})).await;
+
+    // What the browser does itself: it reconnects with the last id it saw, and only what it missed replays (no snapshot).
+    let r = stream_request(&e, &bob)
+        .header("last-event-id", created.id.as_deref().unwrap())
+        .send()
+        .await
+        .unwrap();
+    let mut again = Sse::new(r);
+    let missed = again.expect_event("approval.created").await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&missed.data).unwrap()["id"],
+        second.as_str()
+    );
+    assert_ne!(missed.id, created.id);
+    assert!(!again.raw.contains("event: snapshot"), "{:?}", again.raw);
+
+    // An id core cannot resume from is answered with `reset` and a snapshot.
+    let epoch = snap.id.unwrap().rsplit_once('-').unwrap().0.to_string();
+    let r = stream_request(&e, &bob)
+        .header("last-event-id", format!("{epoch}-9999"))
+        .send()
+        .await
+        .unwrap();
+    let mut reset = Sse::new(r);
+    assert_eq!(reset.expect("reset").await, json!({"reason": "unknown_id"}));
+    reset.expect("snapshot").await;
 }

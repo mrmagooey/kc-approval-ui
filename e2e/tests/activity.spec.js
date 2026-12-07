@@ -2,6 +2,7 @@
 const { test, expect, startStack } = require('./stack');
 const crypto = require('node:crypto');
 const net = require('node:net');
+const { recordStreams, streamsOf, framesOf, watchRequests } = require('./streams');
 
 const PASSWORD = 'correct horse';
 const T = (page, id) => page.getByTestId(id);
@@ -465,7 +466,7 @@ test('approval_link_only_for_owner', async ({ browser, page, stack }) => {
   });
   const other = await stack.control('/control/create_approval', { owner: 'alice', tool: 'mail__send', arguments: {}, ttl_secs: 300 });
   const id = await turn(stack);
-  await pub(stack, id, { kind: 'approval.pending', approval_id: ap.id, tool: 'files__delete', parked: true });
+  await pub(stack, id, { kind: 'approval.created', approval: { id: ap.id, tool: 'files__delete', status: 'pending', parked: true } });
   await stack.control('/control/activity_set_level', { turn_id: id, user: 'bob', level: 'status' });
   await openTurn(page, id);
   const row = rowText(page, 'waiting for approval: files__delete');
@@ -756,6 +757,90 @@ test('reconnect_with_replay_and_with_forced_snapshot_give_same_feed', async ({ b
   }
 });
 
+test('a forced reset refreshes the list from the snapshot with no reconnect', async ({ page, stack }) => {
+  await recordStreams(page);
+  const id = await turn(stack);
+  await signIn(page, stack);
+  await openList(page);
+  const row = page.locator(`[data-turn="${id}"]`);
+  await expect(row).toContainText('0 model calls');
+  await expect(row).not.toContainText('details hidden');
+  await expect(T(page, 'activity-conn')).toHaveText('live');
+  // The level changes without any event: only the snapshot after the reset can show it.
+  await stack.control('/control/activity_set_level', { turn_id: id, user: 'alice', level: 'status' });
+  await stack.control('/control/activity_emit_reset', { reason: 'lagged' });
+  await expect(row).toContainText('details hidden');
+  await expect(T(page, 'activity-conn')).toHaveText('live');
+  const types = (await framesOf(page, '/api/activity/events')).map((f) => f.type);
+  expect(types.slice(-2)).toEqual(['reset', 'snapshot']);
+  expect(await streamsOf(page, '/api/activity/events')).toBe(1);
+  expect((await stack.controlGet('/control/activity_stream_requests')).count).toBe(1);
+  // It keeps following.
+  const other = await turn(stack, { conversation_ref: 'room-after' });
+  await expect(page.locator(`[data-turn="${other}"]`)).toBeVisible();
+});
+
+test('a forced reset reloads the turn from the snapshot with no reconnect', async ({ page, stack }) => {
+  await recordStreams(page);
+  const id = await turn(stack);
+  await call(stack, id, 'http_get', 'c1', { start: { rationale: 'because' } });
+  await signIn(page, stack);
+  await openTurn(page, id);
+  await expect(T(page, 'activity-conn')).toHaveText('live');
+  await expect(rowText(page, 'Network: http_get')).toBeVisible();
+  await expect(page.getByText('Details are not available for this turn.')).toHaveCount(0);
+  // No event says the level changed: the turn is read again after the reset's snapshot.
+  await stack.control('/control/activity_set_level', { turn_id: id, user: 'alice', level: 'status' });
+  await stack.control('/control/activity_emit_reset', { reason: 'unknown_id' });
+  await expect(page.getByText('Details are not available for this turn.')).toBeVisible();
+  await expect(T(page, 'activity-conn')).toHaveText('live');
+  expect(await streamsOf(page, '/api/activity/events')).toBe(1);
+  // Later events still arrive over the same stream.
+  await call(stack, id, 'kubeclaw/read_attachment', 'c3');
+  await expect(rowText(page, 'Files: kubeclaw/read_attachment')).toBeVisible();
+  expect(await streamsOf(page, '/api/activity/events')).toBe(1);
+});
+
+test('a dropped activity stream resumes with Last-Event-ID and shows no duplicates', async ({ page, stack }) => {
+  await recordStreams(page);
+  const reqs = watchRequests(page, '/api/activity/events');
+  const id = await turn(stack);
+  await call(stack, id, 'http_get', 'c1');
+  await signIn(page, stack);
+  await openTurn(page, id);
+  await expect(T(page, 'activity-conn')).toHaveText('live');
+  await call(stack, id, 'rag__query', 'c2');
+  await expect(rowText(page, 'Memory: rag__query')).toBeVisible();
+  const seen = (await framesOf(page, '/api/activity/events')).filter((f) => f.type !== 'snapshot').pop().id;
+  expect(seen).toMatch(/^[0-9a-f]+-\d+$/);
+  const rowsBefore = (await rows(page).allInnerTexts()).length;
+  // Core drops the stream; two calls happen before the browser comes back by itself (about 3 s).
+  await stack.control('/control/activity_drop_streams', {});
+  await call(stack, id, 'kubeclaw/read_attachment', 'c3');
+  await call(stack, id, 'kubeclaw/list_tasks', 'c4');
+  await expect(rowText(page, 'Files: kubeclaw/read_attachment')).toBeVisible({ timeout: 20_000 });
+  await expect(rowText(page, 'kubeclaw/list_tasks')).toBeVisible();
+  await expect.poll(() => reqs.some((r) => r.lastEventId === seen)).toBe(true);
+  expect(await streamsOf(page, '/api/activity/events')).toBe(1);
+  // Each missed event once, in order, and no second snapshot.
+  const frames = await framesOf(page, '/api/activity/events');
+  expect(frames.filter((f) => f.type === 'snapshot')).toHaveLength(1);
+  const ids = frames.filter((f) => f.type !== 'snapshot').map((f) => f.id);
+  expect(new Set(ids).size).toBe(ids.length);
+  expect((await rows(page).allInnerTexts()).length).toBe(rowsBefore + 2);
+});
+
+test('session_expired on the activity stream sends the user to sign in', async ({ page, stack }) => {
+  await stack.control('/control/set_keepalive', { ms: 200 });
+  const id = await turn(stack);
+  await signIn(page, stack);
+  await openTurn(page, id);
+  await expect(T(page, 'activity-conn')).toHaveText('live');
+  await stack.control('/control/expire_tokens', { username: 'alice' });
+  await expect(page).toHaveURL(/\/login\?reason=expired$/, { timeout: 15_000 });
+  await expect(T(page, 'login-banner')).toContainText('Your session has ended');
+});
+
 test('evicted_turn_banner', async ({ page, stack }) => {
   const id = await turn(stack);
   await call(stack, id, 'http_get', 'c1');
@@ -855,13 +940,13 @@ test('ended_turn_with_open_task_keeps_its_stream_and_takes_task_settled', async 
 test('ended_turn_with_open_approval_takes_approval_resolved', async ({ page, stack }) => {
   const id = await turn(stack);
   const ap = uuid();
-  await pub(stack, id, { kind: 'approval.pending', approval_id: ap, tool: 'files__delete' });
+  await pub(stack, id, { kind: 'approval.created', approval: { id: ap, tool: 'files__delete', status: 'pending' } });
   await end(stack, id, 'completed');
   await signIn(page, stack);
   await openTurn(page, id);
   await expect(rowText(page, 'waiting for approval: files__delete')).toBeVisible();
   await expect(T(page, 'activity-conn')).toHaveText('live');
-  await pub(stack, id, { kind: 'approval.resolved', approval_id: ap, tool: 'files__delete', status: 'approved' });
+  await pub(stack, id, { kind: 'approval.resolved', approval: { id: ap, tool: 'files__delete', status: 'approved' } });
   await expect(rowText(page, 'approval approved: files__delete')).toBeVisible();
   await expect(rowText(page, 'waiting for approval')).toHaveCount(0);
 });
@@ -885,13 +970,13 @@ test('failed_turn_with_pending_approval_keeps_its_stream_and_takes_a_late_resolu
   await signIn(page, stack);
   await openTurn(page, id);
   await expect(T(page, 'activity-conn')).toHaveText('live');
-  await pub(stack, id, { kind: 'approval.pending', approval_id: ap, tool: 'files__delete' });
+  await pub(stack, id, { kind: 'approval.created', approval: { id: ap, tool: 'files__delete', status: 'pending' } });
   await expect(rowText(page, 'waiting for approval: files__delete')).toBeVisible();
   await end(stack, id, 'failed');
   await expect(rowText(page, 'waiting for approval')).toHaveCount(0);
   await sleep(500);
   await expect.poll(async () => (await stack.controlGet('/control/activity_stream_count')).count).toBe(1);
-  await pub(stack, id, { kind: 'approval.resolved', approval_id: ap, tool: 'files__delete', status: 'denied' });
+  await pub(stack, id, { kind: 'approval.resolved', approval: { id: ap, tool: 'files__delete', status: 'denied' } });
   await expect(rowText(page, 'files__delete').filter({ hasText: /denied|declined|rejected/ })).toBeVisible();
   await expect.poll(async () => (await stack.controlGet('/control/activity_stream_count')).count).toBe(0);
 });
