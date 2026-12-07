@@ -83,13 +83,16 @@ pub fn project_summary(turn: &ActTurn, level: &str) -> Value {
     s
 }
 
-/// One stored event as `reader` (at `level`) sees it: `approval_id` only for the owner, detail fields only at
+/// One stored event as `reader` (at `level`) sees it: `approval.id` only for the owner, detail fields only at
 /// `detail`.
 pub fn project_event(turn: &ActTurn, reader: Uuid, level: &str, ev: &Value) -> Value {
     let mut e = ev.clone();
     if let Some(o) = e.as_object_mut() {
         if reader != turn.owner {
-            o.remove("approval_id");
+            // The approval is nested under `approval`; its `id` is the owner's only.
+            if let Some(a) = o.get_mut("approval").and_then(Value::as_object_mut) {
+                a.remove("id");
+            }
         }
         if level != "detail" {
             for f in DETAIL_FIELDS {

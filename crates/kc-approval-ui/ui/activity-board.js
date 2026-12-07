@@ -279,9 +279,10 @@
     },
 
     'approval.created'(b, ctx) {
-      const ev = ctx.ev;
+      // The approval is nested under `approval` as a restricted view; its `id` is there for the owner only.
+      const ev = isObj(ctx.ev.approval) ? ctx.ev.approval : {};
+      const apId = typeof ev.id === 'string' && DEEP_LINK.test(ev.id) ? ev.id : null;
       const tool = str(ev.tool) || 'tool';
-      const apId = typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id) ? ev.approval_id : null;
       const e = baseEntry(ctx, 'approval', 'a:' + (apId || ctx.seq), 'wait', 'Waiting for approval: ' + tool);
       e.tool = tool;
       if (apId) e.approvalId = apId;
@@ -293,16 +294,16 @@
     },
 
     'approval.resolved'(b, ctx) {
-      const ev = ctx.ev;
+      const ev = isObj(ctx.ev.approval) ? ctx.ev.approval : {};
       const tool = str(ev.tool);
       let e = null;
-      if (typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id)) {
-        e = b.entries.find((x) => x.kind === 'approval' && x.status === 'wait' && x.approvalId === ev.approval_id) || null;
+      if (typeof ev.id === 'string' && DEEP_LINK.test(ev.id)) {
+        e = b.entries.find((x) => x.kind === 'approval' && x.status === 'wait' && x.approvalId === ev.id) || null;
       }
       if (!e && tool) e = b.entries.find((x) => x.kind === 'approval' && x.status === 'wait' && x.tool === tool) || null;
       // A decision that arrives after turn.ended lands on the wait that turn.ended closed (E8).
-      if (!e && b.turn && b.turn.status === 'ended' && typeof ev.approval_id === 'string' && DEEP_LINK.test(ev.approval_id)) {
-        e = b.entries.find((x) => x.kind === 'approval' && x.awaitingDecision === true && x.approvalId === ev.approval_id) || null;
+      if (!e && b.turn && b.turn.status === 'ended' && typeof ev.id === 'string' && DEEP_LINK.test(ev.id)) {
+        e = b.entries.find((x) => x.kind === 'approval' && x.awaitingDecision === true && x.approvalId === ev.id) || null;
       }
       if (!e) {
         e = baseEntry(ctx, 'approval', 'a:' + ctx.seq, 'wait', 'Approval: ' + (tool || 'tool'));

@@ -382,7 +382,7 @@ async fn get_returns_ordered_events_with_epoch_ids() {
     publish(
         &f,
         &t,
-        json!({"kind": "approval.created", "tool": "files__write", "expires_at": "2030-01-01T00:00:00Z", "parked": false, "approval_id": "a-1"}),
+        json!({"kind": "approval.created", "approval": {"id": "a-1", "tool": "files__write", "status": "pending", "expires_at": "2030-01-01T00:00:00Z", "parked": false}}),
     )
     .await;
 
@@ -421,7 +421,7 @@ async fn get_returns_ordered_events_with_epoch_ids() {
     publish(
         &f,
         &t,
-        json!({"kind": "approval.resolved", "tool": "files__write", "status": "approved", "resolution": "channel"}),
+        json!({"kind": "approval.resolved", "approval": {"tool": "files__write", "status": "approved", "resolution": "channel"}}),
     )
     .await;
     let (_, v) = get(&f, &a, &format!("/v1/activity/turns/{t}")).await;
@@ -449,7 +449,7 @@ async fn non_owner_sees_no_approval_id_or_detail() {
     publish(
         &f,
         &t,
-        json!({"kind": "approval.created", "tool": "t", "expires_at": "2030-01-01T00:00:00Z", "parked": false, "approval_id": "ap-1"}),
+        json!({"kind": "approval.created", "approval": {"id": "ap-1", "tool": "t", "status": "pending", "expires_at": "2030-01-01T00:00:00Z", "parked": false}}),
     )
     .await;
     let path = format!("/v1/activity/turns/{t}");
@@ -458,7 +458,7 @@ async fn non_owner_sees_no_approval_id_or_detail() {
     assert_eq!(st, 200);
     let text = v.to_string();
     for needle in [
-        "approval_id",
+        "ap-1",
         "arguments_json",
         "result_text",
         "rationale",
@@ -479,7 +479,7 @@ async fn non_owner_sees_no_approval_id_or_detail() {
     assert_eq!(v["turn"]["level"], "status");
     let text = v.to_string();
     for needle in [
-        "approval_id",
+        "ap-1",
         "arguments_json",
         "result_text",
         "rationale",
@@ -497,7 +497,7 @@ async fn non_owner_sees_no_approval_id_or_detail() {
     assert_eq!(st, 404);
     assert_eq!(v["code"], "not_found");
 
-    // A detail grant gets detail fields but still no approval_id.
+    // A detail grant gets detail fields but still no approval id.
     ctl(
         &f,
         "activity_set_level",
@@ -506,7 +506,7 @@ async fn non_owner_sees_no_approval_id_or_detail() {
     .await;
     let text = get(&f, &b, &path).await.1.to_string();
     assert!(text.contains("arguments_json") && text.contains("result_text"));
-    assert!(!text.contains("approval_id"));
+    assert!(!text.contains("ap-1"));
 }
 
 #[tokio::test]
@@ -895,7 +895,7 @@ async fn ended_turn_accepts_only_late_task_approval_and_open_tool_events() {
     publish(
         &f,
         &t,
-        json!({"kind": "approval.created", "approval_id": "a1"}),
+        json!({"kind": "approval.created", "approval": {"id": "a1", "tool": "t", "status": "pending"}}),
     )
     .await;
     ctl(
@@ -933,7 +933,7 @@ async fn ended_turn_accepts_only_late_task_approval_and_open_tool_events() {
         200
     );
     assert_eq!(
-        late(json!({"kind": "approval.resolved", "approval_id": "a1", "decision": "approved"}))
+        late(json!({"kind": "approval.resolved", "approval": {"id": "a1", "tool": "t", "status": "approved"}}))
             .await,
         200
     );

@@ -594,6 +594,7 @@ pub async fn events(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) ->
             let x = grant_on(g, me, a.owner, "approvals_read")?;
             Some(project(g, me, a, x))
         }),
+        256,
     )
 }
 

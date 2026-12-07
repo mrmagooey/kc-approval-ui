@@ -532,5 +532,6 @@ async fn events(State(s): S, headers: HeaderMap, RawQuery(raw): RawQuery) -> Res
             }
             _ => None,
         }),
+        usize::MAX,
     )
 }

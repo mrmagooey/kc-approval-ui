@@ -63,6 +63,7 @@ pub fn serve<P: Send + 'static>(
     permit: P,
     snapshot: Snapshot,
     project: Project,
+    replay_limit: usize,
 ) -> Response {
     let last = last_event_id(headers);
     let token = bearer(headers).unwrap_or_default();
@@ -86,6 +87,12 @@ pub fn serve<P: Send + 'static>(
                     if let (Some(seq), Some(v)) = (ev_seq(ev), project(&g, ev)) {
                         initial.push(data_frame(&g.approvals_journal.id(seq), event_name(ev), &v));
                     }
+                }
+                // Core's delegated stream answers a replay of more than 256 relevant events with `reset expired` and a snapshot.
+                if initial.len() > replay_limit {
+                    initial.clear();
+                    initial.push(control_frame("reset", &json!({"reason": "expired"})));
+                    initial.push(snapshot_frame(&g, &snapshot).0);
                 }
                 high = head;
             }
