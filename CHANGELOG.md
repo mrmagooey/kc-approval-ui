@@ -2,6 +2,8 @@
 
 ## Unreleased / 0.1.0
 
+- Approval cards name the calling capability for tool calls made through the gateway (`source.kind` `gateway`: "capability X, called by capability:Y").
+
 - Core's cycle E (kubeclaw-core `api/cycle-e`, `docs/ADMIN-API.md` "Streams"): every SSE stream speaks one protocol and two paths and
   some event names were renamed with no alias, so a UI built from this needs that core. Old -> new:
   - Core paths the BFF calls: `/v1/approvals/events` -> `/v1/approval-events`; `/v1/delegated/approvals/events` -> `/v1/delegated/approval-events`.

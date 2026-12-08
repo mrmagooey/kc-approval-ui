@@ -333,6 +333,13 @@ test('sourceText ignores a malformed attachments value', () => {
   }
 });
 
+test('sourceText names the calling capability of a gateway source', () => {
+  assert.equal(R.sourceText({ kind: 'gateway', capability: 'ga', caller: 'capability:gb' }), 'capability ga, called by capability:gb');
+  assert.equal(R.sourceText({ kind: 'gateway', capability: 'ga' }), 'capability ga, called by another capability');
+  assert.equal(R.sourceText({ kind: 'gateway', capability: 'ga', caller: 'capability:g‮b' }), 'capability ga, called by capability:g\\u202Eb');
+  assert.equal(R.sourceText({ kind: 'gateway' }), 'capability, called by another capability');
+});
+
 test('sourceText keeps the capability, registry and generic fallbacks', () => {
   assert.equal(R.sourceText({ kind: 'capability', capability: 'rag' }), 'capability rag');
   assert.equal(R.sourceText({ kind: 'registry' }), 'registry tool');
