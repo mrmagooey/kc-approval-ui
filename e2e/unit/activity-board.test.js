@@ -117,8 +117,13 @@ test('malformed egress_denied ignored', () => {
   }
   const b = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 2, items: 'no' } }, 1)]);
   assert.deepEqual(byId(b, 'c1').egressDenied, { count: 2, items: [] });
-  const c = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 2, items: [null, 3, { reason: 'r' }, { dest: '', reason: 'r' }, { dest: 'a:1', reason: 5, source: {} }] } }, 1)]);
+  const c = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 2, items: [null, 3, { source: 's' }, { dest: '' }, { dest: 'a:1', reason: 5, source: {} }] } }, 1)]);
   assert.deepEqual(byId(c, 'c1').egressDenied.items, [{ dest: 'a:1', reason: '', source: '' }]);
+});
+
+test('egress_denied items without dest are kept by reason, with neither skipped', () => {
+  const b = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 2, items: [{ reason: 'not_admitted', source: 'broker' }, { source: 'cni' }, { dest: '', reason: '' }, { dest: 'a:1' }] } }, 1)]);
+  assert.deepEqual(byId(b, 'c1').egressDenied.items, [{ dest: null, reason: 'not_admitted', source: 'broker' }, { dest: 'a:1', reason: '', source: '' }]);
 });
 
 test('items capped at 5', () => {

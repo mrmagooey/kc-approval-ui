@@ -839,7 +839,7 @@
           const ul = el('ul', 'row-egress-list');
           for (const it of m.egress.items) {
             const item = el('li', null, it.text);
-            item.title = it.dest;
+            if (it.dest !== null) item.title = it.dest;
             tid(item, 'row-egress-item');
             ul.append(item);
           }

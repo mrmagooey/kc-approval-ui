@@ -236,8 +236,9 @@
     const g = entry.egressDenied;
     if (entry.kind !== 'tool' || entry.status === 'ok' || !g || typeof g !== 'object' || !(g.count >= 1)) return null;
     const items = (Array.isArray(g.items) ? g.items : []).slice(0, 5).map((it) => {
-      const dest = typeof it.dest === 'string' ? it.dest : '';
+      const dest = typeof it.dest === 'string' && it.dest !== '' ? it.dest : null;
       const reason = typeof it.reason === 'string' ? it.reason : '';
+      if (dest === null) return { dest: null, text: safe(reason, 32) };
       return { dest: safe(dest, 255), text: safe(dest, EGRESS_DEST_CLIP) + (reason ? ' \u2014 ' + safe(reason, 32) : '') };
     });
     return { text: 'Network refused: ' + g.count, items };

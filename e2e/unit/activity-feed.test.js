@@ -248,3 +248,8 @@ test('rowModel egress: none on ok, head only when no items, dest clipped with fu
   assert.equal(eg.items[0].text, 'a'.repeat(48) + '… — not_admitted');
   assert.equal(eg.items[0].dest, 'a'.repeat(59) + '\\u202E');
 });
+
+test('rowModel egress: an item without dest is just its escaped reason, with no title', () => {
+  const eg = rm(E({ status: 'err', egressDenied: { count: 1, items: [{ dest: null, reason: 'not\u202e_admitted', source: 'broker' }] } })).egress;
+  assert.deepEqual(eg.items, [{ dest: null, text: 'not\\u202E_admitted' }]);
+});

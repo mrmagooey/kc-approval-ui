@@ -428,6 +428,20 @@ test('egress_denied_shows_refusals_on_a_failed_tool_row', async ({ page, stack }
   await expect(items.nth(1)).not.toContainText('\u202e');
 });
 
+test('egress_denied_at_status_level_shows_reasons_without_dest', async ({ page, stack }) => {
+  const id = await turn(stack, { level: 'status' });
+  await signIn(page, stack);
+  await openTurn(page, id);
+  await pub(stack, id, { kind: 'tool.started', call_id: 'n2', tool: 'http_get' });
+  await pub(stack, id, { kind: 'tool.finished', call_id: 'n2', tool: 'http_get', ok: false, code: 'upstream', egress_denied: { count: 1, items: [{ dest: 'secret.example:443', reason: 'not_admitted', source: 'broker' }] } });
+  const row = rowText(page, 'Network: http_get');
+  await expect(row.getByTestId('row-egress')).toContainText('Network refused: 1');
+  const item = row.getByTestId('row-egress-item');
+  await expect(item).toHaveText('not_admitted');
+  await expect(item).not.toHaveAttribute('title', /.+/);
+  await expect(page.locator('body')).not.toContainText('secret.example');
+});
+
 test('clock_hands_while_a_call_runs_and_stop_after_finish', async ({ page, stack }) => {
   const id = await turn(stack);
   await signIn(page, stack);

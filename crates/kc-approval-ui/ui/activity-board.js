@@ -35,9 +35,12 @@
     if (Array.isArray(v.items)) {
       for (const it of v.items) {
         if (items.length >= 5) break;
-        const dest = isObj(it) ? str(it.dest, 255) : null;
-        if (dest === null || dest === '') continue;
-        items.push({ dest, reason: str(it.reason, 32) || '', source: str(it.source, 32) || '' });
+        if (!isObj(it)) continue;
+        // `dest` is only there at the detail level; an item needs it or a reason to be worth showing.
+        const dest = str(it.dest, 255) || null;
+        const reason = str(it.reason, 32) || '';
+        if (dest === null && reason === '') continue;
+        items.push({ dest, reason, source: str(it.source, 32) || '' });
       }
     }
     return { count, items };
