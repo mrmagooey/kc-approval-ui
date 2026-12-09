@@ -229,6 +229,20 @@
     return R.deepLinkId(hash) === entry.approvalId ? { href: hash, label: 'Review approval' } : null;
   }
 
+  const EGRESS_DEST_CLIP = 48;
+
+  // The refusals the network broker or CNI made during a failed call, for the row itself.
+  function egressOf(entry) {
+    const g = entry.egressDenied;
+    if (entry.kind !== 'tool' || entry.status === 'ok' || !g || typeof g !== 'object' || !(g.count >= 1)) return null;
+    const items = (Array.isArray(g.items) ? g.items : []).slice(0, 5).map((it) => {
+      const dest = typeof it.dest === 'string' ? it.dest : '';
+      const reason = typeof it.reason === 'string' ? it.reason : '';
+      return { dest: safe(dest, 255), text: safe(dest, EGRESS_DEST_CLIP) + (reason ? ' \u2014 ' + safe(reason, 32) : '') };
+    });
+    return { text: 'Network refused: ' + g.count, items };
+  }
+
   function rowModel(row, board, now) {
     const entry = row.entry;
     const d = describe(entry, board, now);
@@ -248,6 +262,7 @@
       link: linkOf(entry),
       parked: entry.kind === 'approval' && entry.status === 'wait' && entry.parked === true ? PARKED_TEXT : null,
       detail,
+      egress: egressOf(entry),
       detailDropped: entry.detailDropped === true,
     };
   }

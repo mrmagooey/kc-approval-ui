@@ -831,6 +831,22 @@
         tid(a, 'row-link');
         li.append(a);
       }
+      if (m.egress) {
+        const box = el('div', 'row-egress');
+        tid(box, 'row-egress');
+        box.append(el('div', 'row-egress-head', m.egress.text));
+        if (m.egress.items.length) {
+          const ul = el('ul', 'row-egress-list');
+          for (const it of m.egress.items) {
+            const item = el('li', null, it.text);
+            item.title = it.dest;
+            tid(item, 'row-egress-item');
+            ul.append(item);
+          }
+          box.append(ul);
+        }
+        li.append(box);
+      }
       if (m.parked) li.append(el('span', 'row-parked', m.parked));
       if (m.detailDropped) li.append(el('span', 'row-dropped', COPY.droppedRow));
       else if (m.detail) {

@@ -407,6 +407,27 @@ test('guard_refusal_marks_hooks_and_fault_persists', async ({ page, stack }) => 
   await expect(page.locator('svg[role=img]')).toHaveAttribute('aria-label', /1 faults/);
 });
 
+test('egress_denied_shows_refusals_on_a_failed_tool_row', async ({ page, stack }) => {
+  const id = await turn(stack);
+  await signIn(page, stack);
+  await openTurn(page, id);
+  const long = 'a'.repeat(60) + '.example:443';
+  const bidi = 'evil\u202e.example:80';
+  await pub(stack, id, { kind: 'tool.started', call_id: 'n1', tool: 'http_get' });
+  await pub(stack, id, {
+    kind: 'tool.finished', call_id: 'n1', tool: 'http_get', ok: false, code: 'upstream',
+    egress_denied: { count: 3, items: [{ dest: long, reason: 'not_admitted', source: 'broker' }, { dest: bidi, reason: 'not_admitted', source: 'cni' }] },
+  });
+  const row = rowText(page, 'Network: http_get');
+  await expect(row.getByTestId('row-egress')).toContainText('Network refused: 3');
+  const items = row.getByTestId('row-egress-item');
+  await expect(items).toHaveCount(2);
+  await expect(items.nth(0)).toHaveText('a'.repeat(48) + '\u2026 \u2014 not_admitted');
+  await expect(items.nth(0)).toHaveAttribute('title', long);
+  await expect(items.nth(1)).toContainText('evil\\u202E.example:80');
+  await expect(items.nth(1)).not.toContainText('\u202e');
+});
+
 test('clock_hands_while_a_call_runs_and_stop_after_finish', async ({ page, stack }) => {
   const id = await turn(stack);
   await signIn(page, stack);
