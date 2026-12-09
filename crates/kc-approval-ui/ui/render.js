@@ -340,6 +340,10 @@
         return src.capability ? 'capability ' + escapeInvisible(String(src.capability)) : 'capability';
       }
       if (src.kind === 'registry') return 'registry tool';
+      if (src.kind === 'gateway') {
+        const callee = src.capability ? 'capability ' + escapeInvisible(String(src.capability)) : 'capability';
+        return src.caller ? callee + ', called by ' + escapeInvisible(String(src.caller)) : callee + ', called by another capability';
+      }
       if (src.kind === 'agent') {
         const base = src.profile ? 'subagent ' + escapeInvisible(String(src.profile)) : 'subagent';
         return base + attachmentsText(src.attachments);

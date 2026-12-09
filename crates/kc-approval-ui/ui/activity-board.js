@@ -27,6 +27,24 @@
   const isObj = (v) => v !== null && typeof v === 'object';
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const str = (v, max) => (typeof v === 'string' ? (v.length > (max || MAX_STRING) ? v.slice(0, max || MAX_STRING) : v) : null);
+  // The refusals a failed tool call ran into: a count of at least 1 and up to 5 items; anything else is ignored.
+  function egressOf(v) {
+    const count = isObj(v) ? v.count : null;
+    if (!Number.isSafeInteger(count) || count < 1) return null;
+    const items = [];
+    if (Array.isArray(v.items)) {
+      for (const it of v.items) {
+        if (items.length >= 5) break;
+        if (!isObj(it)) continue;
+        // `dest` is only there at the detail level; an item needs it or a reason to be worth showing.
+        const dest = str(it.dest, 255) || null;
+        const reason = str(it.reason, 32) || '';
+        if (dest === null && reason === '') continue;
+        items.push({ dest, reason, source: str(it.source, 32) || '' });
+      }
+    }
+    return { count, items };
+  }
   const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
   function timeOf(v) {
@@ -242,6 +260,8 @@
       const callId = str(ev.call_id);
       const e = baseEntry(ctx, 'tool', callId || 'x:' + ctx.seq, callId ? 'run' : 'ok', tool || 'tool');
       if (tool) e.tool = tool;
+      const via = str(ev.via);
+      if (via) e.via = via;
       if (callId && find(b, 'tool', callId)) return;
       if (!callId) closed(e, ctx.at);
       setDetail(e, TOOL_START_DETAIL(ev));
@@ -269,6 +289,9 @@
       e.endedAt = ctx.at;
       e.code = str(ev.code);
       e.refusedBy = refused;
+      const egress = egressOf(ev.egress_denied);
+      if (egress) e.egressDenied = egress;
+      if (str(ev.via)) e.via = str(ev.via);
       if (guard && e.station !== 'hooks') {
         bump(b.counts, e.station, -1);
         e.station = 'hooks';

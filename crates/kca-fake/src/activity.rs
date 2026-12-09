@@ -98,6 +98,18 @@ pub fn project_event(turn: &ActTurn, reader: Uuid, level: &str, ev: &Value) -> V
             for f in DETAIL_FIELDS {
                 o.remove(f);
             }
+            // The refused destinations are detail too; the count, reason and source stay.
+            if let Some(items) = o
+                .get_mut("egress_denied")
+                .and_then(|g| g.get_mut("items"))
+                .and_then(Value::as_array_mut)
+            {
+                for it in items {
+                    if let Some(i) = it.as_object_mut() {
+                        i.remove("dest");
+                    }
+                }
+            }
         }
     }
     if e["kind"] == "turn.started" {

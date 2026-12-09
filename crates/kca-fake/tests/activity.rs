@@ -510,6 +510,31 @@ async fn non_owner_sees_no_approval_id_or_detail() {
 }
 
 #[tokio::test]
+async fn status_reader_gets_egress_denied_without_dest() {
+    let (f, a, b, _c) = setup().await;
+    let t = turn(&f, json!({"owner": "alice"})).await;
+    publish(
+        &f,
+        &t,
+        json!({"kind": "tool.finished", "call_id": "c1", "call_index": 1, "tool": "t", "ok": false,
+               "egress_denied": {"count": 2, "items": [{"dest": "evil.example:443", "reason": "not_admitted", "source": "broker"}]}}),
+    )
+    .await;
+    let path = format!("/v1/activity/turns/{t}");
+    let owner = get(&f, &a, &path).await.1.to_string();
+    assert!(owner.contains("evil.example:443"));
+    ctl(
+        &f,
+        "activity_set_level",
+        json!({"turn_id": t, "user": "bob", "level": "status"}),
+    )
+    .await;
+    let text = get(&f, &b, &path).await.1.to_string();
+    assert!(!text.contains("evil.example"), "status reader sees dest");
+    assert!(text.contains("not_admitted") && text.contains("\"count\":2"));
+}
+
+#[tokio::test]
 async fn invisible_equals_unknown() {
     let (f, _a, _b, c) = setup().await;
     let t = turn(&f, json!({"owner": "alice"})).await;

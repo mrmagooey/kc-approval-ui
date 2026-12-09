@@ -104,7 +104,7 @@
 
   // Plain: finished fine, with nothing to open, follow or flag.
   const isPlain = (e) =>
-    e.status === 'ok' && e.mark === undefined && e.kind !== 'task' && !e.approvalId && e.detailDropped !== true && detailOf(e) === null;
+    e.status === 'ok' && e.mark === undefined && e.kind !== 'task' && !e.approvalId && e.detailDropped !== true && !e.via && detailOf(e) === null;
 
   /**
    * The newest rows first. Finished plain entries that follow one another at one station fold into a single row.
@@ -172,7 +172,9 @@
     const st = stationName(entry.station);
     const prefix = st + ': ';
     const suffix = entry.noResult === true ? NO_RESULT : '';
-    const tool = () => safe(entry.tool || baseLabel(entry), TOOL_MAX);
+    // A nested call a capability made through the gateway names its caller (`via`, e.g. capability:x).
+    const via = entry.kind === 'tool' && entry.via ? ' (called by ' + safe(entry.via, NAME_MAX) + ')' : '';
+    const tool = () => safe(entry.tool || baseLabel(entry), TOOL_MAX) + via;
     switch (entry.kind) {
       case 'turn':
         if (entry.id === 'turn:end') {
@@ -227,6 +229,21 @@
     return R.deepLinkId(hash) === entry.approvalId ? { href: hash, label: 'Review approval' } : null;
   }
 
+  const EGRESS_DEST_CLIP = 48;
+
+  // The refusals the network broker or CNI made during a failed call, for the row itself.
+  function egressOf(entry) {
+    const g = entry.egressDenied;
+    if (entry.kind !== 'tool' || entry.status === 'ok' || !g || typeof g !== 'object' || !(g.count >= 1)) return null;
+    const items = (Array.isArray(g.items) ? g.items : []).slice(0, 5).map((it) => {
+      const dest = typeof it.dest === 'string' && it.dest !== '' ? it.dest : null;
+      const reason = typeof it.reason === 'string' ? it.reason : '';
+      if (dest === null) return { dest: null, text: safe(reason, 32) };
+      return { dest: safe(dest, 255), text: safe(dest, EGRESS_DEST_CLIP) + (reason ? ' \u2014 ' + safe(reason, 32) : '') };
+    });
+    return { text: 'Network refused: ' + g.count, items };
+  }
+
   function rowModel(row, board, now) {
     const entry = row.entry;
     const d = describe(entry, board, now);
@@ -246,6 +263,7 @@
       link: linkOf(entry),
       parked: entry.kind === 'approval' && entry.status === 'wait' && entry.parked === true ? PARKED_TEXT : null,
       detail,
+      egress: egressOf(entry),
       detailDropped: entry.detailDropped === true,
     };
   }

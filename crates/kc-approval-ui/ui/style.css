@@ -319,3 +319,6 @@ a.tool-name { color: var(--accent); }
 .card.delegated { border-left: 4px solid var(--quote-bar); }
 .whose { margin: 8px 0 0; font-weight: 600; overflow-wrap: anywhere; }
 .readonly-note { margin: 10px 0 0; padding: 6px 10px; border-left: 4px solid var(--quote-bar); background: var(--quote-bg); overflow-wrap: anywhere; }
+.row-egress { display: block; margin-top: 4px; color: var(--muted); font-size: 0.85rem; }
+.row-egress-head { font-weight: 600; }
+.row-egress-list { margin: 2px 0 0; padding-left: 1.2em; overflow-wrap: anywhere; }

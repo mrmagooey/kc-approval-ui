@@ -100,6 +100,43 @@ test('tool_started_finished_ok_err_block', () => {
   assert.deepEqual(b.counts, { shell: 1, memory: 1, network: 1 });
 });
 
+test('tool.finished egress_denied is stored', () => {
+  const b = run([
+    ev('tool.started', { call_id: 'c1', tool: 'http_get' }, 1),
+    ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, code: 'upstream', egress_denied: { count: 3, items: [{ dest: 'evil.example:443', reason: 'not_admitted', source: 'broker' }] } }, 2),
+  ]);
+  assert.deepEqual(byId(b, 'c1').egressDenied, { count: 3, items: [{ dest: 'evil.example:443', reason: 'not_admitted', source: 'broker' }] });
+  const none = run([ev('tool.finished', { call_id: 'c2', tool: 'http_get', ok: false }, 1)]);
+  assert.equal(byId(none, 'c2').egressDenied, undefined);
+});
+
+test('malformed egress_denied ignored', () => {
+  for (const bad of ['x', 7, null, [], {}, { count: 0, items: [] }, { count: -1 }, { count: 'a' }, { count: NaN }, { count: Infinity }, { count: 1.5 }, { count: 1e21 }]) {
+    const b = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: bad }, 1)]);
+    assert.equal(byId(b, 'c1').egressDenied, undefined, JSON.stringify(bad));
+  }
+  const b = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 2, items: 'no' } }, 1)]);
+  assert.deepEqual(byId(b, 'c1').egressDenied, { count: 2, items: [] });
+  const c = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 2, items: [null, 3, { source: 's' }, { dest: '' }, { dest: 'a:1', reason: 5, source: {} }] } }, 1)]);
+  assert.deepEqual(byId(c, 'c1').egressDenied.items, [{ dest: 'a:1', reason: '', source: '' }]);
+});
+
+test('egress_denied items without dest are kept by reason, with neither skipped', () => {
+  const b = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 2, items: [{ reason: 'not_admitted', source: 'broker' }, { source: 'cni' }, { dest: '', reason: '' }, { dest: 'a:1' }] } }, 1)]);
+  assert.deepEqual(byId(b, 'c1').egressDenied.items, [{ dest: null, reason: 'not_admitted', source: 'broker' }, { dest: 'a:1', reason: '', source: '' }]);
+});
+
+test('items capped at 5', () => {
+  const items = Array.from({ length: 9 }, (_, i) => ({ dest: 'h' + i + ':1', reason: 'r'.repeat(100), source: 'cni' }));
+  items[0].dest = 'd'.repeat(400);
+  const b = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 9, items } }, 1)]);
+  const eg = byId(b, 'c1').egressDenied;
+  assert.equal(eg.count, 9);
+  assert.equal(eg.items.length, 5);
+  assert.equal(eg.items[0].dest.length, 255);
+  assert.equal(eg.items[1].reason.length, 32);
+});
+
 test('guard_refusal_moves_entry_to_hooks_and_adjusts_counts', () => {
   const b = run([
     ev('tool.started', { call_id: 'c1', tool: 'kubeclaw/sandbox_exec' }, 1),
@@ -752,4 +789,16 @@ test('the summary dropped count (a number) marks the board dropped', () => {
   assert.equal(B.createBoard(summary({ dropped: 3 })).dropped, true);
   assert.equal(B.createBoard(summary({ dropped: true })).dropped, true);
   assert.equal(B.createBoard(summary({ dropped: false })).dropped, false);
+});
+
+test('via_from_started_and_finished_lands_on_the_tool_entry', () => {
+  const b = run([
+    ev('tool.started', { call_id: 'g1', call_index: null, tool: 'echo__echo', via: 'capability:x' }, 1),
+    ev('tool.started', { call_id: 'g2', call_index: 1, tool: 'echo__echo' }, 2),
+  ]);
+  assert.equal(byId(b, 'g1').via, 'capability:x');
+  assert.equal(byId(b, 'g2').via, undefined);
+  B.apply(b, ev('tool.finished', { call_id: 'g1', tool: 'echo__echo', ok: true, via: 'capability:x' }, 3));
+  assert.equal(byId(b, 'g1').via, 'capability:x');
+  assert.equal(byId(b, 'g2').via, undefined);
 });
