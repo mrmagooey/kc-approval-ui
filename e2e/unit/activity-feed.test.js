@@ -237,3 +237,14 @@ test('a_nested_tool_row_names_its_caller_and_does_not_fold', () => {
   assert.equal(text(E({ tool: 'echo__echo' })), 'Network: echo__echo');
   assert.equal(F.foldRows([E(), E({ via: 'capability:x' }), E()]).length, 3);
 });
+
+test('rowModel egress: none on ok, head only when no items, dest clipped with full escaped title', () => {
+  const g = { count: 2, items: [] };
+  assert.equal(rm(E({ status: 'ok', egressDenied: g })).egress, null);
+  assert.equal(rm(E({ status: 'err' })).egress, null);
+  assert.deepEqual(rm(E({ status: 'err', egressDenied: g })).egress, { text: 'Network refused: 2', items: [] });
+  const dest = 'a'.repeat(59) + '‮';
+  const eg = rm(E({ status: 'err', egressDenied: { count: 1, items: [{ dest, reason: 'not_admitted', source: 'cni' }] } })).egress;
+  assert.equal(eg.items[0].text, 'a'.repeat(48) + '… — not_admitted');
+  assert.equal(eg.items[0].dest, 'a'.repeat(59) + '\\u202E');
+});

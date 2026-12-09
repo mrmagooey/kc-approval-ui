@@ -111,13 +111,13 @@ test('tool.finished egress_denied is stored', () => {
 });
 
 test('malformed egress_denied ignored', () => {
-  for (const bad of ['x', 7, null, [], {}, { count: 0, items: [] }, { count: -1 }, { count: 'a' }, { count: NaN }, { count: Infinity }]) {
+  for (const bad of ['x', 7, null, [], {}, { count: 0, items: [] }, { count: -1 }, { count: 'a' }, { count: NaN }, { count: Infinity }, { count: 1.5 }, { count: 1e21 }]) {
     const b = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: bad }, 1)]);
     assert.equal(byId(b, 'c1').egressDenied, undefined, JSON.stringify(bad));
   }
   const b = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 2, items: 'no' } }, 1)]);
   assert.deepEqual(byId(b, 'c1').egressDenied, { count: 2, items: [] });
-  const c = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 2, items: [null, 3, { reason: 'r' }, { dest: 'a:1', reason: 5, source: {} }] } }, 1)]);
+  const c = run([ev('tool.finished', { call_id: 'c1', tool: 'http_get', ok: false, egress_denied: { count: 2, items: [null, 3, { reason: 'r' }, { dest: '', reason: 'r' }, { dest: 'a:1', reason: 5, source: {} }] } }, 1)]);
   assert.deepEqual(byId(c, 'c1').egressDenied.items, [{ dest: 'a:1', reason: '', source: '' }]);
 });
 

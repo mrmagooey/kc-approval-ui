@@ -29,14 +29,14 @@
   const str = (v, max) => (typeof v === 'string' ? (v.length > (max || MAX_STRING) ? v.slice(0, max || MAX_STRING) : v) : null);
   // The refusals a failed tool call ran into: a count of at least 1 and up to 5 items; anything else is ignored.
   function egressOf(v) {
-    const count = isObj(v) ? num(v.count) : null;
-    if (count === null || count < 1) return null;
+    const count = isObj(v) ? v.count : null;
+    if (!Number.isSafeInteger(count) || count < 1) return null;
     const items = [];
     if (Array.isArray(v.items)) {
       for (const it of v.items) {
         if (items.length >= 5) break;
         const dest = isObj(it) ? str(it.dest, 255) : null;
-        if (dest === null) continue;
+        if (dest === null || dest === '') continue;
         items.push({ dest, reason: str(it.reason, 32) || '', source: str(it.source, 32) || '' });
       }
     }
