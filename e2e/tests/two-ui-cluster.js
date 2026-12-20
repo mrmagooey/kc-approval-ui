@@ -15,7 +15,7 @@
 // delegated-cluster.spec.js also needs a core with delegated access (kubeclaw-core feat/delegated-access: `kubeclaw-admin
 // access-grant`, `/v1/delegated/*`); the operator `twoui-admin` must be allowed to create access grants (a superuser is).
 //
-// What it writes to the cluster's database is listed in README.md ("Two-UI real-cluster browser tests").
+// What it writes to the cluster's database is listed in docs/testing.md ("Two-UI real-cluster browser tests").
 const base = require('@playwright/test');
 const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');

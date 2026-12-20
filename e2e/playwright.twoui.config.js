@@ -1,5 +1,5 @@
 // Browser run of kc-approval-ui TOGETHER with the kc-web chat UI against kubeclaw-core's own e2e cluster (see "Two-UI
-// real-cluster browser tests" in README.md). The fixture (tests/two-ui-cluster.js) starts both UIs and the port-forwards
+// real-cluster browser tests" in docs/testing.md). The fixture (tests/two-ui-cluster.js) starts both UIs and the port-forwards
 // itself; the cluster must already be up. Kept out of `npm test`: run it with `npm run twoui`.
 const { defineConfig, devices } = require('@playwright/test');
 

@@ -24,7 +24,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
-        # Lets the non-root user read group-owned volume files, e.g. an optional 0440 Secret mount (see the README).
+        # Lets the non-root user read group-owned volume files, e.g. an optional 0440 Secret mount (see docs/deployment.md).
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
@@ -63,7 +63,7 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            # Optional CA and OIDC-secret mounts are added by an overlay patch (see the README).
+            # Optional CA and OIDC-secret mounts are added by an overlay patch (see docs/deployment.md).
       volumes:
         - name: tmp
           emptyDir:

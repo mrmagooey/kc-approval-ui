@@ -21,14 +21,14 @@
 # commands, flags, env vars and SQL; each step below names its source).
 #
 # Prerequisites (each is checked, and fails with the reason):
-#   * the kubeclaw-e2e minikube profile is up, built from kubeclaw-core main 41f3d5ba or later (`cd e2e && ./cluster-up.sh`
+#   * the kubeclaw-e2e minikube profile is up, built from kubeclaw-core main 7252d88f or later (`cd e2e && ./cluster-up.sh`
 #     in kubeclaw-core), with the coordinator Deployment ready;
-#   * a kubeclaw-core checkout at or after 41f3d5ba: KCA_CORE_DIR (default ~/work/kubeclaw-core);
+#   * a kubeclaw-core checkout at or after 7252d88f: KCA_CORE_DIR (default ../kubeclaw-core next to this repository);
 #   * cargo (/opt/cargo/bin or ~/.cargo/bin), kubectl, minikube, node + npx, curl, flock; `cd e2e && npm ci` done and
 #     Playwright's Chromium installed (`npx playwright install chromium`);
 #   * no concurrent core e2e run: /tmp/kubeclaw-test.lock (scripts/test.sh's flock) is free and no gate.sh or recorded
 #     port-forward of this profile is alive. The script HOLDS that lock while it runs, so a core run waits for it;
-#   * for the Tools tab part: core main 0e7c750f or later images. When the coordinator answers 404 for /admin/registry/tools the
+#   * for the Tools tab part: core main 5001a815 or later images. When the coordinator answers 404 for /admin/registry/tools the
 #     tools part is skipped with a message and the rest of the smoke still runs;
 #   * for the Activity tab part: a core checkout with the activity hub (point KCA_CORE_DIR at it) whose images
 #     run in the profile. When the coordinator answers 404 for /v1/activity/turns the activity part is skipped with a
@@ -38,7 +38,7 @@
 #      the core checkout's own target/ is left alone), KCA_SMOKE_PROFILE (default kubeclaw-e2e), KCA_SMOKE_FORCE=1 (skip the
 #      concurrency check), KCA_SMOKE_NO_TAP=1 (UI talks to the 9002 forward directly: no logout-revocation check).
 #
-# Not verified without a cluster: see the "Real-cluster smoke" section of README.md. Run it, read the first failure.
+# Not verified without a cluster: see "Real-cluster smoke" in docs/testing.md. Run it, read the first failure.
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -47,8 +47,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 export PATH="/opt/cargo/bin:${HOME}/.cargo/bin:${PATH}"
 
-MIN_CORE=41f3d5ba
-CORE="${KCA_CORE_DIR:-~/work/kubeclaw-core}"
+MIN_CORE=7252d88f
+CORE="${KCA_CORE_DIR:-$ROOT/../kubeclaw-core}"
 CORE_TARGET="${KCA_CORE_TARGET_DIR:-$ROOT/target/e2e-cluster-core}"
 
 # ---- the profile, and the kubectl that is pinned to it (harness-lib.sh:19-23) -----------------------------------------

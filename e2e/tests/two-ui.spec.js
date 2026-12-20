@@ -1,5 +1,5 @@
 // kc-approval-ui and the kc-web chat UI driven together, in two browser pages, against a real KubeClaw (kubeclaw-core's
-// e2e cluster; see two-ui-cluster.js and "Two-UI real-cluster browser tests" in README.md).
+// e2e cluster; see two-ui-cluster.js and "Two-UI real-cluster browser tests" in docs/testing.md).
 //
 // The model is core's fake-llm: a chat message `CALL_TOOL:<tool>:<json args>` makes it call that tool, and after the tool
 // result it answers `tool result received: <result>`. The tools are the reference tool-http-get image, run as a Kubernetes

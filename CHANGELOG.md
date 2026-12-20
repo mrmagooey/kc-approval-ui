@@ -4,7 +4,7 @@
 
 - Approval cards name the calling capability for tool calls made through the gateway (`source.kind` `gateway`: "capability X, called by capability:Y").
 
-- Core's cycle E (kubeclaw-core `api/cycle-e`, `docs/ADMIN-API.md` "Streams"): every SSE stream speaks one protocol and two paths and
+- Core's cycle E (kubeclaw-core `api/cycle-e`, main 64030176, `docs/ADMIN-API.md` "Streams"): every SSE stream speaks one protocol and two paths and
   some event names were renamed with no alias, so a UI built from this needs that core. Old -> new:
   - Core paths the BFF calls: `/v1/approvals/events` -> `/v1/approval-events`; `/v1/delegated/approvals/events` -> `/v1/delegated/approval-events`.
   - Browser-facing path: `GET /api/delegated/approvals/events` -> `GET /api/delegated/approval-events` (the only browser path that changed; `/api/events` and `/api/activity/events` keep theirs).
@@ -17,7 +17,7 @@
   - `kca-fake` implements the protocol as core does (`approval_stream.rs`: a journal of the last 1024 approval events with an epoch, ids, resume, `reset {reason}` + `snapshot` with the stream staying open, `session_expired` at the next keepalive, `429` with `Retry-After: 5`) on the renamed routes. New controls: `emit_reset {reason?}` (now keeps streams open), `activity_emit_reset {reason?}`, `approvals_drop_streams`, `activity_drop_streams`, `approvals_set_epoch`, `approvals_set_buffer {max}`, `approvals_journal`, `expire_tokens {username}`. The activity fake's snapshot and notices carry ids.
   - Tests: fake contract and activity tests, BFF hub/relay tests (resume, reset, lag, restart, session end), `stream.test.js`, and Playwright cases on the approvals, delegated and activity pages: a forced upstream reset updates the page with one EventSource and no re-list, a dropped connection resumes with `Last-Event-ID` with no duplicate frames, `session_expired` goes to sign-in.
 
-- Core's cycle D (kubeclaw-core `api/cycle-d`, `docs/ADMIN-API.md`, `CHANGELOG.md` 0.1.0 "API"): keys, filters and some shapes were
+- Core's cycle D (kubeclaw-core `api/cycle-d`, main bf088f2e, `docs/ADMIN-API.md`, `CHANGELOG.md` 0.1.0 "API"): keys, filters and some shapes were
   renamed with no alias, so a UI built from this needs that core. The browser-facing API uses the backend's names, nothing is
   translated in between:
   - Approvals (owner and delegated routes, both streams): `state` -> `status` on the object, in the list filter (`?status=`, code
@@ -34,7 +34,7 @@
     username}`). Its other `/control/*` inputs keep their names (`/control/resolve {state}`).
   - Tests: approval and activity fixtures, the unit tests, the cluster fixture's run helpers (`terminal` and `kind` instead of a status list).
 
-- Core's session API (kubeclaw-core `api/cycle-c`, `docs/ADMIN-API.md` "Session"): the routes moved with no alias. Login is
+- Core's session API (kubeclaw-core `api/cycle-c`, main b92514a7, `docs/ADMIN-API.md` "Session"): the routes moved with no alias. Login is
   `POST /v1/session` (`201 {token, session}`; a failed login is still a bodiless 401, throttling a 429 with `Retry-After`),
   whoami is `GET /v1/session` and logout `DELETE /v1/session`, so a UI built from this needs that core (an older core answers
   404 and sign-in fails; there is no compatibility mode). The BFF now takes the session object that comes with the login (and asks `GET /v1/session` only when
@@ -50,7 +50,7 @@
   `kca-fake` mirrors the routes and the object (grants as `/control/set_permissions` or `add_user.permissions`, `/control/set_features`,
   `/control/session_shape` for a thinner object) and its tools routes check grants by core's rule. The old paths answer 404 there too.
 
-- Core's error and strictness changes (kubeclaw-core `api/cycle-b`, `docs/ADMIN-API.md` "Errors"): every error is one JSON envelope
+- Core's error and strictness changes (kubeclaw-core `api/cycle-b`, main fccf3c26, `docs/ADMIN-API.md` "Errors"): every error is one JSON envelope
   (`code`, `message`, `field?`), unknown query parameters and body fields are refused on every route, and generic codes became
   specific ones. The BFF needed no change (it forwards only the keys core accepts and passes `code`/`message`/`field` through);
   what shows in the UI: in the Tools editor an unknown manifest property is `unknown_field` (shown as "kubeclaw does not accept the
@@ -61,7 +61,7 @@
   `invalid_manifest`/`unknown_field`/`name_mismatch`, and JSON `not_found` / `method_not_allowed` (with `Allow`) for unknown paths and
   wrong methods. Needs a kubeclaw-core with these changes for the fake and the real backend to agree; an older core still works
   (the UI reads only `code`, `message` and `field`).
-- Acting for others tab (needs kubeclaw-core with delegated access, `feat/delegated-access`): the people the signed-in user
+- Acting for others tab (needs kubeclaw-core with delegated access, `feat/delegated-access`, main 5c8413fe): the people the signed-in user
   acts for and what each grant allows; their pending approvals live, grouped by person, on the user's own card layout with a
   line saying whose request it is, arguments and Approve/Deny only where core says `can_decide`, otherwise one line saying why
   ("You can see this request but not decide it." / "You need every permission this call uses before you can decide.");
@@ -103,6 +103,6 @@ First release.
 - Request checks (Origin, Sec-Fetch-Site, Accept), security headers, body and time limits, access logs without query
   strings or secrets.
 - `deploy/`: a pinned multi-stage Dockerfile (static musl binary on distroless, non-root), a kustomize base for the
-  coordinator's namespace, an optional NetworkPolicy component, an example Ingress, and opt-in kubeclaw-local scripts.
+  coordinator's namespace, an optional NetworkPolicy component and an example Ingress.
 - `kca-fake`: a contract-faithful fake coordinator admin API and OIDC IdP for tests.
 - Fix: a failed periodic stream retry while polling keeps polling instead of going stale in backoff.
