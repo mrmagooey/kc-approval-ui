@@ -1178,3 +1178,55 @@ test('a deep link survives the login redirect', async ({ page, stack }) => {
   await expect(card(page, a.id)).toHaveClass(/linked/);
   expect(await page.evaluate(() => sessionStorage.getItem('kca.deeplink'))).toBeNull();
 });
+
+const ATTRIBUTION = { started_via: 'capability:echo', parent_task: { id: 'task-1', external_id: 'job-9' } };
+
+test('a card shows who started the run and its parent task', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { tool: 'mail__send', agent_run: { id: 'run-1', profile: 'researcher', mode: 'background' }, parked: true, ...ATTRIBUTION });
+  const meta = card(page, a.id).getByTestId('meta');
+  await expect(meta).toContainText('Started bycapability echo');
+  await expect(meta).toContainText('Parent taskjob-9');
+  await expect(meta).toContainText('inside subagent run researcher (background)');
+});
+
+test('a card without them shows neither row', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack);
+  await expect(card(page, a.id)).toBeVisible();
+  await expect(card(page, a.id).getByTestId('meta')).not.toContainText('Started by');
+  await expect(card(page, a.id).getByTestId('meta')).not.toContainText('Parent task');
+});
+
+test('an older core without the fields renders no rows', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { omit_attribution: true });
+  await expect(card(page, a.id)).toBeVisible();
+  await expect(card(page, a.id).getByTestId('meta')).not.toContainText('Started by');
+  await expect(card(page, a.id).getByTestId('meta')).not.toContainText('Parent task');
+});
+
+test('a hostile external_id is text', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const hostile = '<img src=x onerror="window.__pwned=1">';
+  const a = await approval(stack, { started_via: 'capability:<b>x</b>', parent_task: { id: 'task-1', external_id: hostile } });
+  const meta = card(page, a.id).getByTestId('meta');
+  await expect(meta).toContainText('Parent task' + hostile);
+  await expect(meta).toContainText('capability <b>x</b>');
+  await expect(meta.locator('img, b')).toHaveCount(0);
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined();
+});
+
+test('history rows own say started by capability', async ({ page, stack }) => {
+  await signIn(page, stack);
+  const a = await approval(stack, { tool: 'mail__send', ...ATTRIBUTION });
+  await approval(stack, { tool: 'files__delete' });
+  await card(page, a.id).getByTestId('approve').click();
+  await expect(cards(page)).toHaveCount(1);
+  await cards(page).first().getByTestId('deny').click();
+  await expect(cards(page)).toHaveCount(0);
+  await T(page, 'tab-history').click();
+  await expect(T(page, 'history-item')).toHaveCount(2);
+  await expect(T(page, 'history-item').filter({ hasText: 'mail__send' })).toContainText('started by capability echo');
+  await expect(T(page, 'history-item').filter({ hasText: 'files__delete' })).not.toContainText('started by');
+});

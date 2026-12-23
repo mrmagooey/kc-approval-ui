@@ -216,3 +216,9 @@ test('api_key null and absent read alike', () => {
   assert.equal(R.apiKeyText({ agent_run: { id: 'r' } }), '');
   assert.equal(R.apiKeyText({ agent_run: { api_key: { id: '0123456789', name: 'ci' } } }), 'ci (key 01234567)');
 });
+
+test('the delegated history line says who started the run, from the whole view', () => {
+  const v = { agent_run: { id: 'r', profile: 'p', mode: 'background' }, started_via: 'capability:echo', parent_task: { id: 't', external_id: 'x' } };
+  assert.equal(R.startedByHistoryText(v), 'started by capability echo');
+  assert.equal(R.runText({ agent_run: v.agent_run }), 'inside subagent run p (background)');
+});

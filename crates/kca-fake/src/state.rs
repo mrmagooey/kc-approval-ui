@@ -326,6 +326,12 @@ pub struct Approval {
     /// `{id, profile, mode}` of the subagent run the request was asked inside; `None` omits the member (a turn's own call).
     pub agent_run: Option<Value>,
     pub parked: bool,
+    /// `"capability:<name>"` when a capability started the run; `null` in the JSON when `None`.
+    pub started_via: Option<String>,
+    /// `{id, external_id}` of the parent task; `null` in the JSON when `None`.
+    pub parent_task: Option<Value>,
+    /// Leave `started_via` and `parent_task` out of every JSON (an older core).
+    pub omit_attribution: bool,
     /// The notice was delivered to the conversation.
     pub announced: bool,
     /// `{id, username, integration}` of the delegate who decided it (resolution `delegate`); `null` in the JSON when `None`.
@@ -353,6 +359,10 @@ impl Approval {
             "decided_at": self.decided_at.map(ms), "announced": self.announced,
             "decided_by": self.decided_by,
         });
+        if !self.omit_attribution {
+            v["started_via"] = json!(self.started_via);
+            v["parent_task"] = json!(self.parent_task);
+        }
         if let Some(r) = &self.rationale {
             v["rationale"] = json!(r);
         }

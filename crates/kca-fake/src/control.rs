@@ -3,7 +3,7 @@
 //! | endpoint | body | answers |
 //! |---|---|---|
 //! | `POST /control/add_user` | `{username?, password?, sub?, tools_grant?, volumes_admin?, permissions?}`: `permissions` is a list of `{resource, verb}` (verb `invoke`, `read` or `admin`) besides what `tools_grant` and `volumes_admin` stand for, any resource (`admin:*` too); every grant counts for the `admin:tools` routes by core's rule (kind equal, name `*` or equal, `admin` implies `read`); `sub` is the OIDC subject mapping to this user; without `username`, a `sub` user is named `oidc:<idp_url>:<sub>`; `tools_grant` is the user's grant on `admin:tools`, `"none"` (default), `"read"` or `"admin"` (else 400); `volumes_admin` (default false) is whether the user holds `admin:volumes` | `{id, username}` |
-//! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, rationale?, announced?, turn_id?, channel_instance?, conversation_ref?, agent_run?, parked?}`; `agent_run` is `{id, profile, mode}` and, with `parked`, is served as `agent_run` and `parked` (left out when absent, like a turn's own call); `rationale` is a string or an explicit `null`, and is left out of every JSON when not given (an older core); `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
+//! | `POST /control/create_approval` | `{owner: username, tool, arguments?, arguments_raw?, ttl_secs, reasons?, source?, rewritten_by?, rationale?, announced?, turn_id?, channel_instance?, conversation_ref?, agent_run?, parked?, started_via?, parent_task?, omit_attribution?}`; `started_via` (`"capability:<name>"`) and `parent_task` (`{id, external_id}`) are served as given and as `null` by default; `omit_attribution: true` leaves both out of every JSON, like a core that predates them; `agent_run` is `{id, profile, mode}` and, with `parked`, is served as `agent_run` and `parked` (left out when absent, like a turn's own call); `rationale` is a string or an explicit `null`, and is left out of every JSON when not given (an older core); `arguments_raw` is JSON text served verbatim as the `arguments` member of `GET /v1/approvals/:id`, its digest is that of its parsed value | `{id, arguments_sha256}` |
 //! | `POST /control/set_announced` | `{id, announced}`: sets the `announced` member (every approval JSON has it, default false; `create_approval` also takes an optional `announced`); 404 unknown. Sends `reset lagged` and a fresh snapshot to every open approvals stream, so clients re-list | `{}` |
 //! | `POST /control/set_rationale` | `{id, rationale?}`: replaces a pending approval's rationale as `create_approval` takes it (a string, an explicit `null`, or absent to omit the member from every later JSON, like an older core); 404 unknown, 409 not pending. Events are not sent; follow with `emit_reset` to make streams send a fresh snapshot | `{}` |
 //! | `POST /control/set_arguments` | `{id, arguments?, arguments_raw?}`: replaces a pending approval's arguments (as `create_approval` takes them) and recomputes its digest; 404 unknown, 409 not pending, 400 invalid | `{arguments_sha256}` |
@@ -327,6 +327,10 @@ struct CreateApproval {
     agent_run: Option<Value>,
     #[serde(default)]
     parked: bool,
+    started_via: Option<String>,
+    parent_task: Option<Value>,
+    #[serde(default)]
+    omit_attribution: bool,
     #[serde(default)]
     announced: bool,
 }
@@ -367,6 +371,9 @@ async fn create_approval(State(s): S, Json(b): Json<CreateApproval>) -> Response
         deciding: false,
         agent_run: b.agent_run,
         parked: b.parked,
+        started_via: b.started_via,
+        parent_task: b.parent_task,
+        omit_attribution: b.omit_attribution,
         announced: b.announced,
         decided_by: None,
     };

@@ -669,6 +669,8 @@
     if (by) bits.push(by);
     const runLine = R.runText({ agent_run: v.agent_run });
     if (runLine) bits.push(runLine);
+    const startedLine = R.startedByHistoryText(v);
+    if (startedLine) bits.push(startedLine);
     const keyLine = R.apiKeyText(v);
     if (keyLine) bits.push('API key ' + keyLine);
     if (v.decided_at) bits.push('decided ' + S(kit().fmtTime(v.decided_at)));

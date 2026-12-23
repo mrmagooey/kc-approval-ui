@@ -654,3 +654,17 @@ test('the owner sees a real delegate decision by name', async ({ page, stack, br
     await ctx.close();
   }
 });
+
+test('history rows delegated say started by capability', async ({ page, stack }) => {
+  await aliceAndBob(stack);
+  await signIn(page, stack, 'bob');
+  await openPage(page);
+  const a = await approval(stack, 'alice', { started_via: 'capability:echo', parent_task: { id: 'task-1', external_id: '<i>job</i>' } });
+  const c = card(page, a.id);
+  await expect(c.getByTestId('meta')).toContainText('Started bycapability echo');
+  await expect(c.getByTestId('meta')).toContainText('Parent task<i>job</i>');
+  await expect(c.getByTestId('meta').locator('i')).toHaveCount(0);
+  await c.getByTestId('approve').click();
+  await expect(T(page, 'delegated-history-item')).toHaveCount(1);
+  await expect(T(page, 'delegated-history-sub')).toContainText('started by capability echo');
+});

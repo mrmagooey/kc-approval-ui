@@ -39,3 +39,5 @@ fields. Core's answers pass through (404 for a person or request you cannot see,
 **Unified error envelope and strict input since API cycle B (kubeclaw-core main fccf3c26 or later):** `unknown_field`,
 `invalid_manifest`, `name_mismatch`, `unknown_parameter` and `invalid_<name>` (see the [CHANGELOG](../CHANGELOG.md)).
 `kca-fake` mirrors that behaviour.
+
+Approval objects (list, single, stream, and the delegated views) pass core's JSON through unchanged, including `started_via` (a string such as `capability:echo`, or `null`) and `parent_task` (`{id, external_id}` or `null`); the UI treats both as optional and untrusted text.
