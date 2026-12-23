@@ -393,6 +393,33 @@
     return view.parked === true ? text + '; the run is waiting for this decision' : text;
   }
 
+  // Who started the run: core's `started_via` is `capability:<name>` for a run a capability started. The name is chosen by the
+  // capability, so it is escaped and callers insert it as text only. Any other string is shown escaped; absent or not a string is ''.
+  function startedByText(view) {
+    const via = view && view.started_via;
+    if (typeof via !== 'string' || !via) return '';
+    if (via.startsWith('capability:')) {
+      const name = via.slice('capability:'.length);
+      return name ? 'capability ' + escapeInvisible(name) : '';
+    }
+    return escapeInvisible(via);
+  }
+
+  // The parent task's `external_id` (chosen by the capability, so hostile text is possible), escaped; '' when absent.
+  function parentTaskText(view) {
+    const task = view && view.parent_task;
+    if (!task || typeof task !== 'object' || typeof task.external_id !== 'string' || !task.external_id) return '';
+    return escapeInvisible(task.external_id);
+  }
+
+  // The history line for a run a capability started, from the whole view; '' for any other starter.
+  function startedByHistoryText(view) {
+    const via = view && view.started_via;
+    if (typeof via !== 'string' || !via.startsWith('capability:')) return '';
+    const text = startedByText(view);
+    return text ? 'started by ' + text : '';
+  }
+
   // How a request was decided, for the history line. Known values get a plain-language label; anything else is shown as
   // "by <value>", escaped. Empty for no resolution.
   const DECIDED_BY = {
@@ -595,6 +622,9 @@
     analyzeText,
     sourceText,
     runText,
+    startedByText,
+    parentTaskText,
+    startedByHistoryText,
     isDirectToolCall,
     apiKeyText,
     clip,

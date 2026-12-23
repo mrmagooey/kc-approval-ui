@@ -2017,3 +2017,54 @@ async fn unknown_paths_and_wrong_methods_answer_the_json_envelope() {
     let (_, b) = read(r).await;
     assert_eq!(b["code"], "method_not_allowed");
 }
+
+#[tokio::test]
+async fn create_approval_started_via_and_parent_task_round_trip() {
+    let (f, tok) = setup().await;
+    let mk = |extra: Value| {
+        let mut b =
+            json!({"owner": "alice", "tool": "files__delete", "arguments": {}, "ttl_secs": 60});
+        b.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        b
+    };
+    let plain = ctl(&f, "create_approval", mk(json!({}))).await;
+    let set = ctl(
+        &f,
+        "create_approval",
+        mk(json!({"started_via": "capability:echo", "parent_task": {"id": "t-1", "external_id": "job-9"}})),
+    )
+    .await;
+    let old = ctl(&f, "create_approval", mk(json!({"omit_attribution": true}))).await;
+    let (pid, sid, oid) = (
+        plain["id"].as_str().unwrap(),
+        set["id"].as_str().unwrap(),
+        old["id"].as_str().unwrap(),
+    );
+
+    let (_, d) = get(&f, &tok, &format!("/v1/approvals/{sid}")).await;
+    assert_eq!(d["started_via"], "capability:echo");
+    assert_eq!(
+        d["parent_task"],
+        json!({"id": "t-1", "external_id": "job-9"})
+    );
+    let (_, d) = get(&f, &tok, &format!("/v1/approvals/{pid}")).await;
+    assert_eq!(d.get("started_via"), Some(&Value::Null));
+    assert_eq!(d.get("parent_task"), Some(&Value::Null));
+    let (_, d) = get(&f, &tok, &format!("/v1/approvals/{oid}")).await;
+    assert!(d.get("started_via").is_none() && d.get("parent_task").is_none());
+
+    let (_, list) = get(&f, &tok, "/v1/approvals?status=pending").await;
+    for it in list["items"].as_array().unwrap() {
+        let id = it["id"].as_str().unwrap();
+        if id == sid {
+            assert_eq!(it["started_via"], "capability:echo");
+            assert_eq!(it["parent_task"]["external_id"], "job-9");
+        } else if id == pid {
+            assert!(it["started_via"].is_null() && it["parent_task"].is_null());
+        } else {
+            assert!(it.get("started_via").is_none() && it.get("parent_task").is_none());
+        }
+    }
+}

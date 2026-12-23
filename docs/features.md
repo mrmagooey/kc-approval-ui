@@ -9,6 +9,12 @@ present only with cores that have the tool-call rationale feature; older cores s
 given"). It is model-written text and **unverified**: a prompt-injected model can lie in it. The UI labels it as such,
 escapes it like all other text, and keeps the arguments as the thing to review.
 
+A background run that a capability started (core adds `started_via`, `"capability:<name>"`, and `parent_task`, `{id, external_id}`, to
+every approval view) shows two more card rows, "Started by" (`capability <name>`) and "Parent task" (the task's `external_id`), and its
+history row says "started by capability <name>"; on "Acting for others" the cards and history rows say the same. The
+`external_id` and the name are chosen by the capability, so both are escaped and shown as text only. An approval without either
+field (an older core, or a run no capability started) shows no such row.
+
 A request the core announced in the run's conversation (`announced: true`) is labelled on its card, and the link in that
 notice, `<UI URL>/#approval=<id>`, opens the UI at that card (also across sign-in).
 

@@ -505,3 +505,31 @@ test('login.js and render.js agree on the deep link regex', () => {
     );
   }
 });
+
+test('startedByText_present_absent_odd', () => {
+  assert.equal(R.startedByText({ started_via: 'capability:echo' }), 'capability echo');
+  assert.equal(R.startedByText({ started_via: 'capability:e‮cho' }), 'capability e\\u202Echo');
+  assert.equal(R.startedByText({ started_via: 'api' }), 'api');
+  assert.equal(R.startedByText({ started_via: 'a​b' }), 'a\\u200Bb');
+  for (const v of [null, undefined, {}, { started_via: null }, { started_via: {} }, { started_via: 7 }, { started_via: '' }, { started_via: 'capability:' }]) {
+    assert.equal(R.startedByText(v), '');
+  }
+});
+
+test('parentTaskText_present_absent_hostile', () => {
+  assert.equal(R.parentTaskText({ parent_task: { id: 't1', external_id: 'job-9' } }), 'job-9');
+  assert.equal(R.parentTaskText({ parent_task: { id: 't1', external_id: '<img src=x onerror=1>' } }), '<img src=x onerror=1>');
+  assert.equal(R.parentTaskText({ parent_task: { external_id: 'a‮b' } }), 'a\\u202Eb');
+  for (const v of [null, {}, { parent_task: null }, { parent_task: 'x' }, { parent_task: {} }, { parent_task: { external_id: 5 } }, { parent_task: { external_id: '' } }]) {
+    assert.equal(R.parentTaskText(v), '');
+  }
+});
+
+test('startedByHistoryText', () => {
+  assert.equal(R.startedByHistoryText({ started_via: 'capability:echo' }), 'started by capability echo');
+  assert.equal(R.startedByHistoryText({ started_via: 'capability:e​cho' }), 'started by capability e\\u200Bcho');
+  assert.equal(R.startedByHistoryText({ started_via: 'api' }), '');
+  assert.equal(R.startedByHistoryText({ started_via: null }), '');
+  assert.equal(R.startedByHistoryText({}), '');
+  assert.equal(R.startedByHistoryText(null), '');
+});

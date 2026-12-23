@@ -131,3 +131,7 @@ it **by digest**, because the admin API (and so the Tools page) refuses the fixt
 tools and the conversations of `twoui-web` and revokes its admin session; the seeded accounts, channel instance, role rows,
 approval history and audit rows stay. `seed-e2e-fixture` links the principal to the one channel identity `e2e-user`, so that
 is the chat UI's username, and only one such fixture can use a cluster at a time.
+
+## Capability-started runs
+
+The approval views of core's capability-run approvals feature carry `started_via` and `parent_task` (both `null` when no capability started the run). `kca-fake` emits both keys on every view, set through `POST /control/create_approval` (`started_via`, `parent_task`). Pass `omit_attribution: true` to leave both keys out of every JSON of that approval, which is how the "an older core without the fields renders no rows" case is tested. Playwright covers the card rows, the history rows (own and delegated), absent fields and a hostile `external_id` rendered as text.

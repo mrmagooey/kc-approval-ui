@@ -2,6 +2,8 @@
 
 ## Unreleased / 0.1.0
 
+- Approval cards name the capability that started a background run: core adds `started_via` and `parent_task` to every approval view, and the card shows "Started by" and "Parent task" rows while history rows (own and delegated) say "started by capability <name>". Both values are capability-chosen and shown as escaped text. `kca-fake` emits both (null by default; `omit_attribution: true` leaves them out, like an older core). Nothing is rendered when the fields are missing.
+
 - Approval cards name the calling capability for tool calls made through the gateway (`source.kind` `gateway`: "capability X, called by capability:Y").
 
 - Core's cycle E (kubeclaw-core `api/cycle-e`, main 64030176, `docs/ADMIN-API.md` "Streams"): every SSE stream speaks one protocol and two paths and
