@@ -40,6 +40,8 @@
     active: false,
     mode: null, // 'list' | 'task' | null
     timer: 0,
+    armedKind: '',
+    seq: 0,
     policy: POLL.create({ listMs: 10000, detailMs: 5000, backoffMs: 60000, failures: 3 }),
     filters: { ...Q.DEFAULT_FILTERS },
     rows: [],
@@ -106,6 +108,12 @@
     return wrap;
   }
 
+  // A server string that is not free text (an enum, a time): cleaned, clamped by code points, and marked when cut.
+  function short(v) {
+    const c = SAN.clamp(v, LIM.short);
+    return c.clipped ? c.text + '...' : c.text;
+  }
+
   async function api(path) {
     let r;
     try {
@@ -130,17 +138,29 @@
     st.gen += 1;
     root.clearTimeout(st.timer);
     st.timer = 0;
+    mark();
     st.busy = false;
     return st.gen;
   }
 
   const visible = () => doc.visibilityState === 'visible';
 
+  // `data-poll-armed` on the document element says which timer is set ('' for none); `data-poll-seq` counts the timers set.
+  // They are for the tests, which wait on them instead of sleeping.
+  function mark() {
+    doc.documentElement.setAttribute('data-poll-armed', st.timer ? st.armedKind : '');
+  }
+
   function schedule(kind) {
     root.clearTimeout(st.timer);
     st.timer = 0;
-    if (!st.active || !visible()) return;
-    st.timer = root.setTimeout(kind === 'list' ? pollList : pollDetail, st.policy.interval(kind));
+    if (st.active && visible()) {
+      st.timer = root.setTimeout(kind === 'list' ? pollList : pollDetail, st.policy.interval(kind));
+      st.armedKind = kind;
+      st.seq += 1;
+      doc.documentElement.setAttribute('data-poll-seq', String(st.seq));
+    }
+    mark();
   }
 
   // The text a failed answer is shown as: core's own message for a 4xx, a fixed text otherwise.
@@ -194,7 +214,7 @@
   function statusCell(task) {
     const cell = el('span', 'task-status-cell');
     const status = typeof task.status === 'string' && Q.STATUSES.includes(task.status) ? task.status : 'unknown';
-    const badge = tid(el('span', 'badge task-badge', SAN.clean(task.status) || 'unknown'), 'task-status');
+    const badge = tid(el('span', 'badge task-badge', short(task.status) || 'unknown'), 'task-status');
     badge.setAttribute('data-status', status);
     cell.append(badge);
     let marker = null;
@@ -358,7 +378,7 @@
     status.append(statusCell(task));
     const capability = el('td');
     capability.append(clamped('span', task.capability, LIM.name, 'task-capability', 'cap:' + task.id));
-    const source = tid(el('td', '', SAN.clean(task.source)), 'task-source');
+    const source = tid(el('td', '', short(task.source)), 'task-source');
     const user = el('td');
     if (FMT.isErased(task)) user.append(tid(el('span', 'note', '-'), 'task-user-erased'));
     else {
@@ -504,6 +524,7 @@
 
   async function pollList() {
     st.timer = 0;
+    mark();
     if (!st.active || st.mode !== 'list' || !visible()) return;
     const gen = st.gen;
     const r = await fetchPage(null);
@@ -536,12 +557,13 @@
     dl.append(dt, dd);
   }
 
-  const plain = (v, n) => clamped('span', v, n || LIM.name, undefined, 'p:' + String(v).slice(0, 24));
+  // `field` and `owner` (the task id) make the "Show more" key unique per field and per row.
+  const plain = (task, field, v) => clamped('span', v, LIM.name, undefined, 'p:' + field + ':' + String(task.id));
 
   function timeField(dl, label, iso, id, relative) {
     if (typeof iso !== 'string' || iso === '') return field(dl, label, el('span', 'note', '-'), id);
     const wrap = el('span');
-    wrap.append(SAN.clean(iso));
+    wrap.append(short(iso));
     if (relative) wrap.append(' (', relNode(iso, id + '-rel'), ')');
     field(dl, label, wrap, id);
   }
@@ -596,25 +618,25 @@
     const dl = tid(el('dl', 'task-fields'), 'task-block');
     field(dl, 'Task', clamped('span', task.external_id, LIM.name, 'task-external-id', 'ext:' + task.id), 'task-field-external-id');
     field(dl, 'Status', statusCell(task), 'task-field-status');
-    field(dl, 'Source', plain(task.source), 'task-field-source');
-    field(dl, 'Capability', plain(task.capability), 'task-field-capability');
+    field(dl, 'Source', plain(task, 'source', task.source), 'task-field-source');
+    field(dl, 'Capability', plain(task, 'capability', task.capability), 'task-field-capability');
     if (!FMT.isErased(task)) {
       const name = userName(task);
-      field(dl, 'User', plain(name === null ? '(unreadable)' : name), 'task-field-user');
+      field(dl, 'User', plain(task, 'user', name === null ? '(unreadable)' : name), 'task-field-user');
     }
-    field(dl, 'Channel', plain(task.channel_instance), 'task-field-channel');
+    field(dl, 'Channel', plain(task, 'channel', task.channel_instance), 'task-field-channel');
     timeField(dl, 'Created', task.created_at, 'task-field-created', false);
     timeField(dl, 'Deadline', task.deadline_at, 'task-field-deadline', true);
     timeField(dl, 'Ended', task.ended_at, 'task-field-ended', false);
-    if (typeof task.cancelled_by === 'string') field(dl, 'Cancelled by', plain(task.cancelled_by), 'task-field-cancelled-by');
+    if (typeof task.cancelled_by === 'string') field(dl, 'Cancelled by', plain(task, 'cancelled_by', task.cancelled_by), 'task-field-cancelled-by');
     if (!FMT.isErased(task) && typeof task.cancel_reason === 'string' && task.cancel_reason !== '') {
       field(dl, 'Cancel reason', clamped('span', task.cancel_reason, LIM.reason, 'task-cancel-reason', 'cr:' + task.id), 'task-field-cancel-reason');
     }
-    if (typeof task.delivery === 'string') field(dl, 'Delivery', plain(task.delivery), 'task-field-delivery');
+    if (typeof task.delivery === 'string') field(dl, 'Delivery', plain(task, 'delivery', task.delivery), 'task-field-delivery');
     const budget = numbersText(task.budget);
-    if (budget) field(dl, 'Budget', plain(budget), 'task-field-budget');
+    if (budget) field(dl, 'Budget', plain(task, 'budget', budget), 'task-field-budget');
     const spent = numbersText(task.spent);
-    if (spent) field(dl, 'Spent', plain(spent), 'task-field-spent');
+    if (spent) field(dl, 'Spent', plain(task, 'spent', spent), 'task-field-spent');
     parentField(dl, task);
     return dl;
   }
@@ -636,27 +658,28 @@
     return box;
   }
 
-  function childRow(c) {
+  function childRow(c, i) {
     const tr = tid(el('tr', 'task-child'), 'task-child');
-    const kind = SAN.clean(c.kind);
-    tr.append(el('td'), el('td'), el('td'), el('td', '', SAN.clean(c.run_status)), el('td'), el('td'), el('td'), el('td'));
+    const kind = short(c.kind);
+    const rk = String(c.run_id === undefined || c.run_id === null ? 'i' + i : c.run_id);
+    tr.append(el('td'), el('td'), el('td'), el('td', '', short(c.run_status)), el('td'), el('td'), el('td'), el('td'));
     // A child's row opens that child's own task detail (the link is built from its validated UUID).
     if (Q.validId(c.task_id)) {
       const a = tid(el('a', 'task-link', kind), 'task-child-link');
       a.href = '#task=' + c.task_id;
       tr.children[0].append(a);
     } else tr.children[0].textContent = kind;
-    tr.children[1].append(clamped('span', c.profile, LIM.name, 'task-child-profile', 'cp:' + String(c.run_id)));
-    const badge = el('span', 'badge task-badge', SAN.clean(c.status) || '-');
+    tr.children[1].append(clamped('span', c.profile, LIM.name, 'task-child-profile', 'cp:' + rk));
+    const badge = el('span', 'badge task-badge', short(c.status) || '-');
     badge.setAttribute('data-status', Q.STATUSES.includes(c.status) ? c.status : 'unknown');
     tr.children[2].append(badge);
     tr.children[4].append(ageNode(c.created_at, 'task-child-created', ' ago'));
     if (typeof c.ended_at === 'string' && c.ended_at !== '') tr.children[5].append(ageNode(c.ended_at, 'task-child-ended', ' ago'));
     if (typeof c.cancel_reason === 'string' && c.cancel_reason !== '') {
-      tr.children[6].append(clamped('span', c.cancel_reason, LIM.reason, 'task-child-reason', 'cr:' + String(c.run_id)));
+      tr.children[6].append(clamped('span', c.cancel_reason, LIM.reason, 'task-child-reason', 'cr:child:' + rk));
     }
     if (!('progress' in c)) tr.children[7].append(el('span', 'note', WITHHELD));
-    else if (typeof c.progress === 'string') tr.children[7].append(clamped('span', c.progress, LIM.progress, 'task-child-progress', 'cg:' + String(c.run_id)));
+    else if (typeof c.progress === 'string') tr.children[7].append(clamped('span', c.progress, LIM.progress, 'task-child-progress', 'cg:' + rk));
     return tr;
   }
 
@@ -782,6 +805,7 @@
 
   function pollDetail() {
     st.timer = 0;
+    mark();
     if (!st.active || st.mode !== 'task' || !visible()) return;
     return loadDetail();
   }
@@ -810,6 +834,7 @@
       if (!visible()) {
         root.clearTimeout(st.timer);
         st.timer = 0;
+        mark();
         return;
       }
       // Visible again: one read at once, then the rhythm continues.

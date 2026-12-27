@@ -70,14 +70,22 @@ async function openTasks(page, hash = '#tasks') {
   await expect(T(page, hash.startsWith('#task=') ? 'task-detail-heading' : 'tasks-heading')).toBeVisible();
 }
 
-// Lets a request answer and the page react to it (the next timer is only set after the answer).
-const settle = (page) => page.waitForTimeout(250);
+// The page says which poll timer it has set (`data-poll-armed`: 'list', 'detail' or '' for none) and counts the timers it has
+// set (`data-poll-seq`). The tests wait on those instead of sleeping.
+const armedIs = (page, kind) => expect(page.locator('html')).toHaveAttribute('data-poll-armed', kind);
+const pollSeq = (page) => page.evaluate(() => Number(document.documentElement.getAttribute('data-poll-seq') || 0));
 
-// Advances the page's fake clock by `ms` and waits until the list route has been asked once more.
+// Waits until a poll timer of `kind` is set (a request is answered and drawn before the next timer is armed).
+const settle = (page, kind = 'list') => armedIs(page, kind);
+
+// Advances the page's fake clock by `ms` and waits until the list route has been asked once more and the next timer is set.
 async function tickList(page, stack, ms) {
+  await settle(page);
+  const seq = await pollSeq(page);
   const before = (await stats(stack)).list.requests;
   await page.clock.runFor(ms);
   await expect.poll(async () => (await stats(stack)).list.requests).toBe(before + 1);
+  await expect.poll(() => pollSeq(page)).toBeGreaterThan(seq);
   await settle(page);
 }
 
@@ -347,9 +355,9 @@ test('a_hidden_tab_makes_no_request', async ({ page, stack }) => {
       document.dispatchEvent(new Event('visibilitychange'));
     }, state);
   await hide('hidden');
+  await armedIs(page, '');
   const before = (await stats(stack)).list.requests;
   await page.clock.runFor(60_000);
-  await settle(page);
   expect((await stats(stack)).list.requests).toBe(before);
   // Visible again: one read at once, without the clock moving.
   await hide('visible');
@@ -367,9 +375,9 @@ test('leaving_the_tab_stops_the_polling', async ({ page, stack }) => {
   await expect(rows(page)).toHaveCount(1);
   await T(page, 'tab-pending').click();
   await expect(T(page, 'tasks-list-view')).toBeHidden();
+  await armedIs(page, '');
   const before = (await stats(stack)).list.requests;
   await page.clock.runFor(60_000);
-  await settle(page);
   expect((await stats(stack)).list.requests).toBe(before);
 });
 
@@ -390,9 +398,9 @@ test('three_failures_back_off_and_show_the_notice_and_a_success_restores', async
   // The loaded rows stay.
   await expect(rows(page)).toHaveCount(1);
   // Ten seconds later there is no request; sixty is the interval now.
+  await settle(page);
   const before = (await stats(stack)).list.requests;
   await page.clock.runFor(30_000);
-  await settle(page);
   expect((await stats(stack)).list.requests).toBe(before);
   await tickList(page, stack, 30_000);
   await expect(T(page, 'tasks-paused')).toBeHidden();
@@ -475,17 +483,19 @@ test('an_open_detail_re_reads_while_something_runs_and_stops_when_done', async (
   await openTasks(page, `#task=${ID}`);
   await expect(T(page, 'task-progress-text')).toHaveText('step 1');
   await stack.control('/control/tasks_update', { id: ID, set: { progress: 'step 2' } });
+  await settle(page, 'detail');
   const before = (await stats(stack)).get.requests;
   await page.clock.runFor(5_000);
   await expect(T(page, 'task-progress-text')).toHaveText('step 2');
   expect((await stats(stack)).get.requests).toBe(before + 1);
+  await settle(page, 'detail');
   await stack.control('/control/tasks_update', { id: ID, set: { status: 'completed' } });
   await page.clock.runFor(5_000);
   await expect(T(page, 'task-field-status')).toContainText('completed');
-  await settle(page);
+  // Nothing runs any more: no timer is set, so a long wait asks for nothing.
+  await settle(page, '');
   const done = (await stats(stack)).get.requests;
   await page.clock.runFor(30_000);
-  await settle(page);
   expect((await stats(stack)).get.requests).toBe(done);
 });
 
@@ -541,6 +551,85 @@ test('hostile_text_renders_as_inert_text', async ({ page, stack }) => {
   expect(await page.locator('#main [onerror]').count()).toBe(0);
   expect(requests.filter((u) => /evil|javascript|onerror|%3Cimg/i.test(u))).toEqual([]);
   expect(requests.every((u) => u.startsWith(new URL(page.url()).origin))).toBe(true);
+});
+
+test('hostile_enum_and_time_fields_are_cleaned_and_clamped', async ({ page, stack }) => {
+  const ID = '88888888-8888-4888-8888-888888888888';
+  const long = (c) => '‮\u0007' + c.repeat(200) + '⁦';
+  // The fake refuses a status or a time that is not valid, so the answers are rewritten on their way to the page.
+  const HOSTILE = { status: long('s'), source: long('o'), kind: long('k'), run_status: long('u'), created_at: long('9'), deadline_at: long('8'), ended_at: long('7') };
+  await seed(stack, [{ id: ID, external_id: 'enum-task', status: 'running', deadline_at: iso(HOUR) }]);
+  await stack.control('/control/tasks_children', {
+    id: ID,
+    children: [{ run_id: 'r1', status: 'running', run_status: 'running', profile: 'p', ended_at: iso(-1000) }],
+  });
+  await page.route('**/api/tasks**', async (route) => {
+    const r = await route.fetch();
+    if (r.status() !== 200) return route.fulfill({ response: r });
+    const walk = (v) => {
+      if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === 'object') {
+        for (const k of Object.keys(v)) {
+          if (k in HOSTILE && typeof v[k] === 'string') v[k] = HOSTILE[k];
+          else walk(v[k]);
+        }
+      }
+    };
+    const body = await r.json();
+    walk(body);
+    return route.fulfill({ response: r, json: body });
+  });
+  await signIn(page, stack);
+  await openTasks(page);
+  await expect(rows(page)).toHaveCount(1);
+  const bad = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F‪-‮⁦-⁩]/;
+  const len = async (loc) => {
+    const t = await loc.first().evaluate((n) => n.textContent);
+    expect(t).not.toMatch(bad);
+    return Array.from(t).length;
+  };
+  // 64 code points plus the three dots that mark the cut.
+  expect(await len(T(page, 'task-status'))).toBe(67);
+  expect(await len(T(page, 'task-source'))).toBe(67);
+  await T(page, 'task-link').click();
+  await expect(T(page, 'task-child')).toHaveCount(1);
+  expect(await len(T(page, 'task-field-source'))).toBeLessThanOrEqual(128 + '... Show more'.length);
+  for (const id of ['task-field-status', 'task-field-created', 'task-field-deadline', 'task-field-ended']) {
+    expect(await len(T(page, id)), id).toBeLessThanOrEqual(64 + 3 + ' ()'.length + 80);
+  }
+  expect(await T(page, 'task-field-created').evaluate((n) => n.textContent)).toContain('\uFFFD\uFFFD' + '9'.repeat(62) + '...');
+  const cells = await T(page, 'task-child').locator('td').evaluateAll((tds) => tds.map((td) => td.textContent));
+  for (const i of [0, 2, 3]) {
+    expect(cells[i]).not.toMatch(bad);
+    expect(Array.from(cells[i]).length, 'cell ' + i).toBe(67);
+  }
+});
+
+test('show_more_state_is_kept_per_field_and_per_row', async ({ page, stack }) => {
+  const ID = '99999999-9999-4999-8999-999999999999';
+  const big = 'x'.repeat(300);
+  await seed(stack, [{ id: ID, external_id: 'keys', capability: big, channel_instance: big, cancelled_by: big, delivery: big }]);
+  await stack.control('/control/tasks_children', {
+    id: ID,
+    children: [
+      { profile: big, status: 'completed', run_status: 'completed' },
+      { profile: big, status: 'completed', run_status: 'completed' },
+    ],
+  });
+  await signIn(page, stack);
+  await openTasks(page, `#task=${ID}`);
+  await expect(T(page, 'task-child')).toHaveCount(2);
+  // Opening one field does not open its neighbours, even though they begin with the same text.
+  const cap = T(page, 'task-field-capability');
+  await cap.getByTestId('show-more').click();
+  await expect(cap.getByTestId('show-more')).toHaveCount(0);
+  for (const id of ['task-field-channel', 'task-field-cancelled-by', 'task-field-delivery']) {
+    await expect(T(page, id).getByTestId('show-more')).toHaveCount(1);
+  }
+  // The same for two children that have no run id.
+  await T(page, 'task-child').nth(0).getByTestId('show-more').click();
+  await expect(T(page, 'task-child').nth(0).getByTestId('show-more')).toHaveCount(0);
+  await expect(T(page, 'task-child').nth(1).getByTestId('show-more')).toHaveCount(1);
 });
 
 test('the_clamp_and_show_more_work', async ({ page, stack }) => {
