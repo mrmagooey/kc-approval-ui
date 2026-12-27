@@ -30,6 +30,9 @@
 #     port-forward of this profile is alive. The script HOLDS that lock while it runs, so a core run waits for it;
 #   * for the Tools tab part: core main 5001a815 or later images. When the coordinator answers 404 for /admin/registry/tools the
 #     tools part is skipped with a message and the rest of the smoke still runs;
+#   * for the Tasks tab step: a core whose GET /admin/tasks takes the capability and source filters. When the coordinator answers
+#     404 or 400 unknown_parameter for /admin/tasks?capability= the step is skipped with a message. The step only reads (it
+#     creates and deletes nothing); its 403 half needs the tools part's read-only user, so it is skipped without that part;
 #   * for the Activity tab part: a core checkout with the activity hub (point KCA_CORE_DIR at it) whose images
 #     run in the profile. When the coordinator answers 404 for /v1/activity/turns the activity part is skipped with a
 #     message and the rest of the smoke still runs.
@@ -89,6 +92,7 @@ TOOL_CREATED=0
 TOOLS_ROLE=0
 TOOLS_RO_USER="kca-smoke-tools-ro"
 TOOLS_ROLE_NAME="kca-smoke-tools-read"
+TOOLS_RO_PW=""   # set by the tools part; the Tasks part reuses the read-only user (admin:tools read only: no admin:tasks)
 ADMIN_TOKEN=""
 ADMIN_ADDR=""
 cleanup() {
@@ -431,6 +435,7 @@ tools_scenario() {
 
   # 5. a read-only user: lists and reads, but core refuses the write (403)
   ro_pw="$(node -e 'process.stdout.write(require("crypto").randomBytes(24).toString("hex"))')"
+  TOOLS_RO_PW="$ro_pw"
   # The user stays between runs (core answers 409 "taken" on a second create): create it only when absent.
   ro_exists="$(psql_scalar "SELECT count(*) FROM \"user\" WHERE username = '$TOOLS_RO_USER'")" || die "tools: looking up $TOOLS_RO_USER failed"
   case "$ro_exists" in
@@ -480,6 +485,42 @@ case "$code" in
   *) die "GET /admin/registry/tools without a token answered $code, want 401 or 404" ;;
 esac
 if [ "$TOOLS" = 1 ]; then tools_scenario; fi
+
+# ---- 11c. the Tasks tab: the UI's BFF against core's real task list (read only) ---------------------------------------------
+# One read: the operator signed in through the UI lists tasks (200, possibly an empty page), and the read-only tools user, who
+# holds no admin:tasks grant, is refused by core (403, passed through). Nothing is created, changed or deleted.
+tasks_scenario() {
+  local jar_admin="$WORK/jar-tasks-admin" jar_ro="$WORK/jar-tasks-ro" c
+  ui_login "$ADMIN" "$ADMIN_PW" "$jar_admin"
+  c="$(ui_call "$jar_admin" GET "/api/tasks?limit=1")"
+  [ "$c" = 200 ] || die "tasks: GET /api/tasks?limit=1 as $ADMIN answered HTTP $c, want 200 (body: $(head -c 300 "$WORK/out.json" 2>/dev/null))"
+  [ "$(jfield "$WORK/out.json" 'Array.isArray(o.items)')" = true ] || die "tasks: the answer has no items array: $(head -c 300 "$WORK/out.json")"
+  log "PASS tasks: $ADMIN signed in through the UI and lists tasks (200)"
+  ui_call "$jar_admin" POST /auth/logout >/dev/null
+  if [ -n "$TOOLS_RO_PW" ]; then
+    ui_login "$TOOLS_RO_USER" "$TOOLS_RO_PW" "$jar_ro"
+    c="$(ui_call "$jar_ro" GET "/api/tasks?limit=1")"
+    [ "$c" = 403 ] || die "tasks: GET /api/tasks?limit=1 as $TOOLS_RO_USER answered HTTP $c, want 403 (body: $(head -c 300 "$WORK/out.json" 2>/dev/null))"
+    log "PASS tasks: the user without admin:tasks is refused (403)"
+    ui_call "$jar_ro" POST /auth/logout >/dev/null
+  else
+    log "SKIP tasks: the 403 check (the tools part did not run, so there is no read-only user)"
+  fi
+}
+
+printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN" >"$WORK/admin.hdr"
+tcode="$(curl -s -o "$WORK/tasks-probe.json" -w '%{http_code}' --max-time 20 -H @"$WORK/admin.hdr" "$ADMIN_ADDR/admin/tasks?capability=kca_smoke_probe&limit=1" || true)"
+case "$tcode" in
+  200) tasks_scenario ;;
+  404) log "core does not serve /admin/tasks (an older image): skipping the tasks step" ;;
+  400)
+    if grep -q 'unknown_parameter' "$WORK/tasks-probe.json" 2>/dev/null; then
+      log "core's /admin/tasks does not take the capability filter (an older image): skipping the tasks step"
+    else
+      die "GET /admin/tasks?capability= answered 400: $(head -c 300 "$WORK/tasks-probe.json")"
+    fi ;;
+  *) die "GET /admin/tasks?capability= with the admin token answered $tcode, want 200, 404 or 400 unknown_parameter" ;;
+esac
 
 # ---- 12. logout revoked the UI's session upstream ------------------------------------------------------------------------
 # First the check itself: the token the UI held must now get 401. Then a control: a fresh direct login (POST /v1/session,

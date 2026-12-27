@@ -28,6 +28,18 @@ as `application/json` is answered here with core's `invalid_json` / `invalid_con
 fields. Core's answers pass through (404 for a person or request you cannot see, 403 `tool_grant_required`, 409
 `not_pending`).
 
+The Tasks tab reads core's task admin API through `GET /api/tasks`, `GET /api/tasks/:id` and `GET /api/tasks/:id/tree`, with
+the user's own session (core's `admin:tasks` read, and `admin:agent_runs` read as well for the tree). The list forwards only
+`status` (`running`, `completed`, `failed`, `cancelled`, `timed_out`), `source` (`capability`, `job`, `agent`), `capability`
+(a capability name), `user` (a username; a service principal such as `svc:x` is not one), `limit` (1 to 200, default 50) and
+`cursor` (`[A-Za-z0-9_-]{1,512}`); every other key is dropped. A bad value is the BFF's own `400` with the code `invalid_status`,
+`invalid_source`, `invalid_capability`, `invalid_user`, `invalid_limit` or `invalid_cursor` and a `field`, before any request to
+core. `:id` must be a UUID, else `404 not_found`. Core's answers pass through the error whitelist (`{code, message, field?}`),
+so a `403` (a missing grant, including the tree's second grant) and a `400 unknown_parameter` from a core that predates the
+`capability` and `source` filters reach the page as core said them. `result_content` is removed from every forwarded body, at
+any depth: the page never shows it. `GET /api/me` adds `can_read_tasks` and `can_read_agent_runs` (booleans from the session
+object's permissions, `null` when it carried none; the page then probes `GET /api/tasks?limit=1`).
+
 ## Backend compatibility
 
 **Required backend since API cycle E (kubeclaw-core main 64030176 or later): every event stream speaks one protocol and two paths and some event names were renamed, with no alias.** The BFF consumes core's `GET /v1/approval-events` (was `/v1/approvals/events`) and `GET /v1/delegated/approval-events` (was `/v1/delegated/approvals/events`), and the activity stream's `approval.created` (was `approval.pending`) and `turn.dropped` (was `dropped`); a core from before cycle E answers 404 on the new paths and live updates stay unavailable. The protocol (core's `docs/ADMIN-API.md` "Streams") and what the UI does with it: the first frame of a fresh stream is `snapshot`; every data frame carries `id: <epoch>-<seq>`, and a browser that reconnects sends it back as `Last-Event-ID`, so a dropped connection resumes with exactly the events it missed; when the server cannot resume (or a client fell behind) it sends `reset {"reason": "lagged"|"unknown_id"|"expired"|"restart"}` (no id) followed by a fresh `snapshot` on the same stream, which the page applies as a replacement of its list (no re-list request, no new connection); `session_expired {}` precedes the close of a stream whose credential ended and sends the user to sign in; a stream at its cap answers `429 too_many_streams` with `Retry-After`.

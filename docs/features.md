@@ -86,6 +86,42 @@ and get core's 403 on save.
   manageable. Tool names are `^[a-z0-9_]{1,64}$`.
 - **Audit.** kubeclaw logs admin writes against the signing-in account (the user's own, never a shared one).
 
+## Tasks tab
+
+The Tasks tab (`#tasks`, and `#task=<id>` for one task) is a **read-only** view of kubeclaw's background tasks: the tasks
+capabilities start, tool jobs and agent runs. It goes through core's `/admin/tasks*` API with the signed-in user's own
+session, so **authorization is core's**: `admin:tasks` read for the list and one task, and `admin:agent_runs` read as well for
+the children. The tab is shown when `/api/me` says `can_read_tasks`; when the session carries no permission list, one
+`GET /api/tasks?limit=1` decides (a 403 hides the tab). A link to `#tasks` or `#task=<id>` without access lands on Pending
+with "You do not have access to tasks." There is no cancel, extend or any other action, and no result download.
+
+- **List.** By default capability tasks (`source=capability`), newest first, 50 per page; "Load more" follows the cursor and
+  the page keeps at most 500 rows, then says so and suggests a narrower filter. Filters: status (core's stored status),
+  source (capability, job, agent, any), capability and user. A change reloads from the top, and the filters live in the URL
+  fragment (`#tasks?status=running&capability=scanner`). The user filter is never offered for a service principal
+  (`svc:...`): core's username rule does not take one. Choosing source "any" sends no `source` at all, which is also what to
+  do against a core that does not know the filters yet (the page shows core's message and the unfiltered list works).
+- **Columns.** External id (a task with a parent shows the parent's external id beneath it), status, capability, source,
+  user, created, deadline ("in 2 h 5 m" or "2 h ago", the full time in a tooltip), ended and a one-line progress note with
+  its age. An **overdue** marker (labelled approximate) sits beside a task that core still stores as `running` whose deadline
+  is past by the **browser's clock**; its own read reports it as timed out until the coordinator records the end. An **erased**
+  label replaces the user and text of a row whose `conversation_ref` is `erased:principal`. A direct tool call's task shows
+  "withheld by core" where core omits the description and progress.
+- **Detail.** The task's fields, its parent as a link (built from the parent's UUID), the progress note with "written
+  <age> ago", and `description` and `result_preview` in collapsible blocks (`result_content` is never shown or fetched).
+  The children come from `GET /api/tasks/:id/tree` as one table (kind, profile, status, run status, created, ended, cancel
+  reason, progress); a child's row links to its own task. "Showing the first 256 children." appears when core truncated the
+  tree, "No children." when there are none, and "The children need the agent runs permission." without `admin:agent_runs`
+  read (the page does not ask for the tree when `/api/me` says so, and a 403 from the tree says the same).
+- **Refresh.** Only while the tab is selected and the document is visible: the list re-reads page 1 every 10 s and merges
+  it by id (rows are updated in place, new ones go on top, nothing is dropped, so rows loaded with "Load more" survive); an
+  open task re-reads itself and its tree every 5 s while it or a listed child is running. After 3 failures in a row the
+  interval is 60 s and the page says "live updates paused"; one success restores it. Becoming visible again reads at once.
+  The **Refresh** button reloads the loaded pages from the top (at most 5). Errors: core's message in a banner for a 4xx,
+  "Could not reach the coordinator." for a 502, "No tasks match." for an empty list.
+- **Text.** Everything the page shows from a task was written by a capability, a tool, the model or a user, so it is shown as
+  inert text with control and bidirectional characters replaced and clamped; see [security.md](security.md#tasks-tab-text).
+
 ## Acting for others tab
 
 The **Acting for others** tab (`#delegated`) is for people who have been given access to another user's requests. An operator

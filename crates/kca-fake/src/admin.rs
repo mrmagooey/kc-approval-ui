@@ -66,6 +66,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
                 .put(crate::tools::put)
                 .delete(crate::tools::delete),
         )
+        .route("/admin/tasks", get(crate::tasks::list))
+        .route("/admin/tasks/:id", get(crate::tasks::get_one))
+        .route("/admin/tasks/:id/tree", get(crate::tasks::tree))
         .route("/v1/delegated/users", get(crate::delegated::users))
         .route("/v1/delegated/approvals", get(crate::delegated::list))
         .route(

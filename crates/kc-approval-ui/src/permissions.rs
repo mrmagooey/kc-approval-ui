@@ -143,6 +143,41 @@ mod tests {
     }
 
     #[test]
+    fn admin_tasks_and_agent_runs_grants() {
+        // (grants, can read admin:tasks, can read admin:agent_runs)
+        let table: Vec<(Vec<Grant>, bool, bool)> = vec![
+            (vec![g("admin:*", "read")], true, true),
+            (vec![g("admin:*", "admin")], true, true),
+            (vec![g("admin:tasks", "read")], true, false),
+            (vec![g("admin:tasks", "admin")], true, false),
+            (vec![g("admin:agent_runs", "read")], false, true),
+            (vec![g("admin:agent_runs", "admin")], false, true),
+            (vec![g("admin:tasks", "invoke")], false, false),
+            (vec![g("admin:tools", "admin")], false, false),
+            (
+                vec![g("admin:task", "read"), g("admin:agent_run", "read")],
+                false,
+                false,
+            ),
+            (vec![g("admin:tasks2", "read")], false, false),
+            (vec![g("tool:*", "admin")], false, false),
+            (vec![], false, false),
+        ];
+        for (grants, tasks, runs) in table {
+            assert_eq!(
+                allows(&grants, Verb::Read, "admin:tasks"),
+                tasks,
+                "{grants:?}"
+            );
+            assert_eq!(
+                allows(&grants, Verb::Read, "admin:agent_runs"),
+                runs,
+                "{grants:?}"
+            );
+        }
+    }
+
+    #[test]
     fn operator_is_any_admin_resource() {
         assert!(is_operator(&[g("admin:users", "read")]));
         assert!(!is_operator(&[g("tool:echo", "invoke")]));

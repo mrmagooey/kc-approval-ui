@@ -4,7 +4,7 @@
 mod common;
 
 use std::io::Write;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use common::*;
 use serde_json::json;
@@ -30,6 +30,24 @@ impl<'a> MakeWriter<'a> for Capture {
     }
 }
 
+/// The one capture of this binary: the subscriber is global, so the tests share it (each checks only its own canaries).
+fn capture() -> Capture {
+    static CAP: OnceLock<Capture> = OnceLock::new();
+    CAP.get_or_init(|| {
+        let cap = Capture::default();
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(cap.clone())
+                .finish(),
+        )
+        .expect("this binary installs the only subscriber");
+        cap
+    })
+    .clone()
+}
+
 const PASSWORD: &str = "CANARY-PASSWORD-9d41c7";
 const ARGUMENT: &str = "CANARY-ARGUMENT-5b0e2a";
 const ACT_TOOL: &str = "CANARY-ACT-TOOL-71e2";
@@ -43,15 +61,7 @@ const ERROR_BODY: &str = "CANARY-UPSTREAM-ERROR-3c8f";
 
 #[tokio::test]
 async fn secrets_and_arguments_never_reach_the_logs() {
-    let cap = Capture::default();
-    tracing::subscriber::set_global_default(
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(cap.clone())
-            .finish(),
-    )
-    .expect("this binary installs the only subscriber");
+    let cap = capture();
 
     let e = env(Opts::default()).await;
     e.add_user("alice", PASSWORD).await;
@@ -326,4 +336,102 @@ async fn secrets_and_arguments_never_reach_the_logs() {
         "{access}"
     );
     assert!(!access.to_ascii_lowercase().contains("cookie"));
+}
+
+const TASK_DESC: &str = "CANARY-TASK-DESC-2f6c";
+const TASK_PROGRESS: &str = "CANARY-TASK-PROGRESS-91ab";
+const TASK_PREVIEW: &str = "CANARY-TASK-PREVIEW-0d3e";
+const TASK_RESULT: &str = "CANARY-TASK-RESULT-e847";
+const TASK_QUERY: &str = "canarytaskquery5c1a";
+const TASK_BAD_QUERY: &str = "CANARY-TASK-BAD-QUERY-b30d";
+const TASK_ERROR: &str = "CANARY-TASK-ERROR-6a72";
+
+#[tokio::test]
+async fn task_queries_and_bodies_are_never_logged() {
+    let cap = capture();
+    let e = env(Opts::default()).await;
+    e.add_user_with(
+        "opr",
+        PASSWORD,
+        json!({"permissions": [
+            {"resource": "admin:tasks", "verb": "read"},
+            {"resource": "admin:agent_runs", "verb": "read"}]}),
+    )
+    .await;
+    let (cookie, _) = e.login("opr", PASSWORD).await;
+    let id = e
+        .ctl(
+            "tasks_seed",
+            json!({"tasks": [{
+                "capability": TASK_QUERY, "description": TASK_DESC, "progress": TASK_PROGRESS,
+                "result_preview": TASK_PREVIEW, "result_content": TASK_RESULT}]}),
+        )
+        .await["ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    e.ctl(
+        "tasks_children",
+        json!({"id": id, "children": [{"progress": TASK_PROGRESS}]}),
+    )
+    .await;
+
+    // A forwarded query value, an unknown key, a value the BFF refuses itself.
+    let r = e
+        .get(
+            &format!("/api/tasks?capability={TASK_QUERY}&evil={TASK_BAD_QUERY}&limit=33"),
+            &cookie,
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains(TASK_DESC) && text.contains(TASK_PROGRESS),
+        "the browser does get the text"
+    );
+    let r = e
+        .get(&format!("/api/tasks?user={TASK_BAD_QUERY}"), &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    for path in [format!("/api/tasks/{id}"), format!("/api/tasks/{id}/tree")] {
+        assert_eq!(e.get(&path, &cookie).send().await.unwrap().status(), 200);
+    }
+    // An upstream error body.
+    e.ctl(
+        "fail_next",
+        json!({"path": "/admin/tasks", "status": 500, "body": {"code": "x", "message": TASK_ERROR}}),
+    )
+    .await;
+    assert_eq!(
+        e.get("/api/tasks", &cookie).send().await.unwrap().status(),
+        500
+    );
+
+    let logs = String::from_utf8_lossy(&cap.0.lock().unwrap()).to_string();
+    assert!(logs.len() > 200, "the capture works ({} bytes)", logs.len());
+    for (what, secret) in [
+        ("task description", TASK_DESC),
+        ("task progress", TASK_PROGRESS),
+        ("task result preview", TASK_PREVIEW),
+        ("task result content", TASK_RESULT),
+        ("task query value", TASK_QUERY),
+        ("rejected task query value", TASK_BAD_QUERY),
+        ("task upstream error body", TASK_ERROR),
+        ("limit", "limit=33"),
+    ] {
+        assert!(!logs.contains(secret), "the {what} appears in the logs");
+    }
+    for line in [
+        "method=GET path=/api/tasks status=200",
+        "method=GET path=/api/tasks status=400",
+        "method=GET path=/api/tasks status=500",
+        &format!("method=GET path=/api/tasks/{id} status=200"),
+        &format!("method=GET path=/api/tasks/{id}/tree status=200"),
+    ] {
+        assert!(logs.contains(line), "missing access line: {line}");
+    }
 }

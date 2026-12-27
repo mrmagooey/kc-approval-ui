@@ -13,5 +13,6 @@ pub mod limiter;
 pub mod permissions;
 pub mod secret;
 pub mod session;
+pub mod tasks;
 pub mod tools;
 pub mod upstream;

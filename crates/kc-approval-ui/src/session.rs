@@ -62,6 +62,10 @@ pub struct SessionMeta {
     pub can_read_tools: Option<bool>,
     /// The user's grants allow `admin` on `admin:tools` (the tools write routes).
     pub can_edit_tools: Option<bool>,
+    /// The user's grants allow `read` on `admin:tasks` (the tasks list and detail routes).
+    pub can_read_tasks: Option<bool>,
+    /// The user's grants allow `read` on `admin:agent_runs` (the children of a task).
+    pub can_read_agent_runs: Option<bool>,
     /// The boolean members of the session object's `features`.
     pub features: std::collections::BTreeMap<String, bool>,
     pub version: Option<String>,

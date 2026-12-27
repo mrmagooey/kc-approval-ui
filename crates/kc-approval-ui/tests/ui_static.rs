@@ -50,6 +50,27 @@ async fn pages_and_assets_are_served_without_a_session_with_types_and_csp() {
         ),
         ("/tools.js", "text/javascript; charset=utf-8", "KCATools"),
         (
+            "/sanitize.js",
+            "text/javascript; charset=utf-8",
+            "KCASanitize",
+        ),
+        (
+            "/tasks-format.js",
+            "text/javascript; charset=utf-8",
+            "KCATasksFormat",
+        ),
+        (
+            "/tasks-merge.js",
+            "text/javascript; charset=utf-8",
+            "KCATasksMerge",
+        ),
+        (
+            "/poll-policy.js",
+            "text/javascript; charset=utf-8",
+            "KCAPollPolicy",
+        ),
+        ("/tasks.js", "text/javascript; charset=utf-8", "KCATasks"),
+        (
             "/delegated.js",
             "text/javascript; charset=utf-8",
             "KCADelegated",

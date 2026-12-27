@@ -41,9 +41,10 @@ pub(crate) fn forbidden() -> ApiError {
     )
 }
 
-/// The signed-in user. `is_operator`, `can_read_tools` and `can_edit_tools` are booleans computed from the coordinator's
-/// session object, or `null` when it did not say (the browser then asks the coordinator, as it did before the object
-/// existed); the raw permission list is not sent. `features` holds the boolean members of the object's `features`.
+/// The signed-in user. `is_operator`, `can_read_tools`, `can_edit_tools`, `can_read_tasks` and `can_read_agent_runs`
+/// are booleans computed from the coordinator's session object, or `null` when it did not say (the browser then asks
+/// the coordinator, as it did before the object existed); the raw permission list is not sent.
+/// `features` holds the boolean members of the object's `features`.
 async fn me(s: AuthedSession) -> Json<Value> {
     let m = &s.session.meta;
     Json(json!({
@@ -52,6 +53,8 @@ async fn me(s: AuthedSession) -> Json<Value> {
         "is_operator": m.is_operator,
         "can_read_tools": m.can_read_tools,
         "can_edit_tools": m.can_edit_tools,
+        "can_read_tasks": m.can_read_tasks,
+        "can_read_agent_runs": m.can_read_agent_runs,
         "features": m.features,
         "version": m.version,
     }))

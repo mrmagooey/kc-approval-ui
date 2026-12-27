@@ -118,6 +118,71 @@ async fn me_serves_the_session_object_as_computed_booleans() {
 }
 
 #[tokio::test]
+async fn me_reports_can_read_tasks_and_can_read_agent_runs() {
+    let e = env(Opts::default()).await;
+    e.add_user("alice", "pw").await;
+    // (grants, can_read_tasks, can_read_agent_runs)
+    for (grants, tasks, runs) in [
+        (json!([{"resource": "admin:*", "verb": "read"}]), true, true),
+        (
+            json!([{"resource": "admin:*", "verb": "admin"}]),
+            true,
+            true,
+        ),
+        (
+            json!([{"resource": "admin:tasks", "verb": "read"}]),
+            true,
+            false,
+        ),
+        (
+            json!([{"resource": "admin:tasks", "verb": "admin"}]),
+            true,
+            false,
+        ),
+        (
+            json!([{"resource": "admin:agent_runs", "verb": "read"}]),
+            false,
+            true,
+        ),
+        (
+            json!([{"resource": "admin:tasks", "verb": "read"}, {"resource": "admin:agent_runs", "verb": "read"}]),
+            true,
+            true,
+        ),
+        (
+            json!([{"resource": "admin:tools", "verb": "admin"}]),
+            false,
+            false,
+        ),
+        (
+            json!([{"resource": "admin:tasks", "verb": "invoke"}]),
+            false,
+            false,
+        ),
+        (json!([]), false, false),
+    ] {
+        e.ctl(
+            "set_permissions",
+            json!({"username": "alice", "permissions": grants}),
+        )
+        .await;
+        let (c, _) = e.login("alice", "pw").await;
+        let j = body(e.get("/api/me", &c).send().await.unwrap()).await;
+        assert_eq!(
+            (&j["can_read_tasks"], &j["can_read_agent_runs"]),
+            (&json!(tasks), &json!(runs)),
+            "{grants}"
+        );
+    }
+    // A session object without a permissions list: neither is stated.
+    e.ctl("session_shape", json!({"omit": ["permissions"]}))
+        .await;
+    let (c, _) = e.login("alice", "pw").await;
+    let j = body(e.get("/api/me", &c).send().await.unwrap()).await;
+    assert!(j["can_read_tasks"].is_null() && j["can_read_agent_runs"].is_null());
+}
+
+#[tokio::test]
 async fn me_serves_features_and_says_null_for_what_the_object_left_out() {
     let e = env(Opts::default()).await;
     e.add_user("alice", "pw").await;
@@ -139,7 +204,14 @@ async fn me_serves_features_and_says_null_for_what_the_object_left_out() {
     let (c, _) = e.login("alice", "pw").await;
     let j = body(e.get("/api/me", &c).send().await.unwrap()).await;
     assert_eq!(j["username"], "alice");
-    for k in ["is_operator", "can_read_tools", "can_edit_tools", "version"] {
+    for k in [
+        "is_operator",
+        "can_read_tools",
+        "can_edit_tools",
+        "can_read_tasks",
+        "can_read_agent_runs",
+        "version",
+    ] {
         assert!(j[k].is_null(), "{k}");
     }
     assert_eq!(j["features"], json!({}));

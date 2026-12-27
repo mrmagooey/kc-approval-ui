@@ -4,8 +4,8 @@
 
 ```sh
 cargo test --workspace                       # unit and integration tests, against the in-process kca-fake
-cd e2e && npm ci && npm run unit                         # Node unit tests of the activity, tools and delegated-access modules (incl. e2e/unit/tools-diff.test.js)
-cd e2e && npx playwright test --project=fake --trace off # browser end-to-end against the real binary and kca-fake (incl. activity, tools and delegated specs)
+cd e2e && npm ci && npm run unit                         # Node unit tests of the activity, tools, delegated-access and tasks modules (incl. e2e/unit/tools-diff.test.js, sanitize.test.js)
+cd e2e && npx playwright test --project=fake --trace off # browser end-to-end against the real binary and kca-fake (incl. activity, tools, tasks and delegated specs)
 cd e2e && KUBECLAW_E2E_CONTEXT=kubeclaw-e2e npm run twoui # opt-in: this UI and kc-web against a real core (see "Two-UI real-cluster browser tests")
 ```
 
@@ -13,7 +13,12 @@ cd e2e && KUBECLAW_E2E_CONTEXT=kubeclaw-e2e npm run twoui # opt-in: this UI and 
 for tests (its registry tools endpoints and controls are in `crates/kca-fake/src/control.rs`; its delegated-access routes
 follow core's rules in `crates/kca-fake/src/delegated.rs`, with `delegated_grant`, `delegated_revoke`,
 `delegated_set_disabled`, `delegated_set_tool_grant` and `delegated_decisions` controls). The BFF's tools routes are
-covered by `crates/kc-approval-ui/tests/tools.rs`. The Playwright `baseURL` must equal `KCA_PUBLIC_ORIGIN` exactly.
+covered by `crates/kc-approval-ui/tests/tools.rs`. The Tasks tab's fake routes and controls (`tasks_seed`, `tasks_update`,
+`tasks_children`, `tasks_stats`, `tasks_delay`, `tasks_fail`) are in `crates/kca-fake/src/tasks.rs` (tested by
+`cargo test -p kca-fake --test tasks`), the BFF's routes by `crates/kc-approval-ui/tests/tasks.rs`, the pure page modules
+(`sanitize.js`, `tasks-format.js`, `tasks-merge.js` with the query and fragment helpers, `poll-policy.js`) by the Node unit
+tests of the same names, and the page by `e2e/tests/tasks.spec.js` (the hostile-text, clamp, polling, back-off, hidden-tab,
+tree and grant cases, with Playwright's clock standing in for the 10 s and 5 s timers). The Playwright `baseURL` must equal `KCA_PUBLIC_ORIGIN` exactly.
 
 ## Real-cluster smoke
 
@@ -52,6 +57,12 @@ re-pins it and gets 409 `edit_conflict` on the stale etag, checks that the read-
 gets 403 on a write, and deletes the tool (204, then 404). **It writes** that tool, the user `kca-smoke-tools-ro` (random
 password, never printed) and the role `kca-smoke-tools-read` with its `admin:tools` read permission and its binding. **On
 exit it removes** the tool and the role; the user stays, with no grants.
+
+After the Tools part the smoke makes one **read-only** Tasks step: `GET /api/tasks?limit=1` as the operator signed in through
+the UI answers 200 with an `items` array, and as `kca-smoke-tools-ro` (no `admin:tasks` grant) answers 403, which core's
+refusal passes through. It creates, changes and deletes nothing. It is skipped with a message when the coordinator answers 404,
+or 400 `unknown_parameter`, for `/admin/tasks?capability=` (a core without the filters), and its 403 half is skipped without
+the Tools part, which creates that user.
 
 The UI reaches the coordinator's 9002 forward through `deploy/e2e-cluster/token-tap.js`, a pass-through proxy that records only
 the session token of the UI's `POST /v1/session`, so the logout check can use the UI's own token (copied right after the Playwright run, before the tools scenario signs in again). `KCA_SMOKE_NO_TAP=1`
