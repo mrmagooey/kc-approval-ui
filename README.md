@@ -18,9 +18,9 @@ session token server-side (page JavaScript never sees it) and proxies the coordi
 Any account that KubeClaw's `POST /v1/session` admits can sign in, with a local password or OIDC (authorization code with
 PKCE). A user only ever sees their own approvals; there is no extra allowlist in the UI.
 
-**Requires** kubeclaw-core `main` at [64030176](https://github.com/mrmagooey/kubeclaw/commit/64030176) (API cycle E, the
-unified event-stream protocol) or later; older cores are not supported and there is no compatibility mode. The Tasks tab
-also needs a core whose `GET /admin/tasks` takes the `capability` and `source` filters. See
+**Requires** kubeclaw-core `main` at [f0e19db7](https://github.com/mrmagooey/kubeclaw/commit/f0e19db78) or later (the
+unified event-stream protocol, and `GET /admin/tasks` with the `capability` and `source` filters that the Tasks tab
+uses); older cores are not supported and there is no compatibility mode. See
 [docs/browser-api.md](docs/browser-api.md#backend-compatibility).
 
 ## Quick start
