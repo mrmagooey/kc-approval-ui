@@ -496,6 +496,8 @@ pub struct Inner {
     pub tools_get_delay: Duration,
     /// When set, every successful tools `PUT` answers exactly this `warnings` member (any JSON values).
     pub tools_warnings: Option<Vec<serde_json::Value>>,
+    /// The background task admin routes' rows, children and request bookkeeping.
+    pub tasks: crate::tasks::TasksState,
 }
 
 pub struct Shared {
@@ -559,6 +561,7 @@ impl Shared {
                 tools_put_delay: Duration::ZERO,
                 tools_get_delay: Duration::ZERO,
                 tools_warnings: None,
+                tasks: Default::default(),
             }),
             events: broadcast::channel(EVENT_CAPACITY).0,
             activity_events: broadcast::channel(EVENT_CAPACITY).0,

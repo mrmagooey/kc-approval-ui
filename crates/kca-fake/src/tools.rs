@@ -160,7 +160,12 @@ const ALLOWED: [&str; 19] = [
 const WARN_PARALLEL_APPROVAL: &str =
     "parallel_safe has no effect while requires_approval is true (approval-gated calls run alone)";
 
-fn forbidden(s: &Inner, permission: &str, verb: Verb, message: Option<&str>) -> Response {
+pub(crate) fn forbidden(
+    s: &Inner,
+    permission: &str,
+    verb: Verb,
+    message: Option<&str>,
+) -> Response {
     if s.bare_403 {
         return StatusCode::FORBIDDEN.into_response();
     }

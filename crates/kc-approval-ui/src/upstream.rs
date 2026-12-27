@@ -84,11 +84,12 @@ impl SessionInfo {
             .get("is_operator")
             .and_then(|b| b.as_bool())
             .or_else(|| grants.as_deref().map(permissions::is_operator));
-        let can = |verb| {
+        let can_on = |verb, resource: &str| {
             grants
                 .as_deref()
-                .map(|g| permissions::allows(g, verb, "admin:tools"))
+                .map(|g| permissions::allows(g, verb, resource))
         };
+        let can = |verb| can_on(verb, "admin:tools");
         // The booleans only; a client ignores the keys it does not know.
         let features = v
             .get("features")
@@ -107,6 +108,8 @@ impl SessionInfo {
                 is_operator,
                 can_read_tools: can(permissions::Verb::Read),
                 can_edit_tools: can(permissions::Verb::Admin),
+                can_read_tasks: can_on(permissions::Verb::Read, "admin:tasks"),
+                can_read_agent_runs: can_on(permissions::Verb::Read, "admin:agent_runs"),
                 features,
                 version: v
                     .get("version")

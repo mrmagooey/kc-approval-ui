@@ -2068,3 +2068,78 @@ async fn create_approval_started_via_and_parent_task_round_trip() {
         }
     }
 }
+
+/// The shapes of the task admin routes, written from core's examples (docs/ADMIN-API.md "GET /admin/tasks").
+#[tokio::test]
+async fn task_routes_pin_core_s_shapes() {
+    let f = Fake::start().await;
+    ctl(
+        &f,
+        "add_user",
+        json!({"username": "op", "password": "pw", "permissions": [
+            {"resource": "admin:tasks", "verb": "read"}, {"resource": "admin:agent_runs", "verb": "read"}]}),
+    )
+    .await;
+    ctl(
+        &f,
+        "add_user",
+        json!({"username": "plain", "password": "pw", "permissions": [{"resource": "admin:tasks", "verb": "read"}]}),
+    )
+    .await;
+    let tok = login(&f, "op", "pw").await;
+    let plain = login(&f, "plain", "pw").await;
+    let id = ctl(&f, "tasks_seed", json!({"tasks": [{"user": "op"}]})).await["ids"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    ctl(
+        &f,
+        "tasks_children",
+        json!({"id": id, "children": [{"progress": "indexing 3 of 12"}]}),
+    )
+    .await;
+    let keys = |v: &Value| {
+        let mut k: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        k.sort_unstable();
+        k.join(",")
+    };
+
+    let (st, page) = get(&f, &tok, "/admin/tasks").await;
+    assert_eq!(st, 200);
+    assert_eq!(keys(&page), "items,next_cursor");
+    let item_keys = "budget,cancel_reason,cancelled_by,capability,channel_instance,conversation_ref,created_at,deadline_at,delivered_at,delivery,delivery_attempts,delivery_reason,description,ended_at,external_id,group,id,nested_calls,origin_turn_id,parent_task,progress,progress_at,result_filtered,result_is_error,result_preview,result_pruned_at,source,spent,status,user";
+    assert_eq!(keys(&page["items"][0]), item_keys);
+    let user = &page["items"][0]["user"];
+    assert_eq!(keys(user), "id,integration,username");
+    let at = page["items"][0]["created_at"].as_str().unwrap();
+    assert!(
+        at.ends_with('Z') && at.len() == 24,
+        "RFC 3339 with milliseconds: {at}"
+    );
+
+    let (_, one) = get(&f, &tok, &format!("/admin/tasks/{id}")).await;
+    assert_eq!(
+        keys(&one),
+        item_keys.replace("progress_at,", "progress_at,result_content,"),
+        "the detail adds result_content"
+    );
+
+    let (_, tree) = get(&f, &tok, &format!("/admin/tasks/{id}/tree")).await;
+    assert_eq!(keys(&tree), "children,task,truncated");
+    assert_eq!(keys(&tree["task"]), item_keys);
+    assert_eq!(
+        keys(&tree["children"][0]),
+        "cancel_reason,created_at,ended_at,kind,profile,progress,progress_at,run_id,run_status,status,task_id"
+    );
+
+    let (st, b) = get(&f, &plain, &format!("/admin/tasks/{id}/tree")).await;
+    assert_eq!(st, 403);
+    assert_eq!(keys(&b), "code,message,required_permission,required_verb");
+    let (st, b) = get(&f, &tok, "/admin/tasks?limit=0").await;
+    assert_eq!(st, 400);
+    assert_eq!(keys(&b), "code,field,message");
+    let (st, b) = get(&f, &tok, "/admin/tasks/nope").await;
+    assert_eq!((st, keys(&b)), (400, "code,field,message".to_string()));
+    let (st, b) = get(&f, &tok, &format!("/admin/tasks/{}", uuid::Uuid::new_v4())).await;
+    assert_eq!((st, keys(&b)), (404, "code,message".to_string()));
+}

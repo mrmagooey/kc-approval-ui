@@ -28,7 +28,7 @@
 //! | `POST /control/set_features` | `{features: {name: bool or null}}`: forces members of the session object's `features` (`null` removes the override); without one, `activity` follows `activity_set_disabled`, `delegated_access` follows `delegated_set_disabled`, `oidc_login` follows `set_oidc_disabled`, `local_login`, `tool_call_api` are true and `agent_run_api` is false | `{}` |
 //! | `POST /control/session_shape` | `{omit?: [member], login_without_session?: bool}`: the session object (login response and `GET /v1/session`) leaves out these top-level members (`permissions`, `is_operator`, `features`, `expires_at`, `version`, or `user`), to see how a client copes with a thinner one; `login_without_session` drops the `session` member of the login response; both default to off, so `{}` restores everything | `{}` |
 //! | `POST /control/set_tools_grant` | `{username, grant: "none"\|"read"\|"admin"}`: the user's grant on `admin:tools`, live; 404 unknown user, 400 bad grant | `{}` |
-//! | `POST /control/set_bare_403` | `{on: bool}`: every 403 of the tools routes (grant and volumes refusals) has an empty body | `{}` |
+//! | `POST /control/set_bare_403` | `{on: bool}`: every 403 of the tools and task routes (grant and volumes refusals) has an empty body | `{}` |
 //! | `POST /control/tools_seed` | `{manifests: [..]}`: stores each manifest verbatim (no validation, so invalid images or long names can be seeded), upsert by its string `name`; 400 when one has none | `{}` |
 //! | `GET /control/tools` | | `{tools: [..]}` the stored manifests as seeded or PUT (not normalised), sorted by name |
 //! | `POST /control/tools_set_referenced` | `{name, referenced: bool}`: while referenced, `DELETE` of that tool answers 409 `conflict` (the name need not exist) | `{}` |
@@ -51,6 +51,12 @@
 //! | `GET /control/stream_count` | | `{count}` open streams |
 //! | `GET /control/logout_count` | | `{count}` successful `DELETE /v1/session` calls |
 //! | `POST /control/idp` | `{next_error?: "authorize"\|"token"\|"", wrong_nonce?: bool, default_sub?, exp_in_secs?: i64}`; `next_error` and `wrong_nonce` are one-shot; `exp_in_secs` (default 300, may be negative) is sticky | `{}` |
+//! | `POST /control/tasks_seed` | `{tasks: [..]}`: stores each task row, completed with the defaults of a running capability task (`source` `capability`, capability `demo`, `description` "a seeded task", `created_at` now and strictly increasing, `deadline_at` an hour later, `ended_at` set one minute after creation unless `running`). A row may set any member of core's task object (`id`, `user` (a username or a reference object), `conversation_ref`, `status`, `deadline_at`, `parent_task` (an id or `{id, external_id}`), `source`, `capability`, `progress`, `description`, `budget`, ...) and `result_content`; hostile strings are stored and served verbatim; an unknown member or a bad status or time is 400 and nothing is stored. A row with `source` `agent` and capability `kubeclaw-tool-call` is a direct tool call's | `{ids}` |
+//! | `POST /control/tasks_update` | `{id, set}`: merges the members of `set` into the stored row (live changes of a status, a progress note, ...); 404 unknown id, 400 unknown member | `{}` |
+//! | `POST /control/tasks_children` | `{id, children: [..]}`: replaces the children of a task (served by its tree, oldest first); a child may set `task_id`, `run_id`, `kind` (`agent_run` or `tool_call`, derived from `profile`; `tool_call` defaults the profile to `kubeclaw-tool-call`), `profile`, `status`, `run_status`, `cancel_reason`, `created_at`, `ended_at`, `progress`, `progress_at`; 404 unknown id | `{}` |
+//! | `GET /control/tasks_stats` | | `{list, get, tree}`, each `{requests, last_query, last_query_pairs}`: requests that passed the grant checks (the tree: after the id parse and the second grant; counted whether or not the query then fails validation), the keys of the last query, and its `[key, value]` pairs |
+//! | `POST /control/tasks_delay` | `{route: "list"\|"get"\|"tree"\|"all", ms, n?}`: the next `n` (default 1) requests to the route sleep `ms` after the grant checks | `{}` |
+//! | `POST /control/tasks_fail` | `{route, n, status}`: the next `n` requests to the route answer `status` (400..=599, body `{code: "injected", message}`) after the grant checks; `n: 0` clears | `{}` |
 //! | `POST /control/activity_create_turn` | `{owner: username\|null, kind?, conversation_kind?: "direct"\|"group"\|"unknown" (default unknown), channel_instance?, conversation_ref?, conversation_id?: uuid, parent_turn_id?, run?: {id, profile, mode}, level?: "status"\|"detail", window?, model?}`: opens an activity turn (running) and publishes `turn.started`, which carries the summary as it was at creation (the GET and snapshot summaries stay current); `owner: null` makes an unowned turn only a granted user (`activity_set_level`) can see; `level` is the owner's level (default detail), `window` is `context_window_tokens` (default 200000), `conversation_id` defaults to a fresh UUID | `{turn_id}` |
 //! | `POST /control/activity_publish` | `{turn_id, event: {kind, run_id?, ...fields}, raw_data?}`: stores (a `run.started` is tagged with its own `run.id` as `run_id`, like core; give `run.ended` its run's id as `run_id`) and broadcasts an event; the fake adds `id` (`<epoch>-<seq>`), `turn_id`, `at` and updates the summary (`model.finished` adds `model_calls`/tokens/`last_input_tokens`, `tool.started`/`tool.finished` move `open_tools`, `approval.created`/`approval.resolved` move `pending_approvals`). On an ended turn only `task.settled`, `approval.resolved` and `tool.finished` for a still-open call are accepted (core erratum E8); every other kind is dropped with 409. `raw_data` (test-only) is sent as the SSE `data:` instead of the JSON, to exercise non-JSON relay; 404 unknown turn, 400 bad event | `{id}` |
 //! | `POST /control/activity_end_turn` | `{turn_id, outcome}`: outcome one of completed, failed, refused, cancelled, timed_out; publishes `turn.ended`; 409 when already ended | `{}` |
@@ -144,6 +150,12 @@ pub fn router(shared: Arc<Shared>) -> Router {
             "/control/tools_set_warnings",
             post(crate::tools::set_warnings),
         )
+        .route("/control/tasks_seed", post(crate::tasks::seed))
+        .route("/control/tasks_update", post(crate::tasks::update))
+        .route("/control/tasks_children", post(crate::tasks::set_children))
+        .route("/control/tasks_stats", get(crate::tasks::stats))
+        .route("/control/tasks_delay", post(crate::tasks::set_delay))
+        .route("/control/tasks_fail", post(crate::tasks::set_fail))
         .route("/control/set_oidc_disabled", post(set_oidc_disabled))
         .route("/control/set_login_throttle", post(set_login_throttle))
         .route("/control/emit_reset", post(emit_reset))
