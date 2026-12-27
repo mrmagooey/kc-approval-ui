@@ -322,3 +322,29 @@ a.tool-name { color: var(--accent); }
 .row-egress { display: block; margin-top: 4px; color: var(--muted); font-size: 0.85rem; }
 .row-egress-head { font-weight: 600; }
 .row-egress-list { margin: 2px 0 0; padding-left: 1.2em; overflow-wrap: anywhere; }
+
+/* The Tasks tab */
+#tasks-detail-view h2, #tasks-list-view h2 { margin: 0; font-size: 1.15rem; overflow-wrap: anywhere; }
+.task-filters { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 0 0 8px; }
+.task-filter { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 0.9rem; }
+.task-filter input, .task-filter select { font: inherit; padding: 4px 6px; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; max-width: 14em; }
+.task-table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--border); font-size: 0.9rem; }
+.task-table th, .task-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
+.task-table th { color: var(--muted); font-weight: 600; }
+.task-badge { display: inline-block; padding: 0 8px; border-radius: 10px; background: var(--code-bg); font-size: 0.85rem; overflow-wrap: anywhere; }
+.task-badge[data-status="running"] { color: var(--accent); }
+.task-badge[data-status="completed"] { color: var(--ok); }
+.task-badge[data-status="failed"], .task-badge[data-status="timed_out"], .task-badge[data-status="cancelled"] { color: var(--danger); }
+.task-overdue { background: var(--warn-bg); color: var(--warn-text); }
+.task-erased { background: var(--code-bg); color: var(--muted); font-style: italic; }
+.task-fields { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 12px 0; font-size: 0.9rem; }
+.task-fields dt { color: var(--muted); }
+.task-fields dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
+.task-block-text { margin: 8px 0; overflow-wrap: anywhere; }
+.task-pre { white-space: pre-wrap; margin: 6px 0; padding: 8px; background: var(--code-bg); border-radius: 6px; overflow-wrap: anywhere; }
+.link-button { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font: inherit; }
+.task-link { color: var(--accent); }
+.clamp-wrap { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .task-table { display: block; overflow-x: auto; }
+}

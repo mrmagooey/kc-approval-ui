@@ -7,6 +7,8 @@
   const KS = window.KCAStream;
   const A = window.KCAActivity;
   const T = window.KCATools;
+  const TK = window.KCATasks;
+  const TQ = window.KCATasksQuery;
   const D = window.KCADelegated;
   const $ = (id) => document.getElementById(id);
 
@@ -30,6 +32,7 @@
     view: 'pending',
     features: {}, // the boolean members of the session object's `features`, as /api/me serves them
     delegated: { access: 'yes' }, // 'no' (features.delegated_access is false) hides the tab and sends a link to Pending
+    tasks: { access: 'unknown', canReadRuns: null }, // 'yes' or 'no' from /api/me (can_read_tasks); 'unknown' only while the fallback probe runs; canReadRuns is can_read_agent_runs (null: not said)
     tools: { access: 'unknown' }, // 'yes' or 'no' from /api/me (can_read_tools); 'unknown' only while the fallback probe runs (no keeps the tab hidden)
     history: { filter: 'all', cursor: null, loading: false, gen: 0, userMore: 0 },
   };
@@ -53,12 +56,14 @@
     if (app.es) app.es.close();
     A.hide();
     T.hide();
+    TK.hide();
     D.hide();
     // Signing out ends the stream too; that is not an expiry.
     // Keep a deep link across the sign-in. (login.js restores it; its regex must stay in sync with R.deepLinkId.)
     const link = R.deepLinkId(location.hash);
     const act = R.activityLinkId(location.hash);
     const tl = R.toolsLinkId(location.hash);
+    const tk = TQ.parseFragment(location.hash);
     const keep = R.delegatedLink(location.hash)
       ? '#delegated'
       : link
@@ -71,7 +76,13 @@
             ? tl.view === 'list'
               ? '#tools'
               : '#tool=' + tl.name
-            : null;
+            : tk
+              ? tk.view === 'list'
+                ? '#tasks'
+                : tk.id
+                  ? '#task=' + tk.id
+                  : null
+              : null;
     if (keep) {
       try {
         sessionStorage.setItem('kca.deeplink', keep);
@@ -882,9 +893,9 @@
     return li;
   }
 
-  const VIEWS = ['pending', 'history', 'activity', 'tools', 'delegated'];
+  const VIEWS = ['pending', 'history', 'activity', 'tools', 'tasks', 'delegated'];
 
-  // The tabs a keyboard user can reach: the Tools tab is skipped while it is hidden.
+  // The tabs a keyboard user can reach: the Tools and Tasks tabs are skipped while they are hidden.
   const visibleViews = () => VIEWS.filter((v) => !$('tab-' + v).hidden);
 
   function showView(name) {
@@ -897,6 +908,7 @@
     }
     if (was === 'activity' && name !== 'activity') A.hide();
     if (was === 'tools' && name !== 'tools') T.hide();
+    if (was === 'tasks' && name !== 'tasks') TK.hide();
     if (was === 'delegated' && name !== 'delegated') D.hide();
     if (name === 'history') loadHistory(true);
   }
@@ -943,13 +955,27 @@
       else T.show(tl);
       return;
     }
+    const tk = TQ.parseFragment(hash);
+    if (tk) {
+      if (app.tasks.access === 'no') {
+        if (app.view !== 'pending') showView('pending');
+        setLinkNotice('You do not have access to tasks.');
+        return;
+      }
+      setLinkNotice('');
+      showView('tasks');
+      // While the probe is running the panel says so; the probe's answer routes again.
+      if (app.tasks.access === 'unknown') TK.loading();
+      else TK.show(tk);
+      return;
+    }
     if (R.deepLinkId(hash)) {
       if (app.view !== 'pending') showView('pending');
       if (app.ready) handleDeepLink();
       return;
     }
     // No route: leaving the Activity or Tools tab by the back button shows Pending again.
-    if (app.view === 'activity' || app.view === 'tools' || app.view === 'delegated') showView('pending');
+    if (app.view === 'activity' || app.view === 'tools' || app.view === 'tasks' || app.view === 'delegated') showView('pending');
     // A hash that is not a link (any more) also drops a fetch still in flight for the previous approval link.
     if (app.ready) handleDeepLink();
   }
@@ -984,6 +1010,13 @@
       } else location.hash = '#tools';
       return;
     }
+    if (name === 'tasks') {
+      if (location.hash === '#tasks') {
+        showView('tasks');
+        TK.show({ view: 'list', filters: TQ.DEFAULT_FILTERS });
+      } else location.hash = '#tasks';
+      return;
+    }
     clearHash();
     showView(name);
   }
@@ -1001,6 +1034,21 @@
     $('tab-tools').hidden = result === 'no';
     $('tab-tools').dataset.probed = '1'; // for tests: the tab's visibility is final
     if (R.toolsLinkId(location.hash) || location.hash.startsWith('#tool=')) route();
+  }
+
+  // The session object says whether the user may read tasks (`can_read_tasks`, from their grants). When it did not say (null),
+  // one probe of the list route decides instead: 200 shows the tab, 403 hides it, anything else leaves it shown.
+  async function decideTasks(canRead) {
+    let result = canRead === true ? 'yes' : canRead === false ? 'no' : null;
+    if (result === null) {
+      app.tasks.access = 'unknown';
+      result = await TK.probe();
+      if (app.leaving) return;
+    }
+    app.tasks.access = result === 'no' ? 'no' : 'yes';
+    $('tab-tasks').hidden = result === 'no';
+    $('tab-tasks').dataset.probed = '1'; // for tests: the tab's visibility is final
+    if (TQ.parseFragment(location.hash)) route();
   }
 
   // features.delegated_access false hides the "Acting for others" tab; anything else shows it.
@@ -1051,6 +1099,17 @@
         route();
       },
     });
+    app.tasks.canReadRuns = typeof r.body.can_read_agent_runs === 'boolean' ? r.body.can_read_agent_runs : null;
+    TK.init({
+      expired: () => goLogin(true),
+      // A 403 after the probe said yes: the grant is gone; hide the tab as a probe 403 would.
+      denied: () => {
+        app.tasks.access = 'no';
+        $('tab-tasks').hidden = true;
+        route();
+      },
+      canReadRuns: () => app.tasks.canReadRuns,
+    });
     D.init({
       expired: () => goLogin(true),
       toast,
@@ -1085,6 +1144,7 @@
     connect();
     decideDelegated();
     decideTools(r.body.can_read_tools);
+    decideTasks(r.body.can_read_tasks);
     route();
   }
 

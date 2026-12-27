@@ -26,6 +26,37 @@
 - **Logging.** Access logs record method, path (never the query), status and latency in ms; for `/api/events` the line is
   written when the response starts. Bodies, passwords, tokens and arguments are never logged.
 
+## Tasks tab text
+
+Every free-text field of a task was written by someone other than the signed-in user's own browser, so the Tasks tab treats all
+of it as untrusted (`sanitize.js`, `tasks.js`):
+
+| Field | Written by | Shown as |
+|---|---|---|
+| progress (task and child) | the owning capability, or core | text, clamped at 200, labelled "written by the capability, not verified" |
+| `description` | the model or the user (tool arguments); not served for a direct tool call | text in a collapsible block, clamped at 500 |
+| `result_preview` | the capability or tool | text in a collapsible block, clamped at 1,000 |
+| `cancel_reason` (task and child) | core, a user or an operator | text, clamped at 200 |
+| `external_id`, `capability`, `profile` | the capability, an operator or the profile's author | text, clamped at 128 |
+| user, channel instance, conversation reference | an operator or the channel | text, clamped at 128 |
+
+- **Rendering.** Every node is built with `createElement` and `textContent`, never from a markup string; no link or image is
+  built from server text. The one link made from server data is `#task=<id>`, built only from an id that matches the hyphenated
+  UUID form. The page makes no request because of a value it shows.
+- **Replacement.** Before anything is clamped or shown, every control character (U+0000 to U+001F, so tab and carriage return
+  too, U+007F, and U+0080 to U+009F) and each of U+202A to U+202E and U+2066 to U+2069 becomes U+FFFD, one for one. Only
+  the line feed survives, and only inside a collapsible block. A note therefore cannot reorder the status text next to it.
+  Clamping counts characters (code points) after the replacement and never splits a surrogate pair; "Show more" reveals the
+  rest under the same rules.
+- **Withheld text.** A key core leaves out (a direct tool call's description, progress and preview) reads "withheld by core",
+  never empty. `result_content` is removed by the BFF and never reaches the browser.
+- **Markers use two clocks that can disagree.** The overdue marker compares `deadline_at` with the browser's clock, so it is
+  approximate near the deadline and wrong if that clock is. The erased label keys only on `conversation_ref` being
+  `erased:principal`.
+- **Polling bounds.** The admin listener has no concurrency pool of its own, so the page bounds itself: only while the tab is
+  selected and the document is visible, the list reads at most once per 10 s and an open task at most once per 5 s, and after
+  3 failures in a row both fall back to once per 60 s. A hidden tab makes no request.
+
 ## Limits
 
 - **Streams.** KubeClaw allows 64 event streams per coordinator process (4 per principal). The UI opens one per signed-in

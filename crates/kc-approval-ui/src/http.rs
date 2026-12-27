@@ -42,6 +42,11 @@ const ACTIVITY_MAP_JS: &str = include_str!("../ui/activity-map.js");
 const ACTIVITY_JS: &str = include_str!("../ui/activity.js");
 const TOOLS_DIFF_JS: &str = include_str!("../ui/tools-diff.js");
 const TOOLS_JS: &str = include_str!("../ui/tools.js");
+const SANITIZE_JS: &str = include_str!("../ui/sanitize.js");
+const TASKS_FORMAT_JS: &str = include_str!("../ui/tasks-format.js");
+const TASKS_MERGE_JS: &str = include_str!("../ui/tasks-merge.js");
+const POLL_POLICY_JS: &str = include_str!("../ui/poll-policy.js");
+const TASKS_JS: &str = include_str!("../ui/tasks.js");
 const DELEGATED_JS: &str = include_str!("../ui/delegated.js");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 
@@ -247,6 +252,20 @@ pub(crate) fn build(
         .route("/activity.js", get(|| async { asset(JS, ACTIVITY_JS) }))
         .route("/tools-diff.js", get(|| async { asset(JS, TOOLS_DIFF_JS) }))
         .route("/tools.js", get(|| async { asset(JS, TOOLS_JS) }))
+        .route("/sanitize.js", get(|| async { asset(JS, SANITIZE_JS) }))
+        .route(
+            "/tasks-format.js",
+            get(|| async { asset(JS, TASKS_FORMAT_JS) }),
+        )
+        .route(
+            "/tasks-merge.js",
+            get(|| async { asset(JS, TASKS_MERGE_JS) }),
+        )
+        .route(
+            "/poll-policy.js",
+            get(|| async { asset(JS, POLL_POLICY_JS) }),
+        )
+        .route("/tasks.js", get(|| async { asset(JS, TASKS_JS) }))
         .route("/delegated.js", get(|| async { asset(JS, DELEGATED_JS) }))
         .route(
             "/style.css",
@@ -330,6 +349,11 @@ mod tests {
             ("/activity.js", JS),
             ("/tools-diff.js", JS),
             ("/tools.js", JS),
+            ("/sanitize.js", JS),
+            ("/tasks-format.js", JS),
+            ("/tasks-merge.js", JS),
+            ("/poll-policy.js", JS),
+            ("/tasks.js", JS),
             ("/delegated.js", JS),
             ("/style.css", "text/css; charset=utf-8"),
             ("/", "text/html; charset=utf-8"),
@@ -366,7 +390,7 @@ mod tests {
         }
     }
 
-    fn served_js() -> [&'static str; 13] {
+    fn served_js() -> [&'static str; 18] {
         [
             APP_JS,
             LOGIN_JS,
@@ -380,6 +404,11 @@ mod tests {
             ACTIVITY_JS,
             TOOLS_DIFF_JS,
             TOOLS_JS,
+            SANITIZE_JS,
+            TASKS_FORMAT_JS,
+            TASKS_MERGE_JS,
+            POLL_POLICY_JS,
+            TASKS_JS,
             DELEGATED_JS,
         ]
     }
@@ -396,6 +425,11 @@ mod tests {
             ACTIVITY_STATIONS_JS,
             TOOLS_DIFF_JS,
             TOOLS_JS,
+            SANITIZE_JS,
+            TASKS_FORMAT_JS,
+            TASKS_MERGE_JS,
+            POLL_POLICY_JS,
+            TASKS_JS,
             DELEGATED_JS,
         ] {
             let head: String = js.chars().take(400).collect();
@@ -415,6 +449,11 @@ mod tests {
             "/activity.js",
             "/tools-diff.js",
             "/tools.js",
+            "/sanitize.js",
+            "/tasks-format.js",
+            "/tasks-merge.js",
+            "/poll-policy.js",
+            "/tasks.js",
             "/delegated.js",
             "/app.js",
         ];

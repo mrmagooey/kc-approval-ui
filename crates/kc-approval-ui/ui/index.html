@@ -27,6 +27,7 @@
     <button id="tab-history" type="button" role="tab" aria-selected="false" aria-controls="history-view" data-testid="tab-history" tabindex="-1">History</button>
     <button id="tab-activity" type="button" role="tab" aria-selected="false" aria-controls="activity-view" data-testid="tab-activity" tabindex="-1">Activity</button>
     <button id="tab-tools" type="button" role="tab" aria-selected="false" aria-controls="tools-view" data-testid="tab-tools" tabindex="-1" hidden>Tools</button>
+    <button id="tab-tasks" type="button" role="tab" aria-selected="false" aria-controls="tasks-view" data-testid="tab-tasks" tabindex="-1" hidden>Tasks</button>
     <button id="tab-delegated" type="button" role="tab" aria-selected="false" aria-controls="delegated-view" data-testid="tab-delegated" tabindex="-1" hidden>Acting for others <span id="delegated-count" class="count" data-testid="delegated-count" hidden>0</span></button>
   </div>
 
@@ -70,6 +71,12 @@
     <div id="tools-detail-view" data-testid="tools-detail-view" hidden></div>
   </section>
 
+  <section id="tasks-view" role="tabpanel" aria-labelledby="tab-tasks" data-testid="tasks-view" hidden>
+    <p class="note">Background tasks started by capabilities, jobs and agents. This page only reads; nothing here changes a task.</p>
+    <div id="tasks-list-view" data-testid="tasks-list-view"></div>
+    <div id="tasks-detail-view" data-testid="tasks-detail-view" hidden></div>
+  </section>
+
   <section id="delegated-view" role="tabpanel" aria-labelledby="tab-delegated" data-testid="delegated-view" hidden>
     <p class="note">Requests from people who have given you access to act for them. Only people with an access grant from a kubeclaw operator appear here.</p>
     <p id="delegated-notice" class="banner" role="status" aria-live="polite" data-testid="delegated-notice" hidden></p>
@@ -102,6 +109,11 @@
 <script src="/activity.js"></script>
 <script src="/tools-diff.js"></script>
 <script src="/tools.js"></script>
+<script src="/sanitize.js"></script>
+<script src="/tasks-format.js"></script>
+<script src="/tasks-merge.js"></script>
+<script src="/poll-policy.js"></script>
+<script src="/tasks.js"></script>
 <script src="/delegated.js"></script>
 <script src="/app.js"></script>
 </body>

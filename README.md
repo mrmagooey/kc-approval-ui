@@ -5,19 +5,22 @@ their own pending tool calls.
 
 It is a Rust (axum 0.7) backend-for-frontend with an embedded vanilla-JS UI. The backend holds each user's KubeClaw
 session token server-side (page JavaScript never sees it) and proxies the coordinator's user API on the admin listener
-(port 9002). The UI has four tabs:
+(port 9002). The UI has five tabs:
 
 - **Pending / History**: pending approvals arrive live with their full arguments and the assistant's (unverified) stated
   reason; approve or deny with one click; browse resolved approvals.
 - **Activity**: what KubeClaw is doing for you right now, turn by turn, from core's activity hub.
 - **Tools**: view and edit the tool registry (manifests, image digests), authorized by core's `admin:tools` permission.
+- **Tasks**: a read-only list of background tasks (capability tasks, tool jobs, agent runs) and one task's detail with its
+  children, authorized by core's `admin:tasks` permission (and `admin:agent_runs` for the children).
 - **Acting for others**: decide requests of people who granted you delegated access, and see who can see yours.
 
 Any account that KubeClaw's `POST /v1/session` admits can sign in, with a local password or OIDC (authorization code with
 PKCE). A user only ever sees their own approvals; there is no extra allowlist in the UI.
 
 **Requires** kubeclaw-core `main` at [64030176](https://github.com/mrmagooey/kubeclaw/commit/64030176) (API cycle E, the
-unified event-stream protocol) or later; older cores are not supported and there is no compatibility mode. See
+unified event-stream protocol) or later; older cores are not supported and there is no compatibility mode. The Tasks tab
+also needs a core whose `GET /admin/tasks` takes the `capability` and `source` filters. See
 [docs/browser-api.md](docs/browser-api.md#backend-compatibility).
 
 ## Quick start
@@ -90,7 +93,7 @@ real KubeClaw e2e cluster (`deploy/e2e-cluster/smoke.sh`, `npm run twoui`) mutat
 ## Documentation
 
 - [docs/deployment.md](docs/deployment.md): KubeClaw prerequisites, image, kustomize base, NetworkPolicy, Ingress, mounts.
-- [docs/features.md](docs/features.md): sign-in, the Pending, Activity, Tools and Acting for others tabs in detail.
+- [docs/features.md](docs/features.md): sign-in, the Pending, Activity, Tools, Tasks and Acting for others tabs in detail.
 - [docs/security.md](docs/security.md): security notes, limits (streams, sessions, bodies) and auditing.
 - [docs/browser-api.md](docs/browser-api.md): the browser-facing `/api/*` routes and backend compatibility.
 - [docs/testing.md](docs/testing.md): all test suites, including the real-cluster smoke and two-UI tests.
