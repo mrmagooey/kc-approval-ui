@@ -498,6 +498,8 @@ pub struct Inner {
     pub tools_warnings: Option<Vec<serde_json::Value>>,
     /// The background task admin routes' rows, children and request bookkeeping.
     pub tasks: crate::tasks::TasksState,
+    /// The notice grant routes' rows, API keys and request counters.
+    pub notice_grants: crate::notice_grants::NoticeGrantsState,
 }
 
 pub struct Shared {
@@ -562,6 +564,7 @@ impl Shared {
                 tools_get_delay: Duration::ZERO,
                 tools_warnings: None,
                 tasks: Default::default(),
+                notice_grants: Default::default(),
             }),
             events: broadcast::channel(EVENT_CAPACITY).0,
             activity_events: broadcast::channel(EVENT_CAPACITY).0,

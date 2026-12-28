@@ -1,5 +1,5 @@
 //! `kca-fake`: a contract-faithful fake of kubeclaw's coordinator admin API (`/v1/session` (login, describe, logout),
-//! `/v1/approvals*`, `/v1/activity*`, `/admin/registry/tools*`, `/admin/tasks*`, `/v1/delegated/*`, `/v1/access-grants`) and of an OIDC IdP, plus a JSON control surface for tests.
+//! `/v1/approvals*`, `/v1/activity*`, `/admin/registry/tools*`, `/admin/tasks*`, `/v1/notice-grants*`, `/v1/delegated/*`, `/v1/access-grants`) and of an OIDC IdP, plus a JSON control surface for tests.
 //!
 //! Three listeners on ephemeral ports: `admin_url` (the coordinator), `idp_url` (the IdP) and `control`
 //! (`/control/*`, never part of the product surface).
@@ -11,6 +11,7 @@ mod control;
 mod delegated;
 mod idp;
 mod json;
+mod notice_grants;
 mod state;
 mod tasks;
 mod tools;

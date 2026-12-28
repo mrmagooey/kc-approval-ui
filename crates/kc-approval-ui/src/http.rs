@@ -20,7 +20,7 @@ use crate::hub::{HubConfig, Hubs};
 use crate::limiter::{LoginLimiter, OidcStartLimiter};
 use crate::session::{Sessions, SESSION_TTL, SWEEP_INTERVAL};
 use crate::upstream::Upstream;
-use crate::{activity, api, delegated, tasks, tools};
+use crate::{activity, api, delegated, notice_grants, tasks, tools};
 
 pub const BODY_LIMIT: usize = 16 * 1024;
 /// The body limit of the tools registry write routes (a manifest may carry a large schema).
@@ -205,7 +205,8 @@ pub fn router_with_timeout(state: AppState, limit: Duration) -> Router {
             .merge(activity::routes())
             .merge(delegated::routes())
             .merge(tools::read_routes())
-            .merge(tasks::read_routes()),
+            .merge(tasks::read_routes())
+            .merge(notice_grants::routes()),
         tools::write_routes(),
         limit,
     )
