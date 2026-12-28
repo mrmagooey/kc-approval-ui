@@ -522,6 +522,15 @@ case "$tcode" in
   *) die "GET /admin/tasks?capability= with the admin token answered $tcode, want 200, 404 or 400 unknown_parameter" ;;
 esac
 
+# ---- 11d. the Notices tab: the signed-in user lists their own notice grants (read only; an older core without the routes is skipped)
+jar_notices="$WORK/jar-notices"; ui_login "$ADMIN" "$ADMIN_PW" "$jar_notices"; ncode="$(ui_call "$jar_notices" GET /api/notice-grants)"
+case "$ncode" in
+  200) [ "$(jfield "$WORK/out.json" 'Array.isArray(o.items)')" = true ] || die "notices: the answer has no items array: $(head -c 300 "$WORK/out.json")"; log "PASS notices: $ADMIN lists notice grants through the UI (200, items array)" ;;
+  404|405) log "SKIP notices: core does not serve /v1/notice-grants (an older image)" ;;
+  *) die "notices: GET /api/notice-grants as $ADMIN answered HTTP $ncode, want 200 (body: $(head -c 300 "$WORK/out.json" 2>/dev/null))" ;;
+esac
+ui_call "$jar_notices" POST /auth/logout >/dev/null
+
 # ---- 12. logout revoked the UI's session upstream ------------------------------------------------------------------------
 # First the check itself: the token the UI held must now get 401. Then a control: a fresh direct login (POST /v1/session,
 # structured_approvals.rs:236-248) must be accepted by /v1/approvals, so the 401 means revocation, not a broken endpoint or user.

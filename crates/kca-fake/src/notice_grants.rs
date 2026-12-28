@@ -61,6 +61,8 @@ pub struct NoticeGrantsState {
     last_body_len: u64,
     /// `(remaining, status)` of the delete failures to deliver.
     fault: (usize, u16),
+    /// `(remaining, status)` of the list failures to deliver.
+    list_fault: (usize, u16),
 }
 
 fn rfc3339(t: DateTime<Utc>) -> String {
@@ -145,12 +147,21 @@ fn decode_cursor(c: &str) -> Option<String> {
 
 pub async fn list(State(s): S, headers: HeaderMap, uri: Uri) -> Response {
     let mut g = s.lock();
-    let user = match caller(&g, &headers) {
+    list_now(&mut g, &headers, &uri)
+}
+
+fn list_now(g: &mut Inner, headers: &HeaderMap, uri: &Uri) -> Response {
+    let user = match caller(g, headers) {
         Ok(u) => u,
         Err(r) => return r,
     };
     g.notice_grants.list += 1;
-    note_request(&mut g, &headers, &uri);
+    note_request(g, headers, uri);
+    let f = &mut g.notice_grants.list_fault;
+    if f.0 > 0 {
+        f.0 -= 1;
+        return injected(f.1);
+    }
     let q = match strict_query(uri.query(), &["limit", "cursor"]) {
         Ok(q) => q,
         Err(r) => return r,
@@ -354,12 +365,19 @@ pub async fn stats(State(s): S) -> Response {
 pub struct Fail {
     n: usize,
     status: u16,
+    /// `"delete"` (the default, both deletes) or `"list"`.
+    route: Option<String>,
 }
 
 pub async fn set_fail(State(s): S, Json(b): Json<Fail>) -> Response {
     if !(400..=599).contains(&b.status) {
         return control_fail(StatusCode::BAD_REQUEST, "status must be 400..=599");
     }
-    s.lock().notice_grants.fault = (b.n, b.status);
+    let mut g = s.lock();
+    match b.route.as_deref() {
+        None | Some("delete") => g.notice_grants.fault = (b.n, b.status),
+        Some("list") => g.notice_grants.list_fault = (b.n, b.status),
+        Some(_) => return control_fail(StatusCode::BAD_REQUEST, "route must be delete or list"),
+    }
     Json(json!({})).into_response()
 }

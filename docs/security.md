@@ -57,6 +57,27 @@ of it as untrusted (`sanitize.js`, `tasks.js`):
   selected and the document is visible, the list reads at most once per 10 s and an open task at most once per 5 s, and after
   3 failures in a row both fall back to once per 60 s. A hidden tab makes no request.
 
+## Notices tab text
+
+The Notices tab shows three strings it did not write, so it treats them as untrusted (`sanitize.js`, `notices-format.js`,
+`notices.js`):
+
+| Field | Written by | Shown as |
+|---|---|---|
+| `capability` | the operator who installed the capability | text, clamped at 128 |
+| `channel_instance` | the channel adapter | text, clamped at 128 |
+| `conversation_ref` | the channel adapter (it can be a phone number) | text, clamped at 128 |
+
+- **Rendering.** Every node is built with `createElement` and `textContent`; no link, image or `title` is built from server
+  text, and the only tooltip is the UTC form of a date the page computed itself. "Show more" is not offered: a longer string is
+  cut at 128 characters and ends with an ellipsis. Control and bidirectional characters become U+FFFD before the cut, as on the
+  Tasks tab.
+- **Requests.** The page makes no request because of a value it shows, except that "Turn off" on a row sends that row's own
+  capability name, percent-encoded, to the delete route; the BFF lower-cases it (ASCII only) and refuses anything that is not
+  a capability name before any request to core. A name that fails the same check in the page leaves the button disabled.
+- **What a delete reveals.** Both deletes answer `204` with and without a row, so the page learns nothing about capabilities or
+  grants it did not already list.
+
 ## Limits
 
 - **Streams.** KubeClaw allows 64 event streams per coordinator process (4 per principal). The UI opens one per signed-in

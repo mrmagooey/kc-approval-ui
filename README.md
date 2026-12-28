@@ -5,7 +5,7 @@ their own pending tool calls.
 
 It is a Rust (axum 0.7) backend-for-frontend with an embedded vanilla-JS UI. The backend holds each user's KubeClaw
 session token server-side (page JavaScript never sees it) and proxies the coordinator's user API on the admin listener
-(port 9002). The UI has five tabs:
+(port 9002). The UI has six tabs:
 
 - **Pending / History**: pending approvals arrive live with their full arguments and the assistant's (unverified) stated
   reason; approve or deny with one click; browse resolved approvals.
@@ -13,6 +13,8 @@ session token server-side (page JavaScript never sees it) and proxies the coordi
 - **Tools**: view and edit the tool registry (manifests, image digests), authorized by core's `admin:tools` permission.
 - **Tasks**: a read-only list of background tasks (capability tasks, tool jobs, agent runs) and one task's detail with its
   children, authorized by core's `admin:tasks` permission (and `admin:agent_runs` for the children).
+- **Notices**: the capabilities you allowed to message you (granted in a chat with `/notices on <capability>`), where their
+  notices arrive and when the permission ends, with a way to turn one or all of them off. Every signed-in user sees their own.
 - **Acting for others**: decide requests of people who granted you delegated access, and see who can see yours.
 
 Any account that KubeClaw's `POST /v1/session` admits can sign in, with a local password or OIDC (authorization code with

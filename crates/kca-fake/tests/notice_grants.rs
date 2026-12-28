@@ -372,6 +372,32 @@ async fn an_injected_failure_hits_the_next_deletes_and_recovers() {
 }
 
 #[tokio::test]
+async fn a_list_failure_is_queued_per_route() {
+    let (f, t) = start().await;
+    seed(&f, "u", vec![grant("a", FUTURE)]).await;
+    ctl(
+        &f,
+        "notice_grants_fail",
+        json!({"n": 1, "status": 404, "route": "list"}),
+    )
+    .await;
+    assert_eq!(
+        del(&f, &t, "/v1/notice-grants/a").await.0,
+        204,
+        "deletes are not hit"
+    );
+    assert_eq!(get(&f, &t, "/v1/notice-grants").await.0, 404);
+    assert_eq!(get(&f, &t, "/v1/notice-grants").await.0, 200);
+    let (st, _) = ctl_raw(
+        &f,
+        "notice_grants_fail",
+        json!({"n": 1, "status": 500, "route": "nope"}),
+    )
+    .await;
+    assert_eq!(st, 400);
+}
+
+#[tokio::test]
 async fn stats_count_authenticated_requests_and_the_last_deletion() {
     let (f, t) = start().await;
     get(&f, &t, "/v1/notice-grants").await;

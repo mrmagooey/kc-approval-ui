@@ -47,6 +47,8 @@ const TASKS_FORMAT_JS: &str = include_str!("../ui/tasks-format.js");
 const TASKS_MERGE_JS: &str = include_str!("../ui/tasks-merge.js");
 const POLL_POLICY_JS: &str = include_str!("../ui/poll-policy.js");
 const TASKS_JS: &str = include_str!("../ui/tasks.js");
+const NOTICES_FORMAT_JS: &str = include_str!("../ui/notices-format.js");
+const NOTICES_JS: &str = include_str!("../ui/notices.js");
 const DELEGATED_JS: &str = include_str!("../ui/delegated.js");
 const STYLE_CSS: &str = include_str!("../ui/style.css");
 
@@ -269,6 +271,11 @@ pub(crate) fn build(
         .route("/tasks.js", get(|| async { asset(JS, TASKS_JS) }))
         .route("/delegated.js", get(|| async { asset(JS, DELEGATED_JS) }))
         .route(
+            "/notices-format.js",
+            get(|| async { asset(JS, NOTICES_FORMAT_JS) }),
+        )
+        .route("/notices.js", get(|| async { asset(JS, NOTICES_JS) }))
+        .route(
             "/style.css",
             get(|| async { asset("text/css; charset=utf-8", STYLE_CSS) }),
         )
@@ -356,6 +363,8 @@ mod tests {
             ("/poll-policy.js", JS),
             ("/tasks.js", JS),
             ("/delegated.js", JS),
+            ("/notices-format.js", JS),
+            ("/notices.js", JS),
             ("/style.css", "text/css; charset=utf-8"),
             ("/", "text/html; charset=utf-8"),
             ("/login", "text/html; charset=utf-8"),
@@ -456,6 +465,8 @@ mod tests {
             "/poll-policy.js",
             "/tasks.js",
             "/delegated.js",
+            "/notices-format.js",
+            "/notices.js",
             "/app.js",
         ];
         let mut at = INDEX_HTML.find("src=\"/render.js\"").expect("render.js");

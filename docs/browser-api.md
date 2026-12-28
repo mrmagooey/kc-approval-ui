@@ -40,6 +40,18 @@ so a `403` (a missing grant, including the tree's second grant) and a `400 unkno
 any depth: the page never shows it. `GET /api/me` adds `can_read_tasks` and `can_read_agent_runs` (booleans from the session
 object's permissions, `null` when it carried none; the page then probes `GET /api/tasks?limit=1`).
 
+The Notices tab reads and turns off the signed-in user's own capability notices through `GET /api/notice-grants`,
+`DELETE /api/notice-grants/:capability` and `DELETE /api/notice-grants`, with the user's session (core answers for that user
+only). No query and no body is forwarded. The list is core's page, `{items, next_cursor}`, each item with exactly `capability`,
+`channel_instance`, `conversation_ref`, `created_at` and `expires_at`; the page reads the first page. The capability segment is
+lower-cased (ASCII only) and checked in the BFF (non-empty parts of lowercase letters and digits joined by single underscores,
+at most 61 bytes): anything else is the BFF's own `400 invalid_capability` with `field: capability`, before any request to core,
+and core refuses the word `all` with the same code. Both deletes answer `204` with no body and no `Content-Type` whether or not a
+row existed (an expired row is removed too); any other success status from core is a `502`. Both are `DELETE`, so the
+same-origin check applies to them. Core's errors pass through the usual whitelist (`{code, message, field?}`), a `401` ends the
+session, and a core that does not serve the routes answers `404` or `405`, which the page shows as an upgrade message.
+`GET /api/me` has no new flag: every signed-in user has a Notices tab.
+
 ## Backend compatibility
 
 **Required backend since API cycle E (kubeclaw-core main 64030176 or later): every event stream speaks one protocol and two paths and some event names were renamed, with no alias.** The BFF consumes core's `GET /v1/approval-events` (was `/v1/approvals/events`) and `GET /v1/delegated/approval-events` (was `/v1/delegated/approvals/events`), and the activity stream's `approval.created` (was `approval.pending`) and `turn.dropped` (was `dropped`); a core from before cycle E answers 404 on the new paths and live updates stay unavailable. The protocol (core's `docs/ADMIN-API.md` "Streams") and what the UI does with it: the first frame of a fresh stream is `snapshot`; every data frame carries `id: <epoch>-<seq>`, and a browser that reconnects sends it back as `Last-Event-ID`, so a dropped connection resumes with exactly the events it missed; when the server cannot resume (or a client fell behind) it sends `reset {"reason": "lagged"|"unknown_id"|"expired"|"restart"}` (no id) followed by a fresh `snapshot` on the same stream, which the page applies as a replacement of its list (no re-list request, no new connection); `session_expired {}` precedes the close of a stream whose credential ended and sends the user to sign in; a stream at its cap answers `429 too_many_streams` with `Retry-After`.

@@ -348,3 +348,10 @@ a.tool-name { color: var(--accent); }
 @media (max-width: 640px) {
   .task-table { display: block; overflow-x: auto; }
 }
+
+/* The Notices tab (the table classes are the Tasks tab's) */
+#notices-body h2 { margin: 0 0 8px; font-size: 1.15rem; }
+#notices-body .task-filters { align-items: center; }
+#notices-body .banner { margin: 0 0 8px; border: 1px solid var(--border); }
+#notices-body time { white-space: nowrap; }
+#notices-body td > div { overflow-wrap: anywhere; }
