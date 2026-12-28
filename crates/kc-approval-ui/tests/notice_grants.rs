@@ -522,6 +522,14 @@ async fn bodies_and_capability_names_are_not_logged() {
         assert!(!logs.contains(canary), "{canary} reached the logs");
     }
     // The deleted name is in the path, which the access log records, and nowhere else.
+    let access_prefix = format!(
+        " INFO kc_approval_ui::http: request method=DELETE path=/api/notice-grants/{DELETED_CAP} status="
+    );
+    assert!(
+        logs.lines()
+            .any(|l| l.contains(DELETED_CAP) && l.contains(&access_prefix)),
+        "the access log line for the deleted name was captured"
+    );
     for line in logs.lines().filter(|l| l.contains(DELETED_CAP)) {
         assert!(
             line.contains(&format!(

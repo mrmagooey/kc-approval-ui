@@ -133,7 +133,7 @@ signed-in user and `GET /api/me` has no flag for it. It cannot turn a notice on:
   (the channel instance, then the conversation reference, as given), Granted, Expires and the action. Dates show the local
   date and time with the UTC value in the tooltip; an expiry within 7 days carries a "soon" marker. A permission ends 90 days
   after it was granted or renewed, silently.
-- **Turn off.** "Turn off" on a row replaces the button with "Turn off notices from <capability>?", Confirm and Cancel, in the
+- **Turn off.** "Turn off" on a row replaces the button with "Turn off notices from `<capability>`?", Confirm and Cancel, in the
   page (never `window.confirm`). Confirm sends one delete, with the buttons disabled while it runs, and on success the list
   is read again and the page says "Notices turned off. A message already on its way can still arrive." "Turn all off" is
   shown only with at least one row and asks "Turn off every notice?" the same way. A delete answers `204` whether or not the

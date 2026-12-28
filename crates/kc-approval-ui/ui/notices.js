@@ -227,6 +227,8 @@
     st.busy = false;
     st.pending = null;
     if (r.status === 204) {
+      // The delete is done: drop what it removed from what is shown now, so a failed re-read cannot leave the row on screen.
+      st.rows = what.all ? [] : st.rows.filter((x) => x.capability !== what.cap);
       setStatus(COPY.done, 'done');
       await load();
       return;

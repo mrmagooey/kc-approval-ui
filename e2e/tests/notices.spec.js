@@ -185,6 +185,25 @@ test('a failed delete keeps the row and shows the error', async ({ page, stack }
   await expect(T(page, 'notices-status')).toContainText('Notices turned off.');
 });
 
+test('a failed re-read after a delete still drops the deleted rows', async ({ page, stack }) => {
+  await signIn(page, stack);
+  await seed(stack, 'alice', [grant('alpha'), grant('bravo')]);
+  await openNotices(page);
+  await expect(rows(page)).toHaveCount(2);
+  await stack.control('/control/notice_grants_fail', { route: 'list', n: 1, status: 500 });
+  await rows(page).nth(0).getByTestId('notice-turn-off').click();
+  await T(page, 'notice-confirm').click();
+  await expect(T(page, 'notices-status')).toHaveText('Could not load notices.');
+  await expect(rows(page)).toHaveCount(1);
+  expect(await caps(page)).toEqual(['bravo']);
+  // Turn all off: the same failure leaves no row either.
+  await stack.control('/control/notice_grants_fail', { route: 'list', n: 1, status: 500 });
+  await T(page, 'notice-turn-all-off').click();
+  await T(page, 'notice-confirm').click();
+  await expect(T(page, 'notices-status')).toHaveText('Could not load notices.');
+  await expect(rows(page)).toHaveCount(0);
+});
+
 test('an older core shows the upgrade text', async ({ page, stack }) => {
   await signIn(page, stack);
   await seed(stack, 'alice', [grant('alpha')]);
