@@ -236,7 +236,14 @@ async fn rows_belong_to_their_owner() {
 async fn a_bad_capability_name_is_400_and_touches_nothing() {
     let (f, t) = start().await;
     seed(&f, "u", vec![grant("a", FUTURE), grant("all_2", FUTURE)]).await;
-    for seg in ["all", "ALL", "__x", &"a".repeat(62), "x.y"] {
+    for seg in [
+        "all",
+        "ALL",
+        "__x",
+        &"a".repeat(62),
+        "x.y",
+        "scanner%E2%84%AA",
+    ] {
         let (st, v) = del(&f, &t, &format!("/v1/notice-grants/{seg}")).await;
         assert_eq!(
             (st, v["code"].as_str(), v["field"].as_str()),

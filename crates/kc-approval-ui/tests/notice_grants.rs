@@ -149,6 +149,8 @@ async fn the_capability_is_lowercased_and_validated_without_an_upstream_call() {
         "x.y",
         "x%2fy",
         "caf%C3%A9",
+        "scanner%E2%84%AA",
+        "%E2%84%AA",
         "_x",
         "x_",
     ] {
@@ -161,6 +163,10 @@ async fn the_capability_is_lowercased_and_validated_without_an_upstream_call() {
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["code"], "invalid_capability", "{seg}");
         assert_eq!(v["field"], "capability", "{seg}");
+        assert_eq!(
+            v["message"], "`capability` is not a capability name",
+            "{seg}"
+        );
     }
     assert_eq!(
         stats(&e).await["delete_one"],
@@ -518,7 +524,9 @@ async fn bodies_and_capability_names_are_not_logged() {
     // The deleted name is in the path, which the access log records, and nowhere else.
     for line in logs.lines().filter(|l| l.contains(DELETED_CAP)) {
         assert!(
-            line.contains("request") && line.contains("path="),
+            line.contains(&format!(
+                " INFO kc_approval_ui::http: request method=DELETE path=/api/notice-grants/{DELETED_CAP} status="
+            )),
             "only the access log carries the name: {line}"
         );
     }

@@ -216,7 +216,7 @@ pub async fn delete_one(
     };
     g.notice_grants.delete_one += 1;
     note_request(&mut g, &headers, &uri);
-    let capability = raw.to_lowercase();
+    let capability = raw.to_ascii_lowercase();
     if capability == "all" || !valid_capability_name(&capability) {
         return bad(
             "invalid_capability",

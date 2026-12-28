@@ -31,7 +31,7 @@ fn bad_capability() -> ApiError {
     let mut e = ApiError::new(
         StatusCode::BAD_REQUEST,
         "invalid_capability",
-        "capability is not a capability name",
+        "`capability` is not a capability name",
     );
     e.field = Some("capability".into());
     e
@@ -52,7 +52,7 @@ fn valid_capability(s: &str) -> bool {
 
 /// The decoded path segment, lower-cased and checked. `all` passes: core refuses it.
 fn capability_segment(raw: &str) -> Result<String, ApiError> {
-    let lower = raw.to_lowercase();
+    let lower = raw.to_ascii_lowercase();
     if valid_capability(&lower) {
         Ok(lower)
     } else {
@@ -132,6 +132,8 @@ mod tests {
             "x%2fy".into(),
             "x/y".into(),
             "caf\u{e9}".into(),
+            "scanner\u{212a}".into(),
+            "\u{212a}".into(),
         ];
         for b in bad {
             assert_eq!(
