@@ -18,7 +18,15 @@ covered by `crates/kc-approval-ui/tests/tools.rs`. The Tasks tab's fake routes a
 `cargo test -p kca-fake --test tasks`), the BFF's routes by `crates/kc-approval-ui/tests/tasks.rs`, the pure page modules
 (`sanitize.js`, `tasks-format.js`, `tasks-merge.js` with the query and fragment helpers, `poll-policy.js`) by the Node unit
 tests of the same names, and the page by `e2e/tests/tasks.spec.js` (the hostile-text, clamp, polling, back-off, hidden-tab,
-tree and grant cases, with Playwright's clock standing in for the 10 s and 5 s timers). The Playwright `baseURL` must equal `KCA_PUBLIC_ORIGIN` exactly.
+tree and grant cases, with Playwright's clock standing in for the 10 s and 5 s timers). The Notices tab's fake routes and controls (`notice_grants_seed`, `notice_grants_stats`, `notice_grants_fail`,
+`notice_grants_mint_key`) are in `crates/kca-fake/src/notice_grants.rs` (the contract tests are `cargo test -p kca-fake --test
+notice_grants`), the BFF's routes are covered by `crates/kc-approval-ui/tests/notice_grants.rs` (list pass-through, the `204`,
+the capability check without an upstream call, the same-origin check on both deletes, no query or body forwarded, the error
+whitelist, a `401`, an older core's `404` and `405`, and that bodies and capability names are not logged), the pure page
+module by `e2e/unit/notices-format.test.js`, and the page by `e2e/tests/notices.spec.js` (the order, expired rows, the
+"soon" marker, the empty state, cancel sending nothing, one and all deletes, a failed delete, the upgrade text, a double click,
+a late list answer after a delete, hostile text, two users on one stack, the `#notices` fragment through sign-in and a `401`;
+CSP violations, console errors, page errors and dialogs are asserted empty after each test). The Playwright `baseURL` must equal `KCA_PUBLIC_ORIGIN` exactly.
 
 ## Real-cluster smoke
 

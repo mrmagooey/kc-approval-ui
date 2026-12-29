@@ -10,6 +10,7 @@
   const TK = window.KCATasks;
   const TQ = window.KCATasksQuery;
   const D = window.KCADelegated;
+  const N = window.KCANotices;
   const $ = (id) => document.getElementById(id);
 
   const WAIT_202_MS = 30000;
@@ -57,6 +58,7 @@
     A.hide();
     T.hide();
     TK.hide();
+    N.hide();
     D.hide();
     // Signing out ends the stream too; that is not an expiry.
     // Keep a deep link across the sign-in. (login.js restores it; its regex must stay in sync with R.deepLinkId.)
@@ -66,23 +68,25 @@
     const tk = TQ.parseFragment(location.hash);
     const keep = R.delegatedLink(location.hash)
       ? '#delegated'
-      : link
-        ? '#approval=' + link
-        : act
-          ? act.view === 'list'
-            ? '#activity'
-            : '#turn=' + act.id
-          : tl
-            ? tl.view === 'list'
-              ? '#tools'
-              : '#tool=' + tl.name
-            : tk
-              ? tk.view === 'list'
-                ? '#tasks'
-                : tk.id
-                  ? '#task=' + tk.id
-                  : null
-              : null;
+      : R.noticesLink(location.hash)
+        ? '#notices'
+        : link
+          ? '#approval=' + link
+          : act
+            ? act.view === 'list'
+              ? '#activity'
+              : '#turn=' + act.id
+            : tl
+              ? tl.view === 'list'
+                ? '#tools'
+                : '#tool=' + tl.name
+              : tk
+                ? tk.view === 'list'
+                  ? '#tasks'
+                  : tk.id
+                    ? '#task=' + tk.id
+                    : null
+                : null;
     if (keep) {
       try {
         sessionStorage.setItem('kca.deeplink', keep);
@@ -893,7 +897,7 @@
     return li;
   }
 
-  const VIEWS = ['pending', 'history', 'activity', 'tools', 'tasks', 'delegated'];
+  const VIEWS = ['pending', 'history', 'activity', 'tools', 'tasks', 'notices', 'delegated'];
 
   // The tabs a keyboard user can reach: the Tools and Tasks tabs are skipped while they are hidden.
   const visibleViews = () => VIEWS.filter((v) => !$('tab-' + v).hidden);
@@ -909,6 +913,7 @@
     if (was === 'activity' && name !== 'activity') A.hide();
     if (was === 'tools' && name !== 'tools') T.hide();
     if (was === 'tasks' && name !== 'tasks') TK.hide();
+    if (was === 'notices' && name !== 'notices') N.hide();
     if (was === 'delegated' && name !== 'delegated') D.hide();
     if (name === 'history') loadHistory(true);
   }
@@ -939,6 +944,12 @@
       setLinkNotice('');
       showView('delegated');
       D.show();
+      return;
+    }
+    if (R.noticesLink(hash)) {
+      setLinkNotice('');
+      showView('notices');
+      N.show();
       return;
     }
     const tl = R.toolsLinkId(hash) || (hash.startsWith('#tool=') ? { view: 'tool', name: null } : null);
@@ -975,7 +986,7 @@
       return;
     }
     // No route: leaving the Activity or Tools tab by the back button shows Pending again.
-    if (app.view === 'activity' || app.view === 'tools' || app.view === 'tasks' || app.view === 'delegated') showView('pending');
+    if (app.view === 'activity' || app.view === 'tools' || app.view === 'tasks' || app.view === 'notices' || app.view === 'delegated') showView('pending');
     // A hash that is not a link (any more) also drops a fetch still in flight for the previous approval link.
     if (app.ready) handleDeepLink();
   }
@@ -1001,6 +1012,13 @@
         showView('delegated');
         D.show();
       } else location.hash = '#delegated';
+      return;
+    }
+    if (name === 'notices') {
+      if (location.hash === '#notices') {
+        showView('notices');
+        N.show();
+      } else location.hash = '#notices';
       return;
     }
     if (name === 'tools') {
@@ -1110,6 +1128,7 @@
       },
       canReadRuns: () => app.tasks.canReadRuns,
     });
+    N.init({ expired: () => goLogin(true) });
     D.init({
       expired: () => goLogin(true),
       toast,

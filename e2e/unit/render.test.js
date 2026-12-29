@@ -484,8 +484,8 @@ test('login.js and render.js agree on the deep link regex', () => {
   assert.ok(rsrc.includes('/^#turn=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/'));
   assert.ok(rsrc.includes("hash === '#activity'"));
   assert.ok(src.includes('approval=[A-Za-z0-9_-]{1,128}') && src.includes('|activity|turn=') && src.includes('{8}-') && src.includes('{12}'));
-  assert.ok(src.includes('|tools|tool=[a-z0-9_]{1,64}|tasks|task=') && src.includes('|delegated)'));
-  assert.ok(rsrc.includes("hash === '#delegated'"));
+  assert.ok(src.includes('|tools|tool=[a-z0-9_]{1,64}|tasks|task=') && src.includes('|delegated|notices)$'));
+  assert.ok(rsrc.includes("hash === '#delegated'") && rsrc.includes("hash === '#notices'"));
   assert.ok(rsrc.includes("hash === '#tools'") && rsrc.includes('/^#tool=([a-z0-9_]{1,64})$/'));
   const corpus = [
     '#approval=abc-123_X', '#approval=' + 'a'.repeat(128), '#approval=' + 'a'.repeat(129), '#approval=', '#approval=a/b', '#approval=a b',
@@ -496,6 +496,7 @@ test('login.js and render.js agree on the deep link regex', () => {
     '#tools', '#tool=a', '#tool=x_1', '#tool=' + 'a'.repeat(64), '#tool=', '#tool=A', '#tool=a-b', '#tool=' + 'a'.repeat(65), '#tools ',
     '#tools#tools', '#tool=a#tool=b', '#tool=a\n', '#tools=1', 'tools',
     '#delegated', '#Delegated', '#delegated ', '#delegated\n', '#delegated#delegated', '#delegated=1', 'delegated', '#delegate',
+    '#notices', '#Notices', '#notices ', '#notices\n', '#notices#notices', '#notices=1', 'notices', '#notice',
     '#tasks', '#tasks ', '#tasks\n', '#Tasks', '#tasks#tasks', '#task=' + UUID, '#task=' + UUID.toUpperCase(), '#task=' + UUID + '0', '#task=', '#task=../x',
     '#task=' + UUID + '\n', '#task=' + UUID.replace(/-/g, ''), 'tasks', 'task=' + UUID,
   ];
@@ -508,7 +509,7 @@ test('login.js and render.js agree on the deep link regex', () => {
   for (const v of corpus) {
     assert.equal(
       re.test(v),
-      R.deepLinkId(v) !== null || R.activityLinkId(v) !== null || R.toolsLinkId(v) !== null || R.delegatedLink(v) || tasksLink(v),
+      R.deepLinkId(v) !== null || R.activityLinkId(v) !== null || R.toolsLinkId(v) !== null || R.delegatedLink(v) || R.noticesLink(v) || tasksLink(v),
       JSON.stringify(v),
     );
   }

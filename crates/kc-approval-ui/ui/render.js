@@ -569,6 +569,11 @@
     return hash === '#delegated';
   }
 
+  // The notices page: `#notices`.
+  function noticesLink(hash) {
+    return hash === '#notices';
+  }
+
   // The approval id of a `#approval=<id>` fragment, or null. Only [A-Za-z0-9_-]{1,128} is accepted.
   // login.js repeats these fragments as one regex with `#activity`, `#turn=<uuid>`, `#tools` and `#tool=<name>` (login.html loads only login.js):
   // keep them in sync; a unit test checks it.
@@ -615,6 +620,7 @@
     FORMER_USER,
     scopesFor,
     delegatedLink,
+    noticesLink,
     resolutionText,
     deepLinkId,
     activityLinkId,

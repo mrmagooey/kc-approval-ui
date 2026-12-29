@@ -57,6 +57,10 @@
 //! | `GET /control/tasks_stats` | | `{list, get, tree}`, each `{requests, last_query, last_query_pairs}`: requests that passed the grant checks (the tree: after the id parse and the second grant; counted whether or not the query then fails validation), the keys of the last query, and its `[key, value]` pairs |
 //! | `POST /control/tasks_delay` | `{route: "list"\|"get"\|"tree"\|"all", ms, n?}`: the next `n` (default 1) requests to the route sleep `ms` after the grant checks | `{}` |
 //! | `POST /control/tasks_fail` | `{route, n, status}`: the next `n` requests to the route answer `status` (400..=599, body `{code: "injected", message}`) after the grant checks; `n: 0` clears | `{}` |
+//! | `POST /control/notice_grants_mint_key` | `{user, approvals}`: an API key (`kcak_` token) for that user, usable only on `/v1/notice-grants*`; without `approvals` those routes answer it `403 approvals_key_required`; 404 unknown user | `{token}` |
+//! | `POST /control/notice_grants_seed` | `{user, grants: [{capability, channel_instance, conversation_ref, created_at?, expires_at}]}`: stores each grant for the user (replacing one of the same capability); `expires_at` may be in the past, strings are stored verbatim; a bad capability name (`all` too) or time is 400 and nothing is stored, 404 unknown user | `{}` |
+//! | `GET /control/notice_grants_stats` | | `{list, delete_one, delete_all, last_deleted, last_query, last_body_len}`: requests that passed authentication, the last capability a single delete removed (lower-cased), and the raw query string and announced body length of the last such request |
+//! | `POST /control/notice_grants_fail` | `{n, status, route?: "delete"\|"list"}`: the next `n` requests to the route (default `delete`: both deletes) answer `status` (400..=599, body `{code: "injected", message}`) after authentication; `n: 0` clears | `{}` |
 //! | `POST /control/activity_create_turn` | `{owner: username\|null, kind?, conversation_kind?: "direct"\|"group"\|"unknown" (default unknown), channel_instance?, conversation_ref?, conversation_id?: uuid, parent_turn_id?, run?: {id, profile, mode}, level?: "status"\|"detail", window?, model?}`: opens an activity turn (running) and publishes `turn.started`, which carries the summary as it was at creation (the GET and snapshot summaries stay current); `owner: null` makes an unowned turn only a granted user (`activity_set_level`) can see; `level` is the owner's level (default detail), `window` is `context_window_tokens` (default 200000), `conversation_id` defaults to a fresh UUID | `{turn_id}` |
 //! | `POST /control/activity_publish` | `{turn_id, event: {kind, run_id?, ...fields}, raw_data?}`: stores (a `run.started` is tagged with its own `run.id` as `run_id`, like core; give `run.ended` its run's id as `run_id`) and broadcasts an event; the fake adds `id` (`<epoch>-<seq>`), `turn_id`, `at` and updates the summary (`model.finished` adds `model_calls`/tokens/`last_input_tokens`, `tool.started`/`tool.finished` move `open_tools`, `approval.created`/`approval.resolved` move `pending_approvals`). On an ended turn only `task.settled`, `approval.resolved` and `tool.finished` for a still-open call are accepted (core erratum E8); every other kind is dropped with 409. `raw_data` (test-only) is sent as the SSE `data:` instead of the JSON, to exercise non-JSON relay; 404 unknown turn, 400 bad event | `{id}` |
 //! | `POST /control/activity_end_turn` | `{turn_id, outcome}`: outcome one of completed, failed, refused, cancelled, timed_out; publishes `turn.ended`; 409 when already ended | `{}` |
@@ -156,6 +160,22 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/control/tasks_stats", get(crate::tasks::stats))
         .route("/control/tasks_delay", post(crate::tasks::set_delay))
         .route("/control/tasks_fail", post(crate::tasks::set_fail))
+        .route(
+            "/control/notice_grants_mint_key",
+            post(crate::notice_grants::mint_key),
+        )
+        .route(
+            "/control/notice_grants_seed",
+            post(crate::notice_grants::seed),
+        )
+        .route(
+            "/control/notice_grants_stats",
+            get(crate::notice_grants::stats),
+        )
+        .route(
+            "/control/notice_grants_fail",
+            post(crate::notice_grants::set_fail),
+        )
         .route("/control/set_oidc_disabled", post(set_oidc_disabled))
         .route("/control/set_login_throttle", post(set_login_throttle))
         .route("/control/emit_reset", post(emit_reset))

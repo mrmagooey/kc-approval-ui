@@ -129,11 +129,15 @@ test('tab_appears_and_arrow_keys_rotate_the_visible_tabs', async ({ page, stack 
   // The Tools tab is hidden for this user; Acting for others is shown (the fake serves delegated access) once its probe has answered.
   await expect(T(page, 'tab-delegated')).toBeVisible();
   await page.keyboard.press('ArrowRight');
+  await selected('notices');
+  await page.keyboard.press('ArrowRight');
   await selected('delegated');
   await page.keyboard.press('ArrowRight');
   await selected('pending');
   await page.keyboard.press('ArrowLeft');
   await selected('delegated');
+  await page.keyboard.press('ArrowLeft');
+  await selected('notices');
   await page.keyboard.press('ArrowLeft');
   await selected('activity');
   await page.keyboard.press('ArrowLeft');

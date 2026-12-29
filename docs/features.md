@@ -122,6 +122,33 @@ with "You do not have access to tasks." There is no cancel, extend or any other 
 - **Text.** Everything the page shows from a task was written by a capability, a tool, the model or a user, so it is shown as
   inert text with control and bidirectional characters replaced and clamped; see [security.md](security.md#tasks-tab-text).
 
+## Notices tab
+
+The Notices tab (`#notices`) lists the capabilities that may message the signed-in user and turns them off. It goes through
+core's notice grants API with the user's own session, which answers for that user only, so the tab is shown to every
+signed-in user and `GET /api/me` has no flag for it. It cannot turn a notice on: that is a chat command (`/notices on
+<capability>`), because only the user's own message in a direct chat should open that door. A link to `#notices` survives sign-in.
+
+- **Table.** One row per active permission, in the order core returns (by capability name): Capability, Where notices arrive
+  (the channel instance, then the conversation reference, as given), Granted, Expires and the action. Dates show the local
+  date and time with the UTC value in the tooltip; an expiry within 7 days carries a "soon" marker. A permission ends 90 days
+  after it was granted or renewed, silently.
+- **Turn off.** "Turn off" on a row replaces the button with "Turn off notices from `<capability>`?", Confirm and Cancel, in the
+  page (never `window.confirm`). Confirm sends one delete, with the buttons disabled while it runs, and on success the list
+  is read again and the page says "Notices turned off. A message already on its way can still arrive." "Turn all off" is
+  shown only with at least one row and asks "Turn off every notice?" the same way. A delete answers `204` whether or not the
+  row was still there, so a row another tab already removed is simply gone. A failed delete keeps the row and shows core's
+  message; a `401` goes to the sign-in page.
+- **Empty state.** "No capability can message you. To turn notices on, send `/notices on <capability>` to the assistant in a
+  direct chat; the capability must be one the operator installed for you. Notices are always opt-in: you can turn them off
+  here or with `/notices off`."
+- **Older core.** A `404` or `405` on the first read shows "This coordinator does not serve notice grants. Upgrade
+  kubeclaw-core." and no table. Any other failure of a read shows "Could not load notices." with a Retry button.
+- **Reads.** When the tab is shown, after each delete and on Refresh; there is no timer, so the tab adds no steady load to the
+  admin listener. A list answer that arrives after a newer read or after leaving the tab is dropped.
+- **Text.** The capability, the channel instance and the conversation reference were written by an operator or an adapter and
+  are shown as inert text, cleaned and clamped; see [security.md](security.md#notices-tab-text).
+
 ## Acting for others tab
 
 The **Acting for others** tab (`#delegated`) is for people who have been given access to another user's requests. An operator

@@ -76,6 +76,16 @@ async fn pages_and_assets_are_served_without_a_session_with_types_and_csp() {
             "KCADelegated",
         ),
         (
+            "/notices-format.js",
+            "text/javascript; charset=utf-8",
+            "KCANoticesFormat",
+        ),
+        (
+            "/notices.js",
+            "text/javascript; charset=utf-8",
+            "KCANotices",
+        ),
+        (
             "/style.css",
             "text/css; charset=utf-8",
             "prefers-color-scheme",

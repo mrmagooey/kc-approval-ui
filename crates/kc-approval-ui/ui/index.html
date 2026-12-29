@@ -28,6 +28,7 @@
     <button id="tab-activity" type="button" role="tab" aria-selected="false" aria-controls="activity-view" data-testid="tab-activity" tabindex="-1">Activity</button>
     <button id="tab-tools" type="button" role="tab" aria-selected="false" aria-controls="tools-view" data-testid="tab-tools" tabindex="-1" hidden>Tools</button>
     <button id="tab-tasks" type="button" role="tab" aria-selected="false" aria-controls="tasks-view" data-testid="tab-tasks" tabindex="-1" hidden>Tasks</button>
+    <button id="tab-notices" type="button" role="tab" aria-selected="false" aria-controls="notices-view" data-testid="tab-notices" tabindex="-1">Notices</button>
     <button id="tab-delegated" type="button" role="tab" aria-selected="false" aria-controls="delegated-view" data-testid="tab-delegated" tabindex="-1" hidden>Acting for others <span id="delegated-count" class="count" data-testid="delegated-count" hidden>0</span></button>
   </div>
 
@@ -69,6 +70,11 @@
     <p class="note">Tools registered in kubeclaw, each run from a digest-pinned image. Saving changes kubeclaw's registry immediately.</p>
     <div id="tools-list-view" data-testid="tools-list-view"></div>
     <div id="tools-detail-view" data-testid="tools-detail-view" hidden></div>
+  </section>
+
+  <section id="notices-view" role="tabpanel" aria-labelledby="tab-notices" data-testid="notices-view" hidden>
+    <p class="note">The capabilities you allowed to message you, and where their notices arrive. Turning a notice off only stops it; turning one on is done in a chat.</p>
+    <div id="notices-body" data-testid="notices-body"></div>
   </section>
 
   <section id="tasks-view" role="tabpanel" aria-labelledby="tab-tasks" data-testid="tasks-view" hidden>
@@ -115,6 +121,8 @@
 <script src="/poll-policy.js"></script>
 <script src="/tasks.js"></script>
 <script src="/delegated.js"></script>
+<script src="/notices-format.js"></script>
+<script src="/notices.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
